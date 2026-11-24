@@ -36,7 +36,7 @@ typedef unsigned long APIRET;
 #endif
 
 #define PROGRAM_NAME "ssidconnect"
-#define PROGRAM_VERSION "0.7"
+#define PROGRAM_VERSION "0.9"
 #define DEFAULT_DEVICE "\\DEV\\WRND32$"
 #define DEFAULT_TIMEOUT_SECONDS 30UL
 #define DEFAULT_POLL_MS 250UL
@@ -133,6 +133,9 @@ struct options {
     int cipher_tkip;
     int hidden_ssid;
     int quiet;
+    int have_bssid;
+    unsigned char bssid[6];
+    int keep_conf;            /* /KEEPCONF: do not delete the generated config */
 };
 
 struct oid_error {
@@ -185,6 +188,8 @@ static void usage(FILE *stream)
         "Options:\n"
         "  /SCAN                   List SSIDs; not with /SSID, /INT, /DISC, or /SD\n"
         "  /DISC                   Disassociate from /SSID; /INT requires /SD\n"
+        "  /BSSID xx:xx:xx:xx:xx:xx\n"
+        "                           Associate only to this BSSID (open network only)\n"
         "  /DEV device             GenMAC device (default: \\DEV\\WRND32$)\n"
         "  /TIMEOUT seconds        Link wait, 1 through 600 (default: 30)\n"
         "  /POLL milliseconds      Poll interval, 50 through 5000 (default: 250)\n"
@@ -199,6 +204,8 @@ static void usage(FILE *stream)
         "                           Management-frame protection policy\n"
         "  /HIDDEN                 Add scan_ssid=1 to generated config\n"
         "  /WPACONF file           Use persistent config; never delete it\n"
+        "  /KEEPCONF               Keep the generated /WPA config file and print its\n"
+        "                           path (it holds the PSK in clear text)\n"
         "  /SD                     Stop old DHCP/delete lanN; connect restarts it\n"
         "  /NOSCAN                 Use the driver's existing scan cache\n"
         "  /QUIET                  Print errors only\n"
@@ -217,6 +224,48 @@ static int parse_unsigned(const char *text, unsigned long minimum,
     if (*end != 0 || parsed < minimum || parsed > maximum)
         return 0;
     *value = parsed;
+    return 1;
+}
+
+/* Six hex octets separated by ':' or '-'.  An all-zero, all-ones or group
+ * (multicast) address is not a valid access point address. */
+static int parse_bssid(const char *text, unsigned char out[6])
+{
+    unsigned char value[6];
+    unsigned i;
+    unsigned digit;
+    unsigned octet;
+    unsigned all_zero = 1U;
+    unsigned all_ones = 1U;
+    char c;
+
+    if (!text || strlen(text) != 17U)
+        return 0;
+    for (i = 0; i < 6U; ++i) {
+        octet = 0;
+        for (digit = 0; digit < 2U; ++digit) {
+            c = text[i * 3U + digit];
+            octet <<= 4;
+            if (c >= '0' && c <= '9')
+                octet |= (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f')
+                octet |= (unsigned)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F')
+                octet |= (unsigned)(c - 'A' + 10);
+            else
+                return 0;
+        }
+        if (i < 5U && text[i * 3U + 2U] != ':' && text[i * 3U + 2U] != '-')
+            return 0;
+        value[i] = (unsigned char)octet;
+        if (octet != 0U)
+            all_zero = 0U;
+        if (octet != 0xffU)
+            all_ones = 0U;
+    }
+    if (all_zero || all_ones || (value[0] & 1U))
+        return 0;
+    memcpy(out, value, sizeof(value));
     return 1;
 }
 
@@ -331,6 +380,14 @@ static int parse_options(int argc, char **argv, struct options *opt)
             }
             strcpy(opt->iface, value);
             have_iface = 1;
+        } else if (option_equal(argv[i], "-BSSID")) {
+            if (!require_value(argc, argv, &i, &value) ||
+                !parse_bssid(value, opt->bssid)) {
+                fputs("SSIDCONNECT: -BSSID must be six hex octets such as 48:91:d5:5f:32:a5.\n",
+                      stderr);
+                return -1;
+            }
+            opt->have_bssid = 1;
         } else if (option_equal(argv[i], "-SCAN")) {
             opt->list_mode = 1;
         } else if (option_equal(argv[i], "-DISC")) {
@@ -431,6 +488,8 @@ static int parse_options(int argc, char **argv, struct options *opt)
             }
             strcpy(opt->wpa_conf, value);
             opt->wpa_conf_existing = 1;
+        } else if (option_equal(argv[i], "-KEEPCONF")) {
+            opt->keep_conf = 1;
         } else if (option_equal(argv[i], "-NOSCAN")) {
             opt->scan = 0;
         } else if (option_equal(argv[i], "-SD")) {
@@ -448,7 +507,8 @@ static int parse_options(int argc, char **argv, struct options *opt)
             opt->stop_delete || opt->wpa != WPA_MODE_NONE ||
             opt->wpa_conf_existing || opt->psk[0] || opt->sae[0] ||
             opt->cipher_ccmp || opt->cipher_tkip ||
-            opt->pmf != PMF_DEFAULT || opt->hidden_ssid) {
+            opt->pmf != PMF_DEFAULT || opt->hidden_ssid ||
+            opt->have_bssid || opt->keep_conf) {
             fputs("SSIDCONNECT: /SCAN cannot be combined with connection, disconnect, or WPA options.\n",
                   stderr);
             return -1;
@@ -470,8 +530,8 @@ static int parse_options(int argc, char **argv, struct options *opt)
             opt->wpa != WPA_MODE_NONE || opt->wpa_conf_existing ||
             opt->psk[0] || opt->sae[0] || opt->cipher_ccmp ||
             opt->cipher_tkip || opt->pmf != PMF_DEFAULT ||
-            opt->hidden_ssid) {
-            fputs("SSIDCONNECT: /DISC cannot be used with /DHCP, /NOSCAN, or WPA options.\n",
+            opt->hidden_ssid || opt->have_bssid || opt->keep_conf) {
+            fputs("SSIDCONNECT: /DISC cannot be used with /DHCP, /NOSCAN, /BSSID, /KEEPCONF, or WPA options.\n",
                   stderr);
             return -1;
         }
@@ -549,6 +609,17 @@ static int parse_options(int argc, char **argv, struct options *opt)
                opt->cipher_tkip || opt->pmf != PMF_DEFAULT ||
                opt->hidden_ssid) {
         fputs("SSIDCONNECT: /PSK, /SAE, cipher, /PMF, and /HIDDEN require /WPA.\n",
+              stderr);
+        return -1;
+    }
+    if (opt->keep_conf && opt->wpa == WPA_MODE_NONE) {
+        fputs("SSIDCONNECT: /KEEPCONF applies to a generated configuration; use it with /WPA. A /WPACONF file is never deleted.\n",
+              stderr);
+        return -1;
+    }
+    if (opt->have_bssid &&
+        (opt->wpa != WPA_MODE_NONE || opt->wpa_conf_existing)) {
+        fputs("SSIDCONNECT: /BSSID is supported for open networks only.\n",
               stderr);
         return -1;
     }
@@ -826,23 +897,26 @@ static int platform_launch_wpa(const struct options *opt, const char *config,
 {
     char executable[260];
     char command[768];
+    int discard = temporary && !opt->keep_conf;   /* /KEEPCONF keeps the file */
     if (!find_program("WPA_SUPPLICANT.EXE", executable,
                       sizeof(executable))) {
-        if (temporary)
+        if (discard)
             remove(config);
         *os2_rc = 2;
         return 0;
     }
-    if (temporary)
+    if (discard)
         sprintf(command,
                 "/C WPA_SUPPLICANT.EXE -i %s -c \"%s\" & del \"%s\"",
                 opt->iface, config, config);
     else
         sprintf(command, "/C WPA_SUPPLICANT.EXE -i %s -c \"%s\"",
                 opt->iface, config);
+    if (!opt->quiet)
+        printf("SSIDCONNECT: supplicant command: CMD.EXE %s\n", command);
     if (!start_background_command("SSIDCONNECT - WPA Supplicant", command,
                                   session_id, os2_rc)) {
-        if (temporary)
+        if (discard)
             remove(config);
         return 0;
     }
@@ -1157,13 +1231,16 @@ static int platform_launch_wpa(const struct options *opt, const char *config,
         }
         while ((count = fread(buffer, 1, sizeof(buffer), src)) != 0)
             if (fwrite(buffer, 1, count, dst) != count) {
-                fclose(src); fclose(dst); remove(config);
+                fclose(src); fclose(dst);
+                if (!opt->keep_conf)
+                    remove(config);
                 *os2_rc = 5;
                 return 0;
             }
         fclose(src);
         fclose(dst);
-        remove(config); /* simulated supplicant has exited */
+        if (!opt->keep_conf)
+            remove(config); /* simulated supplicant has exited */
     }
     simulated_ssid.length = (uint32_t)strlen(opt->ssid);
     memcpy(simulated_ssid.ssid, opt->ssid, simulated_ssid.length);
@@ -1409,6 +1486,24 @@ static int prepare_open_network(DRIVER_HANDLE handle, int scan)
         if (!set_u32(handle, OID_802_11_BSSID_LIST_SCAN, value,
                      "request scan"))
             return 0;
+    }
+    return 1;
+}
+
+/* NDIS OID_802_11_BSSID: a specific access point, or all-ones for "any".
+ * The driver keeps the value until it is changed, so a connect without
+ * /BSSID resets it instead of inheriting an earlier /BSSID run. */
+static int request_bssid(DRIVER_HANDLE handle, const unsigned char bssid[6],
+                         int report)
+{
+    unsigned char value[6];
+    struct oid_error error;
+
+    memcpy(value, bssid, sizeof(value));
+    if (!oid_set(handle, OID_802_11_BSSID, value, sizeof(value), &error)) {
+        if (report)
+            report_oid_failure("set BSSID", OID_802_11_BSSID, &error);
+        return 0;
     }
     return 1;
 }
@@ -1669,6 +1764,10 @@ int main(int argc, char **argv)
             fprintf(stderr,
                     "SSIDCONNECT: unable to launch WPA_SUPPLICANT.EXE (OS/2 rc %lu).\n",
                     os2_rc);
+            if (wpa_temporary && opt.keep_conf)
+                fprintf(stderr,
+                        "SSIDCONNECT: WPA configuration kept at \"%s\" (/KEEPCONF).\n",
+                        wpa_config);
             platform_close_driver(driver);
             return EXIT_CONNECT;
         }
@@ -1679,18 +1778,42 @@ int main(int argc, char **argv)
             else
                 printf("SSIDCONNECT: launched WPA_SUPPLICANT.EXE for %s using persistent configuration \"%s\" (session %lu).\n",
                        opt.iface, wpa_config, wpa_session_id);
-            if (wpa_temporary)
-                printf("SSIDCONNECT: temporary WPA configuration will be deleted when WPA_SUPPLICANT.EXE exits.\n");
+            if (wpa_temporary && !opt.keep_conf)
+                printf("SSIDCONNECT: temporary WPA configuration \"%s\" will be deleted when WPA_SUPPLICANT.EXE exits.\n",
+                       wpa_config);
             printf("SSIDCONNECT: waiting for WPA association with \"%s\".\n",
                    opt.ssid);
+        }
+        if (wpa_temporary && opt.keep_conf) {
+            /* Printed even with /QUIET: the file stays behind and holds the
+             * PSK in clear text. */
+            printf("SSIDCONNECT: WPA configuration kept at \"%s\" (/KEEPCONF); it contains the PSK in clear text, delete it when done.\n",
+                   wpa_config);
         }
     } else {
         if (!opt.quiet)
             printf("SSIDCONNECT: requesting open-network association with \"%s\" via %s.\n",
                    opt.ssid, opt.device);
 
-        if (!prepare_open_network(driver, opt.scan) ||
-            !request_ssid(driver, opt.ssid)) {
+        if (!prepare_open_network(driver, opt.scan)) {
+            platform_close_driver(driver);
+            return EXIT_CONNECT;
+        }
+        if (opt.have_bssid) {
+            if (!request_bssid(driver, opt.bssid, 1)) {
+                platform_close_driver(driver);
+                return EXIT_CONNECT;
+            }
+            if (!opt.quiet)
+                printf("SSIDCONNECT: association restricted to BSSID %02x:%02x:%02x:%02x:%02x:%02x.\n",
+                       opt.bssid[0], opt.bssid[1], opt.bssid[2],
+                       opt.bssid[3], opt.bssid[4], opt.bssid[5]);
+        } else {
+            static const unsigned char any_bssid[6] =
+                { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+            (void)request_bssid(driver, any_bssid, 0);
+        }
+        if (!request_ssid(driver, opt.ssid)) {
             platform_close_driver(driver);
             return EXIT_CONNECT;
         }

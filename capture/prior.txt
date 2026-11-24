@@ -1,0 +1,68 @@
+
+lsmod | grep -E '^(iwlwifi|iwlmvm|mac80211|cfg80211)[[:space:]]'
+If iwlwifi or iwlmvm is absent:
+sudo modprobe iwlwifi
+
+sudo -E su
+cd /mnt/JFS-Shared/code/iwm/capture
+systemctl stop NetworkManager.service
+systemctl stop wpa_supplicant.service
+systemctl stop wicked.service 2>/dev/null || true
+systemctl stop iwd.service 2>/dev/null || true
+pkill -TERM wpa_supplicant 2>/dev/null || true
+pkill -TERM dhcpcd 2>/dev/null || true
+pkill -TERM dhclient 2>/dev/null || true
+systemctl is-active NetworkManager.service wpa_supplicant.service wicked.service iwd.service
+pgrep -a NetworkManager
+pgrep -a wpa_supplicant
+pgrep -a iwd
+pgrep -a dhcpcd
+pgrep -a dhclient
+rfkill list
+rfkill unblock wifi
+iw dev
+iw dev wlp0s20f3 disconnect 2>/dev/null || true
+ip addr flush dev wlp0s20f3
+ip route flush dev wlp0s20f3
+ip link set wlp0s20f3 down
+
+sudo CMD_OFFSETS="40 36 44" \
+OPEN_SSID="fradypondfarms Guest" \
+PORTAL_WAIT=0 \
+TRAFFIC=1 \
+PCAP=1 \
+STATS_POLL=1 \
+STATS_INTERVAL=1 \
+./iwl-capture.sh capture out-frady-open
+
+systemctl start NetworkManager.service
+systemctl start wpa_supplicant.service
+
+chown abwillis:abwillis out-frady-open
+chown abwillis:abwillis out-frady-open/*
+exit
+
+iwl-rxrb-summary.txt
+iwl-rxrb.txt
+iwl-rxdesc-summary.txt
+iwl-rxdesc.txt
+iwl-src-extract.txt
+iwl-probe-info.txt
+
+
+sudo systemctl stop NetworkManager.service
+sudo systemctl stop wpa_supplicant.service
+
+sudo CMD_OFFSETS="40 36 44" \
+WPA_SSID="fradypondfarms" WPA_PSK="..." ./iwl-capture.sh capture out-wpa2
+
+sudo CMD_OFFSETS="40 36 44" \
+OPEN_SSID="fradypondfarms Guest" OPEN_FREQ=5180 ./iwl-capture.sh capture out-open5
+
+sudo CMD_OFFSETS="40 36 44" \
+WPA_SSID="Link_to_Nowhere" WPA_PSK="Splish_Splash123##" ./iwl-capture.sh capture out-wpa2
+
+sudo CMD_OFFSETS="40 36 44" \
+OPEN_SSID="LWGuest" OPEN_FREQ=5180 ./iwl-capture.sh capture out-open5
+
+systemctl start NetworkManager.service

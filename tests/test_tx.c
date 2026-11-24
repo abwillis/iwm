@@ -271,6 +271,42 @@ int main(void)
     assert(iwm_tx_set_write_ptr(&tx, 17U) == IWM_OK);
     assert(hw.regs[HBUS_TARG_WRPTR >> 2] == 17U && tx.write == 17U);
 
+    {
+        /* d51: the first data-queue frames are kept for the log, exactly as
+         * queued: TX command with its length/offload fields filled in, and
+         * the first 64 bytes of the 802.11 frame.  Management frames and
+         * frames past IWM_TX_DUMP_N are not kept. */
+        uint8_t txcmd[IWM_TX_TXCMD_SIZE], frame[100];
+        uint16_t fseq = 0xffff;
+        unsigned k;
+
+        memset(txcmd, 0x11, sizeof(txcmd));
+        for (k = 0; k < sizeof(frame); ++k)
+            frame[k] = (uint8_t)k;
+        assert(tx.dump_n == 0);
+        assert(iwm_tx_send_frame(&tx, IWM_TX_MGMT_QUEUE, txcmd, frame, 30,
+                                 24, &fseq) == IWM_OK);
+        assert(tx.dump_n == 0);
+        assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, txcmd, frame, 100,
+                                 26, &fseq) == IWM_OK);
+        assert(tx.dump_n == 1 && tx.dump[0].seq == fseq);
+        assert(tx.dump[0].length == 100 && tx.dump[0].hdr_len == 26 &&
+               tx.dump[0].frame_len == IWM_TX_DUMP_FRAME);
+        assert(tx.dump[0].cmd[0] == 100 && tx.dump[0].cmd[1] == 0 &&
+               tx.dump[0].cmd[2] == 0x00 && tx.dump[0].cmd[3] == 0x2d);
+        assert(tx.dump[0].cmd[4] == 0x11 && tx.dump[0].cmd[55] == 0x11 &&
+               tx.dump[0].cmd[56] == 0);
+        assert(tx.dump[0].frame[0] == 0 && tx.dump[0].frame[63] == 63);
+        assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, txcmd, frame, 40,
+                                 24, &fseq) == IWM_OK);
+        assert(tx.dump_n == 2 && tx.dump[1].frame_len == 40 &&
+               tx.dump[1].frame[39] == 39 && tx.dump[1].frame[40] == 0);
+        for (k = 0; k < 10U; ++k)
+            assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, txcmd, frame,
+                                     60, 24, &fseq) == IWM_OK);
+        assert(tx.dump_n == IWM_TX_DUMP_N);
+    }
+
     iwm_tx_debug_snapshot(&tx, &debug);
     assert(debug.allocated && debug.prepared && debug.scheduler_started);
     assert(debug.keep_warm == tx.keep_warm.paddr >> 4);

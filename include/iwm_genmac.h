@@ -29,6 +29,7 @@
 #define OID_802_11_ENCRYPTION_STATUS        0x0D01011BUL
 #define OID_802_11_ADD_KEY                  0x0D01011DUL
 #define OID_802_11_REMOVE_KEY               0x0D01011EUL
+#define OID_802_11_ASSOCIATION_INFORMATION  0x0D01011FUL
 
 #define OID_PRIVATE_WRAPPER_LANNUMBER        0xFFFFFF00UL
 #define OID_PRIVATE_WRAPPER_ISWIRELESS       0xFFFFFF01UL
@@ -48,7 +49,9 @@
 #define IWM_INFRASTRUCTURE_BSS  1UL
 #define IWM_INFRASTRUCTURE_AUTO 2UL
 
+#define IWM_NDIS_STATUS_FAILURE           0xC0000001UL
 #define IWM_NDIS_STATUS_NOT_SUPPORTED     0xC00000BBUL
+#define IWM_NDIS_STATUS_INVALID_DATA      0xC0010015UL
 #define IWM_NDIS_STATUS_ADAPTER_NOT_READY 0xC0010011UL
 
 #define IWM_AUTH_OPEN          0UL
@@ -57,7 +60,9 @@
 #define IWM_AUTH_WPA           3UL
 #define IWM_AUTH_WPA_PSK       4UL
 #define IWM_AUTH_WPA_NONE      5UL
-#define IWM_AUTH_MAX           6UL
+#define IWM_AUTH_WPA2          6UL       /* NDIS 5.1 Ndis802_11AuthModeWPA2 */
+#define IWM_AUTH_WPA2_PSK      7UL
+#define IWM_AUTH_MAX           8UL
 
 #define IWM_PRIVACY_ACCEPT_ALL 0UL
 #define IWM_PRIVACY_8021X_WEP  1UL
@@ -76,8 +81,17 @@
 #define IWM_NETWORK_TYPE_OFDM5   2UL
 #define IWM_NETWORK_TYPE_OFDM24  3UL
 
-#define IWM_SCAN_MAX_RESULTS 32U
+/* Data size: the scan cache is the largest data item of the driver (the
+ * linked data group has to stay under 64 KB, see IWM_TR_ROWS in os2).  28
+ * results of 380 bytes (with the security copy below) take 10,640 bytes
+ * against 10,632 for the 32 results of 332 bytes before. */
+#define IWM_SCAN_MAX_RESULTS 28U
 #define IWM_SCAN_MAX_IE      256U
+#define IWM_SCAN_SEC_MAX     46U           /* an RSN (22) and a WPA (24) element */
+/* sec_flags */
+#define IWM_SEC_RSN          0x01U    /* an RSN element (id 48) is in the frame */
+#define IWM_SEC_WPA          0x02U    /* a WPA element (vendor 00:50:f2:01) is in it */
+#define IWM_SEC_CUT          0x04U    /* one of them did not fit sec[] and ies[] */
 
 struct IWM_PACKED iwm_ndis_ssid {
     uint32_t length;
@@ -105,6 +119,13 @@ struct iwm_scan_result {
     uint8_t wmm;              /* WMM information or parameter element present */
     uint8_t ht;               /* HT capabilities element present (>= 26 bytes) */
     uint8_t ies[IWM_SCAN_MAX_IE];
+    /* RSN and WPA elements that did not fit into ies[] (a 5 GHz AP's beacon
+     * carries 330-370 bytes of elements, the copy 244): kept whole here, in the
+     * order seen, so security can be selected and the scan list shown to the
+     * supplicant is complete.  Elements that are in ies[] are not repeated. */
+    uint8_t sec_flags;
+    uint8_t sec_len;
+    uint8_t sec[IWM_SCAN_SEC_MAX];
 };
 
 struct iwm_scan_cache {
@@ -141,6 +162,15 @@ void iwm_genmac_scan_complete(struct iwm_adapter *adapter, int status);
 void iwm_genmac_link_up(struct iwm_adapter *adapter, const uint8_t bssid[6],
                         int32_t rssi_dbm);
 void iwm_genmac_link_down(struct iwm_adapter *adapter);
+/* What OID_802_11_ASSOCIATION_INFORMATION returns after an association: the
+ * association request's capability and listen interval, the AP, the request's
+ * security element (the supplicant copies it into message 2 of the 4-way
+ * handshake, and the AP compares), and the response's capability, status and
+ * association id.  ie_len 0 for an open association. */
+void iwm_genmac_set_assoc_info(struct iwm_adapter *adapter, uint16_t req_cap,
+                               uint16_t listen, const uint8_t ap[6],
+                               const uint8_t *ie, uint8_t ie_len,
+                               uint16_t resp_cap, uint16_t status, uint16_t aid);
 
 #endif
 

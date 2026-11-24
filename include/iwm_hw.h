@@ -54,6 +54,23 @@ struct iwm_ring_plan {
     uint32_t rx_desc_bytes;
 };
 
+/* One OID_802_11_ADD_KEY / OID_802_11_REMOVE_KEY request, parsed.  NDIS
+ * KeyIndex bit 31 = transmit key, bit 30 = pairwise key, bit 29 = KeyRSC valid,
+ * bits 0-7 = key index.  Only 16-byte (CCMP) keys are accepted. */
+#define IWM_KEY_MAX 32U
+struct iwm_key_req {
+    uint8_t pending;          /* set by the OID, cleared by the OS layer */
+    uint8_t remove;           /* 1: REMOVE_KEY */
+    uint8_t pairwise;
+    uint8_t tx;
+    uint8_t rsc_valid;
+    uint8_t index;
+    uint8_t keylen;
+    uint8_t bssid[6];
+    uint8_t rsc[8];           /* little endian; all zero unless rsc_valid */
+    uint8_t key[IWM_KEY_MAX];
+};
+
 struct iwm_adapter {
     const struct iwm_device_config *cfg;
     const struct iwm_os_ops *ops;
@@ -90,6 +107,29 @@ struct iwm_adapter {
     uint8_t assoc_request;
     uint8_t req_bssid_valid;
     uint8_t req_bssid[6];
+    /* OID_802_11_ASSOCIATION_INFORMATION, see iwm_genmac_set_assoc_info() */
+    uint8_t ai_valid;
+    uint8_t ai_ie_len;
+    uint8_t ai_ie[48];
+    uint8_t ai_ap[6];
+    uint16_t ai_req_cap;
+    uint16_t ai_listen;
+    uint16_t ai_resp_cap;
+    uint16_t ai_status;
+    uint16_t ai_aid;
+    /* Key OID requests seen (ADD_WEP, ADD_KEY, REMOVE_KEY).  ADD_KEY and
+     * REMOVE_KEY are parsed into key_req and carried out by the OS layer
+     * (iwm_genmac_oid_set() only checks and records them); ADD_WEP is
+     * answered NOT_SUPPORTED. */
+    uint32_t key_oids;
+    uint32_t key_added;       /* ADD_KEY requests the firmware accepted */
+    uint32_t key_removed;     /* REMOVE_KEY requests carried out */
+    uint32_t key_failed;      /* key requests that failed or were refused */
+    struct iwm_key_req key_req;
+    /* 1 once the pairwise key is in the firmware.  NDIS reports a cipher that
+     * is enabled but has no key as ...KeyAbsent (see OID_802_11_ENCRYPTION_STATUS
+     * in iwm_genmac.c). */
+    uint8_t pairwise_key;
     struct iwm_fw_session firmware;
     struct iwm_ring_plan ring_plan;
     struct iwm_dma_block tx_desc;

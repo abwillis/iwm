@@ -239,6 +239,48 @@ int main(void)
     put32(buf, IWM_RX_BUFFER_SIZE);
     assert(iwm_rx_process_buffer(&q, buf, IWM_RX_BUFFER_SIZE) == IWM_EFORMAT);
     assert(q.malformed == 1U);
+    /* Several packets in one buffer (w12 Linux capture: offsets 0, 192, 832
+     * and 1088 in one 4 KB buffer).  Each packet starts at ALIGN(4 + frame_len,
+     * 64); 0x55550000 ends the list; stale data after it is not parsed. */
+    {
+        uint32_t pk0 = q.packets, nt0 = q.notifications, mf0 = q.malformed;
+        memset(buf, 0, IWM_RX_BUFFER_SIZE);
+        put32(buf, 4U + 12U);                    /* 20 bytes -> next at 64 */
+        buf[4] = 0x88;
+        put16(buf + 6, 0x8000);
+        put32(buf + 64, 4U + 130U);              /* 138 bytes -> next at 256 */
+        buf[64 + 4] = 0xc1;
+        put16(buf + 64 + 6, 0x8000);
+        put32(buf + 256, 4U + 56U);              /* 64 bytes -> next at 320 */
+        buf[256 + 4] = 0x2a;
+        put16(buf + 256 + 6, 0x8000);
+        put32(buf + 320, 0x55550000UL);          /* end marker */
+        put32(buf + 384, 4U + 12U);              /* stale packet: ignored */
+        buf[384 + 4] = 0x99;
+        put16(buf + 384 + 6, 0x8000);
+        assert(iwm_rx_process_buffer(&q, buf, IWM_RX_BUFFER_SIZE) == IWM_OK);
+        assert(q.packets == pk0 + 3U && q.notifications == nt0 + 3U);
+        assert(q.last_cmd == 0x2a);
+        /* after the first packet, a length that runs past the buffer, a
+         * zero word and a queue field are not packet headers: silent stop */
+        memset(buf, 0, IWM_RX_BUFFER_SIZE);
+        put32(buf, 4U + 12U);
+        buf[4] = 0x88;
+        put16(buf + 6, 0x8000);
+        put32(buf + 64, IWM_RX_BUFFER_SIZE);     /* too long */
+        assert(iwm_rx_process_buffer(&q, buf, IWM_RX_BUFFER_SIZE) == IWM_OK);
+        assert(q.packets == pk0 + 4U && q.malformed == mf0);
+        memset(buf, 0, IWM_RX_BUFFER_SIZE);
+        put32(buf, 4U + 12U);
+        buf[4] = 0x88;
+        put16(buf + 6, 0x8000);                  /* zeros follow */
+        assert(iwm_rx_process_buffer(&q, buf, IWM_RX_BUFFER_SIZE) == IWM_OK);
+        assert(q.packets == pk0 + 5U && q.malformed == mf0);
+        put32(buf + 64, (4U + 12U) | (3UL << 16));
+        assert(iwm_rx_process_buffer(&q, buf, IWM_RX_BUFFER_SIZE) == IWM_OK);
+        assert(q.packets == pk0 + 6U && q.malformed == mf0);
+        q.malformed = mf0;
+    }
     /* ID 0 is invalid: counted, skipped, nothing recycled. */
     used[1] = 0U;
     status->closed_rb_num = 2U;

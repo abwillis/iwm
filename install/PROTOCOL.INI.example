@@ -22,4 +22,8 @@
 
 [IWM32_NIF]
 
+   ; TCP/IP interface number of this adapter (the position of IWM32_NIF in the
+   ; TCPIP_NIF Bindings list above, counting from 0).  XWLAN passes it to
+   ; WPA_SUPPLICANT.EXE as "-i lanN" and to DHCP.  Default when absent: 0.
+   LANNUMBER = 1
    DriverName = WRND32$

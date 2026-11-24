@@ -147,8 +147,25 @@ int iwm_scan_parse_mpdu(const uint8_t *p, uint32_t len,
         if (ie_room && (uint32_t)r->ie_length + 2U + l <= IWM_SCAN_MAX_IE) {
             memcpy(r->ies + r->ie_length, body + pos, 2U + l);
             r->ie_length = (uint16_t)(r->ie_length + 2U + l);
+            if (id == 48U)
+                r->sec_flags |= IWM_SEC_RSN;
+            else if (id == 221U && l >= 4U && v[0] == 0x00U && v[1] == 0x50U &&
+                     v[2] == 0xf2U && v[3] == 1U)
+                r->sec_flags |= IWM_SEC_WPA;
         } else {
             ie_room = 0;   /* keep whole IEs in order; stop at the first miss */
+            /* security elements past the copy limit are kept apart */
+            if (id == 48U ||
+                (id == 221U && l >= 4U && v[0] == 0x00U && v[1] == 0x50U &&
+                 v[2] == 0xf2U && v[3] == 1U)) {
+                r->sec_flags |= (id == 48U) ? IWM_SEC_RSN : IWM_SEC_WPA;
+                if ((uint32_t)r->sec_len + 2U + l <= IWM_SCAN_SEC_MAX) {
+                    memcpy(r->sec + r->sec_len, body + pos, 2U + l);
+                    r->sec_len = (uint8_t)(r->sec_len + 2U + l);
+                } else {
+                    r->sec_flags |= IWM_SEC_CUT;
+                }
+            }
         }
         pos += 2U + l;
     }

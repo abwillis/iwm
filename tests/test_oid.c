@@ -88,8 +88,9 @@ int main(void)
                          IWM_ENCRYPTION_DISABLED, NULL) == IWM_OK);
     assert(set_oid_value(&a, OID_802_11_PRIVACY_FILTER,
                          IWM_PRIVACY_ACCEPT_ALL, NULL) == IWM_OK);
-    assert(set_oid(&a, OID_802_11_ADD_KEY) == IWM_ENOTSUP);
-    assert(set_oid(&a, OID_802_11_REMOVE_KEY) == IWM_ENOTSUP);
+    /* A key OID without a key structure is malformed. */
+    assert(set_oid(&a, OID_802_11_ADD_KEY) == IWM_EINVAL);
+    assert(set_oid(&a, OID_802_11_REMOVE_KEY) == IWM_EINVAL);
     /* Open-network connect sequence from XWLAN: REMOVE_WEP for each key
      * index must succeed; installing a WEP key stays unsupported. */
     {
@@ -110,6 +111,40 @@ int main(void)
         assert(set_oid(&a, OID_802_11_ADD_WEP) == IWM_ENOTSUP);
     }
     assert(set_oid(&a, OID_802_11_INFRASTRUCTURE_MODE) == IWM_OK);
+    /* d56: wpa_supplicant's "disconnect" SSID (32 random bytes with control
+     * bytes) and an empty SSID mean leave: no association request, nothing
+     * stored; a printable SSID still asks for association. */
+    {
+        struct iwm_ndis_ssid sd;
+        struct iwm_oid_request rs;
+        unsigned k;
+        a.firmware.state = IWM_FW_RUNNING;
+        memset(&sd, 0, sizeof(sd));
+        sd.length = 32;
+        for (k = 0; k < 32U; ++k)
+            sd.ssid[k] = (uint8_t)(0x43 + k * 7U);
+        sd.ssid[5] = 0x01;
+        memset(&rs, 0, sizeof(rs));
+        rs.oid = OID_802_11_SSID;
+        rs.data = &sd;
+        rs.data_length = sizeof(sd);
+        a.assoc_request = 0;
+        a.connected = 0;
+        assert(iwm_genmac_oid_set(&a, &rs) == IWM_OK);
+        assert(a.assoc_request == 0 && a.ssid_length == 0);
+        a.connected = 1;
+        assert(iwm_genmac_oid_set(&a, &rs) == IWM_OK && a.assoc_request == 2);
+        a.connected = 0;
+        a.assoc_request = 0;
+        sd.length = 0;
+        assert(iwm_genmac_oid_set(&a, &rs) == IWM_OK && a.assoc_request == 0);
+        sd.length = 14;
+        memcpy(sd.ssid, "fradypondfarms", 14);
+        assert(iwm_genmac_oid_set(&a, &rs) == IWM_OK && a.assoc_request == 1 &&
+               a.ssid_length == 14);
+        a.assoc_request = 0;
+        a.firmware.state = 0;
+    }
 
     value = 99;
     assert(get_oid_u32(&a, OID_GEN_HARDWARE_STATUS, &value) == IWM_OK);
@@ -130,6 +165,35 @@ int main(void)
     value = 99;
     assert(get_oid_u32(&a, OID_802_11_ENCRYPTION_STATUS, &value) == IWM_OK);
     assert(value == IWM_ENCRYPTION_DISABLED);
+    /* A cipher that is enabled but not keyed reads back as ...KeyAbsent (what a
+     * supplicant probes for and what XWLAN treats as "not connected"); once the
+     * pairwise key is in, as ...Enabled.  Only CCMP can be keyed. */
+    assert(set_oid_value(&a, OID_802_11_ENCRYPTION_STATUS,
+                         IWM_ENCRYPTION_AES_ENABLED, NULL) == IWM_OK);
+    assert(get_oid_u32(&a, OID_802_11_ENCRYPTION_STATUS, &value) == IWM_OK &&
+           value == IWM_ENCRYPTION_AES_KEY_ABSENT);
+    a.pairwise_key = 1;
+    assert(get_oid_u32(&a, OID_802_11_ENCRYPTION_STATUS, &value) == IWM_OK &&
+           value == IWM_ENCRYPTION_AES_ENABLED);
+    iwm_genmac_link_down(&a);                          /* the key goes with the link */
+    assert(a.pairwise_key == 0);
+    assert(get_oid_u32(&a, OID_802_11_ENCRYPTION_STATUS, &value) == IWM_OK &&
+           value == IWM_ENCRYPTION_AES_KEY_ABSENT);
+    assert(set_oid_value(&a, OID_802_11_ENCRYPTION_STATUS,
+                         IWM_ENCRYPTION_TKIP_ENABLED, NULL) == IWM_OK);
+    assert(get_oid_u32(&a, OID_802_11_ENCRYPTION_STATUS, &value) == IWM_OK &&
+           value == IWM_ENCRYPTION_TKIP_ENABLED);        /* no TKIP keys */
+    assert(set_oid_value(&a, OID_802_11_ENCRYPTION_STATUS,
+                         IWM_ENCRYPTION_DISABLED, NULL) == IWM_OK);
+    assert(get_oid_u32(&a, OID_802_11_ENCRYPTION_STATUS, &value) == IWM_OK &&
+           value == IWM_ENCRYPTION_DISABLED);
+    {
+        char nif[16];
+        struct iwm_oid_request rn;
+        assert(get_oid(&a, OID_PRIVATE_WRAPPER_WINDRIVER_NIFNAME, nif,
+                       sizeof(nif), &rn) == IWM_OK);
+        assert(strcmp(nif, "IWM32.NIF") == 0);
+    }
 
     memset(&r, 0, sizeof(r));
     memset(got_mac, 0, sizeof(got_mac));

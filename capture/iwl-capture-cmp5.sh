@@ -39,12 +39,20 @@
 #   BUF_KB=16384                trace buffer per CPU
 set -u
 
-SCRIPT_REV="cmp-5"
+SCRIPT_REV="cmp-6"
 T=/sys/kernel/tracing
 GROUP=iwlcap
 TCPDUMP_PID=""
 EVENT_PID=""
 DHCP_KIND=""
+FWERR_PID=""
+# cmp-6: preserve every category for repeated offline comparison.  Each is on
+# by default; set to 0 to skip.  Native tracepoints (CONFIG_IWLWIFI_DEVICE_
+# TRACING) are stable across kernels and need no pahole/DWARF, and are the only
+# source for RX, interrupt causes, and firmware command responses/notifications.
+NATIVE_TRACE="${NATIVE_TRACE:-1}"   # iwlwifi + mac80211 + cfg80211 tracepoints
+WANT_DEBUGFS="${WANT_DEBUGFS:-1}"   # iwlwifi + ieee80211 debugfs snapshots
+WANT_FWERR="${WANT_FWERR:-1}"       # devcoredump + firmware error-log sink
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -299,11 +307,15 @@ stop_iw_events() {
 cleanup() {
     stop_tcpdump
     stop_iw_events
+    [ -n "${FWERR_PID:-}" ] && { kill "$FWERR_PID" 2>/dev/null || true; FWERR_PID=""; }
     [ -d "$T" ] || return
     echo 0 > "$T/tracing_on"
     if [ -d "$T/events/$GROUP" ]; then
         echo 0 > "$T/events/$GROUP/enable"
     fi
+    for grp in iwlwifi mac80211 cfg80211; do
+        [ -d "$T/events/$grp" ] && echo 0 > "$T/events/$grp/enable"
+    done
     for ev in w32 prph mem cmd tx; do
         if grep -q "^p:$GROUP/$ev " "$T/kprobe_events"; then
             echo "-:$GROUP/$ev" >> "$T/kprobe_events"
@@ -502,6 +514,63 @@ traffic_step() {
     fi
 }
 
+# cmp-6: one-shot context so a capture is interpretable months later.
+collect_metadata() {
+    local M="$OUT_DIR/iwl-meta.txt"
+    {
+        echo "=== script/kernel ==="; echo "$SCRIPT_REV"; uname -a; date -u
+        echo "=== lspci -nnvvv (network) ==="
+        lspci -nnvvv 2>&1 | awk '/[Nn]etwork controller/{p=1} /^$/{p=0} p'
+        echo "=== modinfo iwlwifi ==="; modinfo iwlwifi 2>&1
+        echo "=== firmware/driver ==="; [ -n "${IF:-}" ] && ethtool -i "$IF" 2>&1
+        echo "=== iw reg get ==="; command -v iw >/dev/null && iw reg get 2>&1
+        echo "=== CONFIG_IWLWIFI (if present) ==="
+        zgrep -h 'IWLWIFI\|IWLMVM\|DEVICE_TRACING' /proc/config.gz 2>&1
+    } > "$M"
+    echo "wrote $M"
+}
+# Native iwlwifi/mac80211/cfg80211 tracepoints: RX, host-command responses,
+# interrupts and the auth/assoc state machine are only visible here.
+enable_native_tracepoints() {
+    [ "${NATIVE_TRACE:-1}" = "1" ] || return 0
+    if [ ! -d "$T/events/iwlwifi" ]; then
+        echo "no iwlwifi tracepoints (CONFIG_IWLWIFI_DEVICE_TRACING off); kprobe path only" | tee -a "$INFO"
+        return 0
+    fi
+    local g
+    for g in iwlwifi mac80211 cfg80211; do
+        [ -d "$T/events/$g" ] && echo 1 > "$T/events/$g/enable" &&
+            echo "native tracepoints enabled: $g" | tee -a "$INFO"
+    done
+}
+# Driver state the on-air/host trace cannot show.
+collect_debugfs() {
+    [ "${WANT_DEBUGFS:-1}" = "1" ] || return 0
+    local d=/sys/kernel/debug dst="$OUT_DIR/iwl-debugfs.txt" f
+    : > "$dst"
+    for f in $(find "$d/iwlwifi" "$d/ieee80211" -maxdepth 4 \
+              \( -name 'fw_info' -o -name 'stations' -o -name 'rs_data' \
+                 -o -name 'drv_rx_stats' -o -name 'rf' \) 2>/dev/null); do
+        echo "=== $f ===" >> "$dst"; cat "$f" >> "$dst" 2>&1
+    done
+    echo "wrote $dst"
+}
+# Firmware assert path: on a crash the devcoredump is the richest artifact.
+arm_fw_error() {
+    [ "${WANT_FWERR:-1}" = "1" ] || return 0
+    ( while :; do
+        cd=$(ls -d /sys/class/devcoredump/devcd* 2>/dev/null | head -n1)
+        if [ -n "$cd" ] && [ -r "$cd/data" ]; then
+            cat "$cd/data" > "$OUT_DIR/iwl-devcoredump.bin" 2>>"$INFO"
+            echo 1 > "$cd/data" 2>>"$INFO"
+            echo "devcoredump captured -> iwl-devcoredump.bin" | tee -a "$INFO"
+        fi
+        sleep 2
+      done ) &
+    FWERR_PID=$!
+    echo "firmware-error watcher armed (pid $FWERR_PID)" | tee -a "$INFO"
+}
+
 capture() {
     OUT_DIR="${1:-$PWD}"
     RAW="$OUT_DIR/iwl-w32.txt"
@@ -588,7 +657,7 @@ capture() {
     modprobe -r iwlmvm iwlwifi || die "cannot unload iwlmvm/iwlwifi (stop NetworkManager/wpa_supplicant first)"
     echo 0 > "$T/tracing_on"
     echo > "$T/trace"
-    echo "${BUF_KB:-16384}" > "$T/buffer_size_kb"
+    echo "${BUF_KB:-65536}" > "$T/buffer_size_kb"   # RX+mac80211 raise volume
     cleanup
     trap cleanup EXIT INT TERM
 
@@ -627,6 +696,8 @@ capture() {
         try_probe "p:$GROUP/tx iwlwifi:$TX_FN txq=%cx:s32 cmd=+0(%dx):u8 grp=+1(%dx):u8 seq=+2(%dx):u16 skblen=+$SKB_LEN(%si):u32$TARGS$FARGS" \
             || echo "WARNING: tx probe rejected; TX frames not captured" | tee -a "$INFO"
     fi
+    enable_native_tracepoints
+    arm_fw_error
     echo 1 > "$T/events/$GROUP/enable" || die "cannot enable $GROUP events"
     echo 1 > "$T/tracing_on"
 
@@ -644,6 +715,7 @@ capture() {
         echo "WARNING: no iwlwifi network interface found; runtime load not triggered" | tee -a "$INFO"
     else
         echo "interface: $IF" | tee -a "$INFO"
+        collect_metadata
         if command -v rfkill; then rfkill list | tee -a "$INFO"; fi
         mark "linkup $IF"
         ip link set "$IF" up || echo "WARNING: ip link set $IF up failed (rfkill? NetworkManager?)" | tee -a "$INFO"
@@ -692,9 +764,13 @@ capture() {
     fi
     echo 0 > "$T/tracing_on"
     cat "$T/trace" > "$RAW"
+    dmesg > "$OUT_DIR/dmesg-full.txt" 2>&1
+    collect_debugfs
+    [ -n "${FWERR_PID:-}" ] && { kill "$FWERR_PID" 2>/dev/null || true; FWERR_PID=""; }
     echo "lost events (per CPU):" | tee -a "$INFO"
     grep -H . "$T"/per_cpu/cpu*/stats | grep -E 'overrun|dropped' | grep -v ' 0$' | tee -a "$INFO"
     echo "events captured: $(grep -cE ' (w32|prph|mem|cmd|tx): ' "$RAW")" | tee -a "$INFO"
+    echo "native rx/irq/hcmd events: $(grep -cE 'iwlwifi_dev_(rx|irq|hcmd|tx):' "$RAW")" | tee -a "$INFO"
     process_trace "$RAW" "$OUT_DIR"
     echo "command payload lines: $(wc -l < "$OUT_DIR/iwl-cmd-payloads.txt")" | tee -a "$INFO"
     echo "tx payload lines: $(wc -l < "$OUT_DIR/iwl-tx-payloads.txt")" | tee -a "$INFO"

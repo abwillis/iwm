@@ -301,6 +301,24 @@ static const uint8_t c138[40] = {
     0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x06,0x14,
 };
 
+/* #97 0xa9 MAC_PM_POWER_TABLE, Linux flags 0x1003: power management on (the replay keeps 0x0001) */
+static const uint8_t t97[38] = {
+    0x00,0x00,0x00,0x00,0x03,0x10,0x19,0x00,0xa0,0x86,0x01,0x00,0xa0,0x86,0x01,0x00,
+    0x50,0xc3,0x00,0x00,0x50,0xc3,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x14,0x08,0x32,0x32,
+};
+/* #98 0xd2 BEACON_FILTER, as #92 with the last word 1 */
+static const uint8_t t98[41] = {
+    0x05,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x48,0x00,0x00,0x00,0x70,0x00,0x00,0x00,
+    0x01,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x06,0x00,0x00,0x00,0x01,
+};
+/* #99 0xd0 MCAST_FILTER, three addresses (33:33:00:00:00:01, 01:00:5e:00:00:01, solicited-node of the own MAC) */
+static const uint8_t t99[30] = {
+    0x00,0x00,0x03,0x00,0x80,0xaf,0x9f,0x80,0xf1,0x8f,0x00,0x00,0x33,0x33,0x00,0x00,
+    0x00,0x01,0x01,0x00,0x5e,0x00,0x00,0x01,0x33,0x33,0xff,0xc3,0x04,0x74,
+};
+
 /* TX command of the captured authentication frame (queue 5, station 0,
  * TID 8, rate 0x800f, retry limits 60/15); length, offload_assist,
  * scratch pointer and pm_frame_timeout are set per frame. */
@@ -320,7 +338,7 @@ const struct iwm_sta_seq_cmd iwm_sta_seq_pre[IWM_STA_PRE] = {
     { 0x028U, 148U, c66, 16U, 24U, IWM_SS_MACCTX },
     { 0x028U, 148U, c66, 16U, 24U, IWM_SS_MACCTX },
     { 0x018U, 48U, c68, IWM_SS_NONE, 8U, 0U },
-    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
+    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL | IWM_SS_LQ },
     { 0x029U, 36U, c70, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_TE_ADD },
     { 0x01dU, 12U, c71, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_SET_PTR },
     { 0x018U, 48U, c72, IWM_SS_NONE, 8U, 0U },
@@ -331,13 +349,13 @@ const struct iwm_sta_seq_cmd iwm_sta_seq_auth[IWM_STA_AUTHED] = {
 };
 const struct iwm_sta_seq_cmd iwm_sta_seq_up[IWM_STA_UP] = {
     { 0x028U, 148U, c75, 16U, 24U, IWM_SS_MACCTX },
-    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
-    { 0x018U, 48U, c77, IWM_SS_NONE, IWM_SS_NONE, 0U },
+    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL | IWM_SS_LQ },
+    { 0x018U, 48U, c77, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_STAHT },
     { 0x0d2U, 44U, c78, IWM_SS_NONE, IWM_SS_NONE, 0U },
     { 0x028U, 148U, c75, 16U, 24U, IWM_SS_MACCTX },
-    { 0x018U, 48U, c77, IWM_SS_NONE, IWM_SS_NONE, 0U },
-    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
-    { 0x028U, 148U, c82, 16U, 24U, IWM_SS_MACCTX },
+    { 0x018U, 48U, c77, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_STAHT },
+    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL | IWM_SS_LQ },
+    { 0x028U, 148U, c82, 16U, 24U, IWM_SS_MACCTX | IWM_SS_TSYNC },
     { 0x09cU, 4U, c73, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
     { 0x0d1U, 92U, c84, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
     { 0x0d0U, 24U, c85, IWM_SS_NONE, 4U, IWM_SS_NONFATAL },
@@ -348,7 +366,13 @@ const struct iwm_sta_seq_cmd iwm_sta_seq_up[IWM_STA_UP] = {
     { 0x008U, 40U, c90, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_PHY_CHAN },
     { 0x003U, 0U, NULL, IWM_SS_NONE, IWM_SS_NONE, 0U },
     { 0x01dU, 12U, c93, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_SET_PTR },
-    { 0x018U, 48U, c94, IWM_SS_NONE, 8U, 0U },
+    { 0x018U, 48U, c94, IWM_SS_NONE, 8U, IWM_SS_STAHT },
+};
+const struct iwm_sta_seq_cmd iwm_sta_seq_tail[IWM_STA_TAIL] = {
+    { 0x028U, 148U, c82, 16U, 24U, IWM_SS_MACCTX | IWM_SS_TSYNC },
+    { 0x0a9U, 40U, t97, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
+    { 0x0d2U, 44U, t98, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
+    { 0x0d0U, 32U, t99, IWM_SS_NONE, 4U, IWM_SS_NONFATAL | IWM_SS_MC3 },
 };
 const struct iwm_sta_seq_cmd iwm_sta_seq_te[IWM_STA_TE_DONE] = {
     { 0x029U, 36U, c99, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_TE_REMOVE },
@@ -368,7 +392,7 @@ const struct iwm_sta_seq_cmd iwm_sta_seq_down[IWM_STA_DOWN] = {
     { 0x502U, 20U, c124, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL | IWM_SS_SKIP },
     { 0x502U, 20U, c125, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL | IWM_SS_SKIP },
     { 0x01eU, 8U, c116, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
-    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
+    { 0x04eU, 88U, c69, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL | IWM_SS_LQ },
     { 0x0d2U, 44U, NULL, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
     { 0x018U, 48U, c129, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },
     { 0x01eU, 8U, c116, IWM_SS_NONE, IWM_SS_NONE, IWM_SS_NONFATAL },

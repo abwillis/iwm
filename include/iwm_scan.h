@@ -14,6 +14,7 @@
 #define IWM_RX_MPDU_ENERGY_A_OFF     32U
 #define IWM_RX_MPDU_ENERGY_B_OFF     33U
 #define IWM_RX_MPDU_CHANNEL_OFF      34U
+#define IWM_RX_MPDU_GP2_OFF          36U   /* gp2_on_air_rise, le32, device clock */
 #define IWM_RX_MPDU_STATUS_CRC_OK    0x0001U
 #define IWM_RX_MPDU_STATUS_OVERRUN_OK 0x0002U
 

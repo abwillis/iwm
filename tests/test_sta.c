@@ -28,6 +28,11 @@ struct mock_hw {
     unsigned wrptr_n;
     uint8_t last_phy[40];
     uint8_t last_mac[148];
+    uint8_t last_lq[88];
+    uint8_t last_pm[40];
+    uint8_t last_bf[44];
+    uint8_t last_mc[32];
+    uint8_t last_sta[48];
     uint8_t te_remove[36];
     uint8_t scd[2][12];
     unsigned scd_n;
@@ -89,6 +94,16 @@ static void fw_cmd(struct mock_hw *m, uint16_t idx)
         memcpy(m->last_phy, pl, 40);
     if (id == 0x28)
         memcpy(m->last_mac, pl, 148);
+    if (id == 0x4e)
+        memcpy(m->last_lq, pl, 88);
+    if (id == 0xa9)
+        memcpy(m->last_pm, pl, 40);
+    if (id == 0xd2)
+        memcpy(m->last_bf, pl, 44);
+    if (id == 0xd0)
+        memcpy(m->last_mc, pl, 32);
+    if (id == 0x18)
+        memcpy(m->last_sta, pl, 48);
     if (id == 0x1d && pl[4] && m->scd_n < 2)
         memcpy(m->scd[m->scd_n++], pl, 12);
     if (id == 0x29 && pl[4] == 3)
@@ -295,10 +310,179 @@ int main(void)
     assert(iwm_sta_build(&sta, &iwm_sta_seq_up[7], buf) == IWM_OK);
     assert(get32(buf + IWM_STA_MAC_FILTER_OFF) == 0x04U);
 
-    /* ---- 5 GHz refused before any command */
-    bss = bss_at(5320000UL);
+    /* ---- beacon time sync: the three timing words and the DTIM interval of
+     * the associated MAC context.  Values of the Linux capture on fradypondfarms
+     * Guest: beacon timestamp 0x48ea84079cc, device clock 16284989 (0xf87d3d),
+     * DTIM count 0, DTIM period 2, beacon interval 100. */
+    {
+        uint8_t pl[48 + 24 + 12 + 6 + 8];
+        uint8_t *fr = pl + 48;
+        uint32_t k;
+        memset(pl, 0, sizeof(pl));
+        put16(pl, 24 + 12 + 6 + 8);                   /* mpdu_len */
+        put32(pl + 12, 0x1b);                         /* CRC and overrun ok */
+        put32(pl + 36, 16284989UL);                   /* gp2_on_air_rise */
+        fr[0] = 0x80;                                 /* beacon */
+        memcpy(fr + 16, AP, 6);                       /* BSSID */
+        fr[24] = 0xcc; fr[25] = 0x79; fr[26] = 0x40; fr[27] = 0xa8;
+        fr[28] = 0x8e; fr[29] = 0x04;                 /* timestamp */
+        put16(fr + 32, 100);                          /* interval */
+        fr[36] = 5; fr[37] = 4;                       /* TIM: count 0, period 2 */
+        fr[38] = 0; fr[39] = 2; fr[40] = 0; fr[41] = 0;
+        setup();
+        memcpy(sta.mac, OWN, 6);
+        memcpy(sta.bssid, AP, 6);
+        sta.channel = 1;
+        sta.beacon_int = 100;
+        sta.aid = 1;
+        /* not while idle, not for another BSSID, not a probe response */
+        iwm_sta_beacon_sync(&sta, pl, sizeof(pl));
+        assert(!sta.sync_valid);
+        sta.phase = IWM_STP_PREPARED;
+        fr[16] ^= 1;
+        iwm_sta_beacon_sync(&sta, pl, sizeof(pl));
+        assert(!sta.sync_valid);
+        fr[16] ^= 1;
+        fr[0] = 0x50;
+        iwm_sta_beacon_sync(&sta, pl, sizeof(pl));
+        assert(!sta.sync_valid);
+        fr[0] = 0x80;
+        /* no sync yet: the replay keeps zeros and one interval as before */
+        assert(iwm_sta_build(&sta, &iwm_sta_seq_up[7], buf) == IWM_OK);
+        assert(get32(buf + 0x68) == 0 && get32(buf + 0x6c) == 0 &&
+               get32(buf + 0x70) == 0 && get32(buf + 0x8c) == 0 &&
+               get32(buf + 0x7c) == 100);
+        iwm_sta_beacon_sync(&sta, pl, sizeof(pl));
+        assert(sta.sync_valid && sta.sync_count == 1 && sta.dtim_count == 0 &&
+               sta.dtim_period == 2 && sta.sync_dev_ts == 16284989UL);
+        assert(iwm_sta_build(&sta, &iwm_sta_seq_up[7], buf) == IWM_OK);
+        assert(get32(buf + 0x64) == 1 && get32(buf + 0x68) == 0x00f87d3dUL &&
+               get32(buf + 0x6c) == 0xa84079ccUL && get32(buf + 0x70) == 0x048eUL &&
+               get32(buf + 0x74) == 100 && get32(buf + 0x7c) == 200 &&
+               get32(buf + 0x88) == 1 && get32(buf + 0x8c) == 0x00f87d3dUL);
+        /* a context that is not associated gets only the DTIM interval */
+        assert(iwm_sta_build(&sta, &iwm_sta_seq_up[0], buf) == IWM_OK);
+        assert(get32(buf + 0x64) == 0 && get32(buf + 0x68) == 0 &&
+               get32(buf + 0x8c) == 0 && get32(buf + 0x7c) == 200);
+        /* DTIM count 1: both clocks advance by one interval, with carry */
+        fr[36] = 5; fr[37] = 4; fr[38] = 1; fr[39] = 2;
+        fr[24] = 0xff; fr[25] = 0xff; fr[26] = 0xff; fr[27] = 0xff;
+        fr[28] = 0x00; fr[29] = 0x00;
+        iwm_sta_beacon_sync(&sta, pl, sizeof(pl));
+        assert(sta.sync_count == 2 && sta.dtim_count == 1);
+        assert(iwm_sta_build(&sta, &iwm_sta_seq_up[7], buf) == IWM_OK);
+        k = 100UL * 1024UL;
+        assert(get32(buf + 0x68) == (uint32_t)(16284989UL + k) &&
+               get32(buf + 0x6c) == (uint32_t)(0xffffffffUL + k) &&
+               get32(buf + 0x70) == 1UL && get32(buf + 0x8c) == 16284989UL);
+        /* the disconnect contexts stay free of timing words */
+        assert(iwm_sta_build(&sta, &iwm_sta_seq_down[0], buf) == IWM_OK);
+        for (i = 0x68; i < 0x74; ++i)
+            assert(buf[i] == 0);
+        /* once up, beacons no longer change the sync */
+        sta.phase = IWM_STP_UP;
+        fr[24] = 1;
+        iwm_sta_beacon_sync(&sta, pl, sizeof(pl));
+        assert(sta.sync_count == 2);
+        setup();
+    }
+
+    /* ---- initial rates.  w15: the AP's rates are 1/2/5.5/11 (basic) and
+     * 6/9/12/18, 24/36/48/54; the Linux capture on it uses CCK 1M for the LQ
+     * table (0x420a / 0x820a) and 0x820a for management frames, the replay
+     * (captured on a network without CCK) 0x400f / 0x800f. */
+    {
+        uint8_t ies[12 + 10 + 6 + 20];
+        uint8_t txc[IWM_TX_TXCMD_SIZE];
+        unsigned k;
+        memset(ies, 0, sizeof(ies));
+        memcpy(ies + 12, "\x01\x08\x82\x84\x8b\x96\x0c\x12\x18\x24", 10);
+        memcpy(ies + 22, "\x32\x04\x30\x48\x60\x6c", 6);
+        assert(iwm_sta_rate_from_ies(ies, 28) == 0x020aUL);
+        /* a block that stops inside an element is not read past its end */
+        assert(iwm_sta_rate_from_ies(ies, 20) == 0UL);
+        /* OFDM-only network: keep the replayed table */
+        memcpy(ies + 12, "\x01\x08\x8c\x12\x98\x24\xb0\x48\x60\x6c", 10);
+        assert(iwm_sta_rate_from_ies(ies, 22) == 0UL);
+        /* lowest rate wins, not the first listed; 5.5 and 2 Mbit/s */
+        memcpy(ies + 12, "\x01\x04\x96\x8b\x0c\x12", 6);
+        assert(iwm_sta_rate_from_ies(ies, 18) == 0x0237UL);
+        memcpy(ies + 12, "\x01\x02\x04\x16\x32\x02\x8b\x0c", 8);
+        assert(iwm_sta_rate_from_ies(ies, 20) == 0x0214UL);
+        assert(iwm_sta_rate_from_ies(0, 0) == 0UL);
+
+        setup();
+        memcpy(sta.mac, OWN, 6);
+        memcpy(sta.bssid, AP, 6);
+        sta.channel = 1;
+        sta.beacon_int = 100;
+        sta.rate_base = 0;
+        assert(iwm_sta_build(&sta, &iwm_sta_seq_up[1], buf) == IWM_OK);
+        assert(iwm_sta_seq_up[1].id == 0x04e);
+        assert(get32(buf + 20) == 0x400fUL && get32(buf + 24) == 0x800fUL);
+        sta.rate_base = 0x020aUL;
+        assert(iwm_sta_build(&sta, &iwm_sta_seq_up[1], buf) == IWM_OK);
+        for (k = 0; k < 16; ++k)
+            assert(get32(buf + 20 + 4 * k) == ((k & 1) ? 0x820aUL : 0x420aUL));
+        /* nothing else of the replayed LQ command changes */
+        assert(buf[4] == 0x02 && buf[6] == 0x02 && buf[7] == 0x03 &&
+               get16(buf + 12) == 0x0fa0 && buf[14] == 3 && buf[15] == 0x3f &&
+               get32(buf + 84) == 0);
+        /* management TX command */
+        iwm_sta_mgmt_txcmd_build(&sta, 0xb0, txc);
+        assert(get32(txc + 12) == 0x820aUL && get16(txc + IWM_STA_TX_PM_TIMEOUT_OFF) == 2);
+        iwm_sta_mgmt_txcmd_build(&sta, 0x00, txc);
+        assert(get16(txc + IWM_STA_TX_PM_TIMEOUT_OFF) == 3);
+        iwm_sta_mgmt_txcmd_build(&sta, 0xd0, txc);
+        assert(get16(txc + IWM_STA_TX_PM_TIMEOUT_OFF) == 0);
+        sta.rate_base = 0;
+        iwm_sta_mgmt_txcmd_build(&sta, 0xb0, txc);
+        assert(get32(txc + 12) == 0x800fUL && txc[16] == 0 && txc[49] == 0x3c);
+        /* iwm_sta_prepare() takes the rate from the scan result */
+        {
+            struct iwm_scan_result rb = bss_at(2412000UL);
+            memcpy(rb.ies, "\0\0\0\0\0\0\0\0\0\0\0\0\x01\x04\x82\x84\x8b\x96", 18);
+            rb.ie_length = 18;
+            setup();
+            assert(iwm_sta_prepare(&sta, &rb, OWN) == IWM_OK);
+            assert(sta.rate_base == 0x020aUL);
+            iwm_sta_teardown(&sta);
+        }
+        setup();
+    }
+
+    /* prepare takes the parameters byte from the HT capabilities element */
+    {
+        struct iwm_scan_result rb = bss_at(2412000UL);
+        static const uint8_t ht[] = { 45, 26, 0xad, 0x01, 0x03, 0xff, 0xff };
+        memset(rb.ies, 0, 12);
+        memcpy(rb.ies + 12, ht, sizeof(ht));
+        memset(rb.ies + 12 + sizeof(ht), 0, 21);
+        rb.ie_length = 12 + 28;
+        teardown_all();
+        setup();
+        assert(iwm_sta_prepare(&sta, &rb, OWN) == IWM_OK);
+        assert(sta.ht_ampdu_valid == 1 && sta.ht_ampdu == 0x03);
+        iwm_sta_teardown(&sta);
+        rb.ie_length = 12;
+        setup();
+        assert(iwm_sta_prepare(&sta, &rb, OWN) == IWM_OK &&
+               sta.ht_ampdu_valid == 0);
+        iwm_sta_teardown(&sta);
+        setup();
+    }
+
+    /* ---- a frequency on no supported grid is refused before any command
+     * (5330000 kHz is channel 66; 4900000 is not a Wi-Fi channel) */
+    bss = bss_at(5330000UL);
     assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_ENOTSUP && hw.cmds == 0);
     assert(sta.phase == IWM_STP_IDLE);
+    bss = bss_at(4900000UL);
+    assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_ENOTSUP && hw.cmds == 0);
+#if !IWM_BAND_5GHZ
+    bss = bss_at(5320000UL);                          /* 5 GHz switched off */
+    assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_ENOTSUP && hw.cmds == 0);
+#endif
 
     /* ---- full exchange */
     bss = bss_at(2437000UL);
@@ -368,6 +552,91 @@ int main(void)
     assert(hw.scd_n == 2 && hw.scd[1][3] == 4 && hw.scd[1][6] == 1);
     assert(get32(hw.last_mac + 0x88) == 5 && get32(hw.last_mac + 0x74) == 200);
     assert(get32(hw.last_phy + 16) == 6);
+
+    /* The initial rate can be changed while associated (the data-path rate
+     * experiments of the driver): one LQ command, the same table with the
+     * new rate, 0 back to the replayed table, refused when not up. */
+    before = hw.cmds;
+    assert(get32(hw.last_lq + 20) == 0x400fUL);
+    assert(iwm_sta_set_lq_rate(&sta, 0x020aUL) == IWM_OK);
+    assert(hw.cmds == before + 1U && hw.ids[before] == 0x4e &&
+           sta.rate_base == 0x020aUL);
+    assert(get32(hw.last_lq + 20) == 0x420aUL &&
+           get32(hw.last_lq + 24) == 0x820aUL &&
+           get32(hw.last_lq + 80) == 0x820aUL);
+    assert(iwm_sta_set_lq_rate(&sta, 0x000dUL) == IWM_OK &&
+           get32(hw.last_lq + 20) == 0x400dUL);
+    assert(iwm_sta_set_lq_rate(&sta, 0) == IWM_OK &&
+           get32(hw.last_lq + 20) == 0x400fUL && sta.rate_base == 0);
+    assert(iwm_sta_set_lq_rate(0, 0) == IWM_EINVAL);
+
+    /* ADD_STA carries the AP's aggregation limits: size from bits 0-1 and
+     * density from bits 2-4 of its A-MPDU parameters byte (w17: 0x03 -> size 3,
+     * density 0; the replayed capture had size 3, density 5). */
+    assert(sta.ht_ampdu_valid == 0);
+    assert(iwm_sta_build(&sta, &iwm_sta_seq_up[2], buf) == IWM_OK);
+    assert(get32(buf + 20) == 0x12980000UL);           /* replayed: no AP data */
+    sta.ht_ampdu_valid = 1;
+    sta.ht_ampdu = 0x03;
+    assert(iwm_sta_build(&sta, &iwm_sta_seq_up[2], buf) == IWM_OK);
+    assert(get32(buf + 20) == 0x10180000UL && get32(buf + 24) == 0x3ffa0000UL);
+    sta.ht_ampdu = 0x17;                                 /* size 3, density 5 */
+    assert(iwm_sta_build(&sta, &iwm_sta_seq_up[2], buf) == IWM_OK);
+    assert(get32(buf + 20) == 0x12980000UL);
+    sta.ht_ampdu = 0x0e;                                 /* size 2, density 3 */
+    assert(iwm_sta_build(&sta, &iwm_sta_seq_up[5], buf) == IWM_OK);
+    assert(get32(buf + 20) == 0x11900000UL);
+    assert(iwm_sta_build(&sta, &iwm_sta_seq_pre[11], buf) == IWM_OK);  /* not flagged */
+    /* w19: the last ADD_STA of the association (it enables queue 4; Linux #102)
+     * still carried size 3 / density 5, Linux sent 0x10180000 on this AP. */
+    sta.ht_ampdu = 0x03;
+    assert(iwm_sta_seq_up[IWM_STA_UP - 1].id == 0x018 &&
+           (iwm_sta_seq_up[IWM_STA_UP - 1].flags & IWM_SS_STAHT));
+    assert(iwm_sta_build(&sta, &iwm_sta_seq_up[IWM_STA_UP - 1], buf) == IWM_OK);
+    assert(get32(buf + 20) == 0x10180000UL && get32(buf + 24) == 0x3ffa0000UL);
+    sta.ht_ampdu_valid = 0;
+    assert(iwm_sta_build(&sta, &iwm_sta_seq_up[IWM_STA_UP - 1], buf) == IWM_OK);
+    assert(get32(buf + 20) == 0x12980000UL);          /* no AP data: replayed */
+
+    /* The Linux tail #96-#99: MAC context, power with PM on, beacon filter,
+     * multicast filter with the solicited-node address of the own MAC. */
+    before = hw.cmds;
+    assert(iwm_sta_send_tail(&sta) == IWM_OK && hw.cmds == before + 4U);
+    assert(hw.ids[before] == 0x28 && hw.ids[before + 1] == 0xa9 &&
+           hw.ids[before + 2] == 0xd2 && hw.ids[before + 3] == 0xd0);
+    assert(get32(hw.last_mac + 0x64) == 1 && get32(hw.last_mac + 0x88) == 5 &&
+           get32(hw.last_mac + IWM_STA_MAC_FILTER_OFF) == 0x04U);
+    assert(get16(hw.last_pm + 4) == 0x1003 && get16(hw.last_pm + 6) == 25 &&
+           get32(hw.last_pm + 8) == 100000UL && hw.last_pm[34] == 20 &&
+           hw.last_pm[36] == 50);
+    assert(get32(hw.last_bf + 0) == 5 && get32(hw.last_bf + 8) == 0x48 &&
+           get32(hw.last_bf + 40) == 1);
+    assert(hw.last_mc[2] == 3 && memcmp(hw.last_mc + 4, AP, 6) == 0 &&
+           memcmp(hw.last_mc + 12, "\x33\x33\x00\x00\x00\x01", 6) == 0 &&
+           memcmp(hw.last_mc + 18, "\x01\x00\x5e\x00\x00\x01", 6) == 0 &&
+           memcmp(hw.last_mc + 24, "\x33\x33\xff\x33\x44\x55", 6) == 0);
+    assert(iwm_sta_send_tail(0) == IWM_EINVAL);
+    /* the tail left power management on; power_off sends the replayed table */
+    before = hw.cmds;
+    assert(iwm_sta_power_off(&sta) == IWM_OK && hw.cmds == before + 1U &&
+           hw.ids[before] == 0xa9 && get16(hw.last_pm + 4) == 0x0001);
+    assert(iwm_sta_power_off(0) == IWM_EINVAL);
+
+    /* Receive filter window: promiscuous data, then back. */
+    before = hw.cmds;
+    assert(iwm_sta_set_filter(&sta, IWM_MAC_FILTER_IN_PROMISC) == IWM_OK &&
+           hw.cmds == before + 1U && hw.ids[before] == 0x28 &&
+           get32(hw.last_mac + IWM_STA_MAC_FILTER_OFF) == 0x05U &&
+           sta.filter_or == 1UL);
+    assert(iwm_sta_set_filter(&sta, 0) == IWM_OK &&
+           get32(hw.last_mac + IWM_STA_MAC_FILTER_OFF) == 0x04U);
+    assert(iwm_sta_set_filter(0, 0) == IWM_EINVAL);
+    {
+        struct iwm_sta idle;
+        memset(&idle, 0, sizeof(idle));
+        assert(iwm_sta_send_tail(&idle) == IWM_ESTATE &&
+               iwm_sta_set_filter(&idle, 1) == IWM_ESTATE);
+    }
 
     /* Data path on queue 4 (enabled by the post-association set). */
     {

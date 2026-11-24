@@ -16,12 +16,52 @@ const uint8_t iwm_data_txcmd[IWM_TX_TXCMD_SIZE] = {
 };
 
 static uint8_t g_data_frame[IWM_DATA_FRAME_MAX];
+static uint8_t g_data_txcmd[IWM_TX_TXCMD_SIZE];
 
 static const uint8_t g_bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
 static int mac_eq(const uint8_t *a, const uint8_t *b)
 {
     return memcmp(a, b, 6) == 0;
+}
+
+uint8_t iwm_data_eapol_class(const uint8_t *eth, uint16_t len,
+                             uint16_t *key_info)
+{
+    unsigned ki;
+    int pairwise, ack, mic, install, secure;
+    if (key_info)
+        *key_info = 0;
+    if (!eth || len < IWM_DATA_ETH_HDR + 4U || eth[12] != 0x88 || eth[13] != 0x8e)
+        return 0;
+    if (eth[15] != 3U)                    /* EAPOL packet type: not a Key frame */
+        return 7;
+    if (len < IWM_DATA_ETH_HDR + 4U + 5U)
+        return 7;
+    ki = ((unsigned)eth[19] << 8) | eth[20];
+    if (key_info)
+        *key_info = (uint16_t)ki;
+    pairwise = (ki & 0x0008U) != 0;
+    install = (ki & 0x0040U) != 0;
+    ack = (ki & 0x0080U) != 0;
+    mic = (ki & 0x0100U) != 0;
+    secure = (ki & 0x0200U) != 0;
+    if (pairwise) {
+        if (ack && !mic)
+            return 1;
+        if (ack && mic && install)
+            return 3;
+        if (!ack && mic && secure)
+            return 4;
+        if (!ack && mic)
+            return 2;
+        return 7;
+    }
+    if (ack && mic && secure)
+        return 5;
+    if (!ack && mic && secure)
+        return 6;
+    return 7;
 }
 
 void iwm_data_init(struct iwm_data *d, struct iwm_tx_transport *tx)
@@ -40,13 +80,74 @@ void iwm_data_link(struct iwm_data *d, const uint8_t own[6],
     memcpy(d->own, own, 6);
     memcpy(d->bssid, bssid, 6);
     d->seq = 0;
+    iwm_data_clear_ptk(d);
+    d->secure = 0;
     d->up = 1;
 }
 
 void iwm_data_unlink(struct iwm_data *d)
 {
-    if (d)
+    if (d) {
         d->up = 0;
+        iwm_data_clear_ptk(d);
+        d->secure = 0;
+    }
+}
+
+void iwm_data_set_secure(struct iwm_data *d, int secure)
+{
+    if (d)
+        d->secure = secure ? 1U : 0U;
+}
+
+int iwm_data_set_ptk(struct iwm_data *d, const uint8_t key[16], uint8_t keyid)
+{
+    if (!d || !key || keyid > 3U)
+        return IWM_EINVAL;
+    d->ptk_valid = 0;
+    memcpy(d->ptk, key, 16);
+    d->ptk_id = keyid;
+    d->ptk_pn_lo = 0;
+    d->ptk_pn_hi = 0;
+    ++d->ptk_installs;
+    d->ptk_valid = 1;
+    return IWM_OK;
+}
+
+void iwm_data_clear_ptk(struct iwm_data *d)
+{
+    if (!d)
+        return;
+    d->ptk_valid = 0;
+    memset(d->ptk, 0, sizeof(d->ptk));
+    d->ptk_pn_lo = 0;
+    d->ptk_pn_hi = 0;
+}
+
+/* Insert the CCMP header after the 26-byte QoS header and set Protected.  The
+ * PN counts up from 1; byte layout as Linux iwl_mvm_set_tx_cmd_pn(). */
+static uint16_t ccmp_wrap(struct iwm_data *d, uint8_t *f, uint16_t flen,
+                          uint16_t cap)
+{
+    uint8_t *h;
+    uint16_t i;
+    if (flen < IWM_DATA_QOS_HDR || (uint32_t)flen + IWM_CCMP_HDR_LEN > cap)
+        return 0;
+    for (i = flen; i > IWM_DATA_QOS_HDR; --i)     /* open a gap, back to front */
+        f[i - 1U + IWM_CCMP_HDR_LEN] = f[i - 1U];
+    f[1] |= 0x40U;
+    if (++d->ptk_pn_lo == 0)
+        ++d->ptk_pn_hi;
+    h = f + IWM_DATA_QOS_HDR;
+    h[0] = (uint8_t)d->ptk_pn_lo;
+    h[1] = (uint8_t)(d->ptk_pn_lo >> 8);
+    h[2] = 0;
+    h[3] = (uint8_t)(0x20U | (d->ptk_id << 6));
+    h[4] = (uint8_t)(d->ptk_pn_lo >> 16);
+    h[5] = (uint8_t)(d->ptk_pn_lo >> 24);
+    h[6] = (uint8_t)d->ptk_pn_hi;
+    h[7] = (uint8_t)(d->ptk_pn_hi >> 8);
+    return (uint16_t)(flen + IWM_CCMP_HDR_LEN);
 }
 
 uint16_t iwm_data_eth_to_80211(struct iwm_data *d, const uint8_t *eth,
@@ -88,23 +189,53 @@ uint16_t iwm_data_eth_to_80211(struct iwm_data *d, const uint8_t *eth,
 
 int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
 {
-    uint16_t flen, seq = 0;
-    int rc;
+    uint16_t flen, seq = 0, info = 0;
+    uint8_t cls;
+    int rc, enc;
     if (!d || !d->tx)
         return IWM_EINVAL;
     if (!d->up)
         return IWM_ESTATE;
+    cls = iwm_data_eapol_class(eth, len, &info);
+    enc = d->ptk_valid;
+    if (d->secure && !enc && !cls) {      /* the port is still closed */
+        ++d->tx_held;
+        return IWM_ESTATE;
+    }
     flen = iwm_data_eth_to_80211(d, eth, len, g_data_frame,
                                  (uint16_t)sizeof(g_data_frame));
     if (!flen) {
         ++d->tx_err;
         return d->tx_last_rc = IWM_EINVAL;
     }
-    rc = iwm_tx_send_frame(d->tx, IWM_TX_DATA_QUEUE, iwm_data_txcmd,
+    memcpy(g_data_txcmd, iwm_data_txcmd, IWM_TX_TXCMD_SIZE);
+    if (cls) {
+        g_data_txcmd[IWM_DATA_TXCMD_PM_OFF] = (uint8_t)IWM_DATA_PM_MGMT;
+        g_data_txcmd[IWM_DATA_TXCMD_PM_OFF + 1U] = 0;
+    }
+    if (enc) {
+        flen = ccmp_wrap(d, g_data_frame, flen, (uint16_t)sizeof(g_data_frame));
+        if (!flen) {
+            ++d->tx_err;
+            return d->tx_last_rc = IWM_EINVAL;
+        }
+        g_data_txcmd[IWM_DATA_TXCMD_SEC_OFF] = IWM_DATA_SEC_CCM;
+        memcpy(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, d->ptk, 16);
+    }
+    rc = iwm_tx_send_frame(d->tx, IWM_TX_DATA_QUEUE, g_data_txcmd,
                            g_data_frame, flen, IWM_DATA_QOS_HDR, &seq);
+    if (enc)
+        memset(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, 0, 16);
     if (rc == IWM_OK) {
         d->seq = (uint16_t)((d->seq + 1U) & 0x0fffU);
         ++d->tx_ok;
+        if (enc)
+            ++d->tx_enc;
+        if (cls) {
+            ++d->eapol_tx[cls];
+            if (cls != 7)
+                d->eapol_tx_info = info;
+        }
     } else {
         ++d->tx_err;
     }
@@ -115,9 +246,9 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
                 uint8_t *eth, uint16_t cap, uint16_t *eth_len)
 {
     const uint8_t *f, *b;
-    uint32_t flen, hdr, blen;
-    uint8_t fc0, fc1;
-    int rc;
+    uint32_t flen, hdr, blen, crypt = 0;
+    uint8_t fc0, fc1, sa[6];
+    int rc, amsdu, i;
     if (!d || !p || !eth || !eth_len)
         return IWM_EINVAL;
     if (!d->up)
@@ -140,14 +271,25 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
         return IWM_ENOTSUP;
     }
     if (fc1 & 0x40U) {
-        ++d->rx_protected;
-        return IWM_ENOTSUP;
+        /* Protected: usable only when the firmware decrypted it (CCMP, MIC
+         * checked); the CCMP header is skipped below. */
+        uint16_t st = iwm_get_le16(p + IWM_RX_MPDU_STATUS_OFF);
+        if ((st & IWM_RX_MPDU_STATUS_SEC_MASK) != IWM_RX_MPDU_STATUS_SEC_CCM ||
+            !(st & IWM_RX_MPDU_STATUS_MIC_OK)) {
+            ++d->rx_protected;
+            return IWM_ENOTSUP;
+        }
+        crypt = IWM_CCMP_HDR_LEN;
     }
     if (fc0 & 0x40U) {                    /* null data / QoS null */
         ++d->rx_null;
         return IWM_ENOTSUP;
     }
-    if (mac_eq(f + 16, d->own)) {         /* own broadcast relayed back */
+    /* Hardware-split A-MSDU subframe: addr3 is stored byte-reversed. */
+    amsdu = (p[IWM_RX_MPDU_MFLG2_OFF] & IWM_RX_MPDU_MFLG2_AMSDU) != 0;
+    for (i = 0; i < 6; ++i)
+        sa[i] = f[16 + (amsdu ? 5 - i : i)];
+    if (mac_eq(sa, d->own)) {             /* own broadcast relayed back */
         ++d->rx_echo;
         return IWM_ENOTSUP;
     }
@@ -156,12 +298,22 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
      * the QoS control field; an HT AP sends it for link adaptation. */
     if ((fc0 & 0x80U) && (fc1 & 0x80U))
         hdr += 4U;
-    if ((fc0 & 0x80U) && (f[24] & 0x80U)) {
-        ++d->rx_amsdu;
+    if ((fc0 & 0x80U) && (f[24] & 0x80U) && !amsdu) {
+        ++d->rx_amsdu;                    /* aggregate that was not split */
         return IWM_ENOTSUP;
     }
     if (p[IWM_RX_MPDU_MFLG2_OFF] & IWM_RX_MPDU_MFLG2_PAD)
         hdr += 2U;
+    if (crypt) {
+        hdr += crypt;
+        if (!(d->rx_pkt_flags & IWM_RX_PKT_RADA)) {
+            if (flen < IWM_CCMP_MIC_LEN) {
+                ++d->rx_bad;
+                return IWM_EFORMAT;
+            }
+            flen -= IWM_CCMP_MIC_LEN;     /* the MIC is still in the frame */
+        }
+    }
     if (flen < hdr + IWM_DATA_SNAP_LEN) {
         ++d->rx_bad;
         return IWM_EFORMAT;
@@ -179,13 +331,24 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
         return IWM_EOVERFLOW;
     }
     memcpy(eth, f + 4, 6);                /* DA */
-    memcpy(eth + 6, f + 16, 6);           /* SA */
+    memcpy(eth + 6, sa, 6);               /* SA */
     eth[12] = b[6];
     eth[13] = b[7];
     memcpy(eth + IWM_DATA_ETH_HDR, b + IWM_DATA_SNAP_LEN,
            blen - IWM_DATA_SNAP_LEN);
     *eth_len = (uint16_t)(IWM_DATA_ETH_HDR + blen - IWM_DATA_SNAP_LEN);
     ++d->rx_ok;
+    if (crypt)
+        ++d->rx_decrypted;
+    {
+        uint16_t info;
+        uint8_t cls = iwm_data_eapol_class(eth, *eth_len, &info);
+        if (cls) {
+            ++d->eapol_rx[cls];
+            if (cls != 7)
+                d->eapol_rx_info = info;
+        }
+    }
     if (!(eth[0] & 0x01U))
         ++d->rx_ucast;
     else if (mac_eq(eth, g_bcast))
@@ -293,6 +456,84 @@ uint16_t iwm_data_dhcp_discover_full(const uint8_t own[6], uint32_t xid,
     o[n++] = 255;
     return iwm_data_dhcp_build(own, xid, (uint16_t)xid, bootp_flags, o,
                                (uint16_t)n, out, cap);
+}
+
+/* Option block shared by the two builders: [53 type] [50 ip] 55 57 61 145 255,
+ * the order dhcpcd uses.  Returns the length, 0 when the client id is too long
+ * for the 60-byte option area. */
+static unsigned dhcp_opts(uint8_t *o, uint8_t type, int with_ip, uint32_t ip,
+                          const uint8_t *cid, uint8_t cid_len)
+{
+    static const uint8_t prl[11] = { 1, 121, 3, 6, 12, 15, 26, 28, 33, 54, 119 };
+    unsigned n = 0, i;
+    o[n++] = 53; o[n++] = 1; o[n++] = type;
+    if (with_ip) {
+        o[n++] = 50; o[n++] = 4;
+        o[n++] = (uint8_t)(ip >> 24); o[n++] = (uint8_t)(ip >> 16);
+        o[n++] = (uint8_t)(ip >> 8); o[n++] = (uint8_t)ip;
+    }
+    o[n++] = 55; o[n++] = 11;
+    for (i = 0; i < sizeof(prl); ++i)
+        o[n++] = prl[i];
+    o[n++] = 57; o[n++] = 2; o[n++] = 0x05; o[n++] = 0xc0;      /* 1472 */
+    o[n++] = 61; o[n++] = cid_len;
+    for (i = 0; i < cid_len; ++i)
+        o[n++] = cid[i];
+    o[n++] = 145; o[n++] = 1; o[n++] = 1;       /* forcerenew nonce capable */
+    o[n++] = 255;
+    return n;
+}
+
+uint16_t iwm_data_dhcp_request_reboot(const uint8_t own[6], uint32_t xid,
+                                      uint16_t ip_id, uint32_t requested_ip,
+                                      const uint8_t *client_id, uint8_t cid_len,
+                                      uint8_t *out, uint16_t cap)
+{
+    uint8_t o[64];
+    unsigned n;
+    if (!own || !client_id || cid_len == 0 || cid_len > 19U)
+        return 0;
+    n = dhcp_opts(o, 3, 1, requested_ip, client_id, cid_len);
+    return iwm_data_dhcp_build(own, xid, ip_id, 0, o, (uint16_t)n, out, cap);
+}
+
+uint16_t iwm_data_dhcp_discover_cid(const uint8_t own[6], uint32_t xid,
+                                    uint16_t ip_id, uint16_t bootp_flags,
+                                    const uint8_t *client_id, uint8_t cid_len,
+                                    uint8_t *out, uint16_t cap)
+{
+    uint8_t o[64];
+    unsigned n;
+    if (!own || !client_id || cid_len == 0 || cid_len > 19U)
+        return 0;
+    n = dhcp_opts(o, 1, 0, 0, client_id, cid_len);
+    return iwm_data_dhcp_build(own, xid, ip_id, bootp_flags, o, (uint16_t)n,
+                               out, cap);
+}
+
+uint16_t iwm_data_arp_request(const uint8_t own[6], uint32_t sender_ip,
+                              uint32_t target_ip, uint8_t *out, uint16_t cap)
+{
+    uint8_t *a;
+    if (!own || !out || cap < IWM_DATA_ARP_LEN)
+        return 0;
+    memset(out, 0, IWM_DATA_ARP_LEN);
+    memcpy(out, g_bcast, 6);
+    memcpy(out + 6, own, 6);
+    out[12] = 0x08;                       /* ARP */
+    out[13] = 0x06;
+    a = out + 14;
+    a[1] = 1;                             /* Ethernet */
+    a[2] = 0x08;                          /* IPv4 */
+    a[4] = 6;
+    a[5] = 4;
+    a[7] = 1;                             /* request */
+    memcpy(a + 8, own, 6);
+    a[14] = (uint8_t)(sender_ip >> 24); a[15] = (uint8_t)(sender_ip >> 16);
+    a[16] = (uint8_t)(sender_ip >> 8); a[17] = (uint8_t)sender_ip;
+    a[24] = (uint8_t)(target_ip >> 24); a[25] = (uint8_t)(target_ip >> 16);
+    a[26] = (uint8_t)(target_ip >> 8); a[27] = (uint8_t)target_ip;
+    return IWM_DATA_ARP_LEN;
 }
 
 uint16_t iwm_data_dhcp_discover_flags(const uint8_t own[6], uint32_t xid,

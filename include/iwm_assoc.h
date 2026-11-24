@@ -40,8 +40,27 @@
 #define IWM_ASSOC_AUTH_TIMEOUT_MS    300UL
 #define IWM_ASSOC_ASSOC_TIMEOUT_MS   500UL
 #define IWM_ASSOC_MAX_TRIES          3U
-#define IWM_ASSOC_FRAME_MAX          160U
+#define IWM_ASSOC_FRAME_MAX          192U   /* was 160; 5 GHz + RSN + HT: 155 */
+#define IWM_ASSOC_SEC_MAX            48U
 #define IWM_ASSOC_AID_MASK           0x3fffU
+
+/* HT capabilities announced in the association request.  1: exactly what Linux
+ * sent to this AP (d38 capture): capability info 0x19e7 (20/40 MHz, SGI-40,
+ * 40 MHz DSSS/CCK, A-MSDU 7935 added to the 20 MHz items), highest rate 300,
+ * and the Extended Capabilities element (id 127) that follows it.  Linux
+ * announces 40 MHz while its PHY context is 20 MHz, the same as the replayed
+ * one.  0: the 20 MHz-only element used until d44 (capability info 0x01a5,
+ * highest rate 144, no Extended Capabilities element). */
+#ifndef IWM_ASSOC_HT_LINUX
+#define IWM_ASSOC_HT_LINUX           1
+#endif
+/* Bytes of the HT block (HT capabilities, then Extended Capabilities) added to
+ * the request when the HT policy applies. */
+#if IWM_ASSOC_HT_LINUX
+#define IWM_ASSOC_HT_BLOCK           38U
+#else
+#define IWM_ASSOC_HT_BLOCK           28U
+#endif
 
 enum iwm_assoc_state {
     IWM_AS_IDLE = 0,
@@ -99,7 +118,58 @@ struct iwm_assoc {
     uint32_t tx_auth;
     uint32_t tx_assoc;
     uint32_t rx_ignored;
+    /* Security element for the association request (RSN, id 48, or WPA,
+     * vendor 00:50:f2:01), built by iwm_wpa_build_ie() and set before
+     * iwm_assoc_start().  Empty: an open association; a BSS that advertises
+     * privacy is then refused as before. */
+    uint8_t sec_len;
+    uint8_t sec[IWM_ASSOC_SEC_MAX];
+    uint16_t req_cap;         /* capability field of the last association request */
 };
+
+/* ---- WPA / WPA2 (PSK and 802.1X): the association side only.  The 4-way
+ * handshake and the keys are the supplicant's (WPA_SUPPLICANT.EXE through the
+ * key OIDs); the driver chooses what the request announces from the BSS's
+ * element, OID_802_11_AUTHENTICATION_MODE and OID_802_11_ENCRYPTION_STATUS, as
+ * a Windows NDIS 5.1 miniport does, and returns it through
+ * OID_802_11_ASSOCIATION_INFORMATION so that message 2 repeats it exactly. */
+#define IWM_WPA_CIPHER_WEP40   0x01U
+#define IWM_WPA_CIPHER_TKIP    0x02U
+#define IWM_WPA_CIPHER_CCMP    0x04U
+#define IWM_WPA_CIPHER_WEP104  0x08U
+#define IWM_WPA_CIPHER_OTHER   0x80U
+#define IWM_WPA_AKM_8021X      0x01U
+#define IWM_WPA_AKM_PSK        0x02U
+#define IWM_WPA_AKM_OTHER      0x80U   /* FT, SHA-256, SAE and the rest */
+#define IWM_RSN_CAP_MFPR       0x0040U /* management frame protection required */
+
+struct iwm_wpa_info {
+    uint8_t rsn;              /* 1: RSN element, 0: WPA vendor element */
+    uint8_t group;            /* IWM_WPA_CIPHER_* of the group cipher (one) */
+    uint8_t group_suite[4];
+    uint8_t pairwise;         /* IWM_WPA_CIPHER_* mask of the pairwise ciphers */
+    uint8_t akm;              /* IWM_WPA_AKM_* mask */
+    uint16_t caps;            /* RSN capabilities (0 for WPA) */
+};
+
+/* Parse a whole element (id and length included).  IWM_OK, or IWM_EFORMAT. */
+int iwm_wpa_parse_ie(const uint8_t *ie, unsigned len, struct iwm_wpa_info *out);
+/* The security element of a scan result: the RSN element when rsn is set,
+ * else the WPA element, searched in ies[] and then sec[].  Returns a pointer
+ * to it (id first) or NULL; *len is its total length. */
+const uint8_t *iwm_wpa_find_ie(const struct iwm_scan_result *bss, int rsn,
+                               unsigned *len);
+/* Build the element for an association: auth_mode and enc_status are the
+ * NDIS values (IWM_AUTH_*, IWM_ENCRYPTION_*).  Returns its length (22 for RSN,
+ * 24 for WPA), 0 when the modes ask for no security (open, shared, WEP), or
+ * IWM_ENOTSUP when the BSS offers nothing that matches (no element of that
+ * generation, the chosen cipher or AKM not offered, a group cipher other than
+ * TKIP or CCMP, management frame protection required). */
+int iwm_wpa_build_ie(const struct iwm_scan_result *bss, uint32_t auth_mode,
+                     uint32_t enc_status, uint8_t *out, unsigned cap);
+/* Set the element the next iwm_assoc_start() announces (len 0 clears it). */
+void iwm_assoc_set_security(struct iwm_assoc *as, const uint8_t *ie,
+                            unsigned len);
 
 void iwm_assoc_init(struct iwm_assoc *as, struct iwm_adapter *adapter,
                     const struct iwm_assoc_ops *ops, void *ctx);
@@ -114,6 +184,13 @@ int iwm_assoc_select_band(const struct iwm_scan_cache *cache,
                           const uint8_t *ssid, uint8_t ssid_length,
                           const uint8_t *bssid, uint32_t max_khz,
                           struct iwm_scan_result *out);
+
+/* Same with a lower limit as well: BSSs with min_khz <= channel < max_khz (0:
+ * no limit on that side).  min_khz 3000000 and max_khz 0 selects 5 GHz only. */
+int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
+                           const uint8_t *ssid, uint8_t ssid_length,
+                           const uint8_t *bssid, uint32_t min_khz,
+                           uint32_t max_khz, struct iwm_scan_result *out);
 
 /* An HT AP sends an ADDBA Request (Block Ack action, category 3 action 0) for
  * TID 0 right after association (Linux log: Linux answered 24 ms after its

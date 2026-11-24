@@ -272,6 +272,8 @@ ssidconnect.exe /SCAN [/NOSCAN] [options]
 /WPACONF file           Persistent existing config; never deleted
 /SD                     Stop old DHCP and delete lanN; connect mode restarts it
 /NOSCAN                 Reuse the driver's existing scan cache
+/BSSID xx:xx:xx:xx:xx:xx
+                        Associate only to this BSSID (open networks only)
 /QUIET                  Print errors only
 /? | /H | /HELP         Show help
 ```

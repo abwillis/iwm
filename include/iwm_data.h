@@ -16,17 +16,48 @@
  * RX: a REPLY_RX_MPDU payload carrying a FromDS data frame from the BSS
  * becomes an Ethernet II frame (DA = addr1, SA = addr3).  The 2-byte pad the
  * firmware inserts after a 26-byte QoS header (descriptor mac_flags2 bit 5,
- * Linux IWL_RX_MPDU_MFLG2_PAD) is skipped.  Protected, A-MSDU, null-data and
- * own-echo frames are dropped and counted. */
+ * Linux IWL_RX_MPDU_MFLG2_PAD) is skipped.  The 9000 hardware de-aggregates
+ * A-MSDUs: every subframe arrives as its own descriptor with mac_flags2 bit 6
+ * set and the MAC header copied, addr3 byte-reversed (Linux
+ * iwl_mvm_flip_address); the source address is that reversed addr3.  Only an
+ * A-MSDU that was not de-aggregated (QoS bit without the descriptor flag), a
+ * protected frame the firmware did not decrypt, null data and an own echo are
+ * dropped and counted.
+ *
+ * WPA2 (CCMP): the 4-way handshake is the supplicant's; its key OIDs end in
+ * iwm_data_set_ptk() (pairwise key) and ADD_STA_KEY (iwm_sta_set_key()).  With
+ * a pairwise key every TX frame gets the Protected bit and an 8-byte CCMP
+ * header after the 802.11 header, and its TX command carries the key
+ * (sec_ctl 2, key at offset 20): the firmware encrypts and appends the MIC.
+ * On RX the firmware decrypts with the key in its station table and marks the
+ * descriptor (status sec = CCM, MIC ok); the CCMP header (and the MIC, unless
+ * the firmware stripped it: RADA flag of the packet header) is removed here.
+ * Until the pairwise key is installed only EAPOL frames are sent on a secured
+ * association (the controlled port of mac80211). */
 
 #define IWM_DATA_ETH_HDR        14U
 #define IWM_DATA_ETH_MAX        1514U
 #define IWM_DATA_QOS_HDR        26U
 #define IWM_DATA_SNAP_LEN       8U
-#define IWM_DATA_FRAME_MAX      (IWM_DATA_QOS_HDR + IWM_DATA_SNAP_LEN + 1500U)
+#define IWM_CCMP_HDR_LEN        8U
+#define IWM_CCMP_MIC_LEN        8U
+#define IWM_DATA_FRAME_MAX      (IWM_DATA_QOS_HDR + IWM_CCMP_HDR_LEN + \
+                                 IWM_DATA_SNAP_LEN + 1500U)
+/* TX command (iwl_tx_cmd): sec_ctl at 17 (TX_CMD_SEC_CCM = 2), key[16] at 20. */
+#define IWM_DATA_TXCMD_SEC_OFF  17U
+#define IWM_DATA_TXCMD_KEY_OFF  20U
+#define IWM_DATA_SEC_CCM        0x02U
+/* RX descriptor status word (le16 at IWM_RX_MPDU_STATUS_OFF): bits 8-10 hold
+ * the security type (2 = CCM), bit 6 the MIC check.  The packet header's
+ * RADA bit (FH_RSCSR_RADA_EN) says the firmware stripped the MIC. */
+#define IWM_RX_MPDU_STATUS_MIC_OK   0x0040U
+#define IWM_RX_MPDU_STATUS_SEC_MASK 0x0700U
+#define IWM_RX_MPDU_STATUS_SEC_CCM  0x0200U
+#define IWM_RX_PKT_RADA             0x04000000UL
 #define IWM_DATA_TID            0U
 #define IWM_RX_MPDU_MFLG2_OFF   3U
 #define IWM_RX_MPDU_MFLG2_PAD   0x20U
+#define IWM_RX_MPDU_MFLG2_AMSDU 0x40U   /* hardware de-aggregated subframe */
 
 struct iwm_data {
     struct iwm_tx_transport *tx;
@@ -48,13 +79,54 @@ struct iwm_data {
     uint32_t rx_amsdu;
     uint32_t rx_null;
     uint32_t rx_bad;          /* hardware status, truncation, non-SNAP */
+    /* EAPOL frames by class (iwm_data_eapol_class): 1-4 messages 1-4 of the
+     * 4-way handshake, 5-6 the group key handshake, 7 other EAPOL (EAP, start,
+     * logoff), counted when delivered (rx) or queued (tx). */
+    uint32_t eapol_rx[8];
+    uint32_t eapol_tx[8];
+    uint16_t eapol_rx_info;   /* key information field of the last EAPOL-Key RX */
+    uint16_t eapol_tx_info;
+    /* WPA2 / CCMP.  secure: the association announced a security element, so
+     * data waits for the pairwise key.  ptk_valid is set last and cleared
+     * first, so a transmit racing a key change never sees a half-written key. */
+    uint8_t secure;
+    uint8_t ptk_valid;
+    uint8_t ptk_id;
+    uint8_t ptk[16];
+    uint32_t ptk_pn_lo;       /* last PN used (48 bits: lo, then hi) */
+    uint16_t ptk_pn_hi;
+    uint32_t rx_pkt_flags;    /* packet header word of the frame being received */
+    uint32_t tx_enc;          /* frames sent encrypted */
+    uint32_t tx_held;         /* non-EAPOL frames held back until the key is in */
+    uint32_t rx_decrypted;    /* protected frames the firmware decrypted */
+    uint32_t ptk_installs;
 };
+
+/* Class of an Ethernet frame for the EAPOL counters: 0 not EAPOL (ethertype
+ * 0x888E), else as above.  Key information bits (big endian): 3 pairwise, 6
+ * install, 7 ack, 8 MIC, 9 secure.  Message 1: pairwise, ack, no MIC.
+ * Message 2: pairwise, MIC, no ack, no secure.  Message 3: pairwise, ack, MIC,
+ * install.  Message 4: pairwise, MIC, secure, no ack.  Group message 1: group,
+ * ack, MIC, secure.  Group message 2: group, MIC, secure, no ack. */
+uint8_t iwm_data_eapol_class(const uint8_t *eth, uint16_t len,
+                             uint16_t *key_info);
+/* pm_frame_timeout of the TX command (offset 52 of iwm_data_txcmd), 2 for
+ * EAPOL (Linux PM_FRAME_MGMT for IEEE80211_TX_CTRL_PORT_CTRL_PROTO frames). */
+#define IWM_DATA_TXCMD_PM_OFF   52U
+#define IWM_DATA_PM_MGMT        2U
 
 void iwm_data_init(struct iwm_data *d, struct iwm_tx_transport *tx);
 /* Associated: start converting frames for this BSS. */
 void iwm_data_link(struct iwm_data *d, const uint8_t own[6],
                    const uint8_t bssid[6]);
 void iwm_data_unlink(struct iwm_data *d);
+/* The association announced a security element (WPA / WPA2).  Call after
+ * iwm_data_link(); until a pairwise key follows only EAPOL is transmitted. */
+void iwm_data_set_secure(struct iwm_data *d, int secure);
+/* Pairwise CCMP key accepted by the firmware (iwm_sta_set_key()); the packet
+ * number restarts.  Returns IWM_EINVAL for a key id above 3. */
+int iwm_data_set_ptk(struct iwm_data *d, const uint8_t key[16], uint8_t keyid);
+void iwm_data_clear_ptk(struct iwm_data *d);
 
 /* Ethernet II -> 802.11 QoS data into out (cap bytes); returns the frame
  * length or 0 when the frame cannot be converted. */
@@ -87,6 +159,29 @@ uint16_t iwm_data_dhcp_build(const uint8_t own[6], uint32_t xid,
 uint16_t iwm_data_dhcp_discover_full(const uint8_t own[6], uint32_t xid,
                                      uint16_t bootp_flags, uint8_t *out,
                                      uint16_t cap);
+/* Frames for the data-path experiments, all Ethernet II from own.  The Linux
+ * capture on this AP (fradypondfarms Guest) shows dhcpcd sending a DHCPREQUEST
+ * for its previous address (INIT-REBOOT: option 50, no server id, no ciaddr,
+ * BOOTP flags 0) that the AP's server answers with an ACK 10 ms later, while
+ * no OS/2 DHCPDISCOVER has ever been answered.  dhcp_request_reboot() builds
+ * that request with the same option order as dhcpcd (53 REQUEST, 50, 55, 57,
+ * 61, 145), dhcp_discover_cid() the matching DISCOVER (53, 55, 57, 61, 145).
+ * client_id is the option 61 value (type byte first), cid_len at most 19.  IPs
+ * are host-order words (192.168.10.21 = 0xC0A80A15).  Both return
+ * IWM_DATA_DHCP_LEN, or 0 on bad arguments. */
+uint16_t iwm_data_dhcp_request_reboot(const uint8_t own[6], uint32_t xid,
+                                      uint16_t ip_id, uint32_t requested_ip,
+                                      const uint8_t *client_id, uint8_t cid_len,
+                                      uint8_t *out, uint16_t cap);
+uint16_t iwm_data_dhcp_discover_cid(const uint8_t own[6], uint32_t xid,
+                                    uint16_t ip_id, uint16_t bootp_flags,
+                                    const uint8_t *client_id, uint8_t cid_len,
+                                    uint8_t *out, uint16_t cap);
+/* ARP request who-has target_ip tell sender_ip, broadcast; 42 bytes
+ * (IWM_DATA_ARP_LEN).  sender_ip 0 builds an ARP probe. */
+#define IWM_DATA_ARP_LEN        42U
+uint16_t iwm_data_arp_request(const uint8_t own[6], uint32_t sender_ip,
+                              uint32_t target_ip, uint8_t *out, uint16_t cap);
 /* RX MPDU payload (descriptor + frame) -> Ethernet II.
  *   IWM_OK       converted, *eth_len set
  *   IWM_ENOTSUP  not a data frame for this station (counted)

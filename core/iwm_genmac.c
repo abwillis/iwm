@@ -55,8 +55,53 @@ static uint32_t scan_list_size(const struct iwm_scan_cache *cache)
     if (!cache)
         return size;
     for (i = 0; i < cache->count; ++i)
-        size += IWM_ALIGN_UP(IWM_BSSID_EX_FIXED + cache->result[i].ie_length, 4U);
+        size += IWM_ALIGN_UP(IWM_BSSID_EX_FIXED + cache->result[i].ie_length +
+                             cache->result[i].sec_len, 4U);
     return size;
+}
+
+/* NDIS_802_11_ASSOCIATION_INFORMATION, 40 bytes then the request IEs:
+ *   0 Length, 4 AvailableRequestFixedIEs (u16), 6 Capabilities, 8 ListenInterval,
+ *   10 CurrentAPAddress[6], 16 RequestIELength, 20 OffsetRequestIEs,
+ *   24 AvailableResponseFixedIEs (u16), 26 Capabilities, 28 StatusCode,
+ *   30 AssociationId, 32 ResponseIELength, 36 OffsetResponseIEs.
+ * Available flags: request 1 capabilities, 2 listen interval, 4 AP address;
+ * response 1 capabilities, 2 status code, 4 association id. */
+#define IWM_AI_FIXED 40U
+
+static void store_u16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+}
+
+static int put_assoc_info(struct iwm_adapter *a, struct iwm_oid_request *r)
+{
+    uint8_t out[IWM_AI_FIXED + sizeof(a->ai_ie)];
+    uint32_t len = IWM_AI_FIXED;
+    memset(out, 0, sizeof(out));
+    if (a->connected && a->ai_valid) {
+        store_u16(out + 4, 7);
+        store_u16(out + 6, a->ai_req_cap);
+        store_u16(out + 8, a->ai_listen);
+        memcpy(out + 10, a->ai_ap, 6);
+        store_u32(out + 16, a->ai_ie_len);
+        store_u32(out + 20, a->ai_ie_len ? IWM_AI_FIXED : 0);
+        store_u16(out + 24, 7);
+        store_u16(out + 26, a->ai_resp_cap);
+        store_u16(out + 28, a->ai_status);
+        store_u16(out + 30, a->ai_aid);
+        if (a->ai_ie_len) {
+            memcpy(out + IWM_AI_FIXED, a->ai_ie, a->ai_ie_len);
+            len += a->ai_ie_len;
+        }
+    }
+    store_u32(out, len);
+    if (!r->data || r->data_length < len) {
+        r->bytes_done = len;
+        return IWM_EOVERFLOW;
+    }
+    return put(r, out, len);
 }
 
 static int put_scan_list(struct iwm_adapter *a, struct iwm_oid_request *r)
@@ -78,7 +123,8 @@ static int put_scan_list(struct iwm_adapter *a, struct iwm_oid_request *r)
     if (cache) {
         for (i = 0; i < cache->count; ++i) {
             const struct iwm_scan_result *s = &cache->result[i];
-            uint32_t record = IWM_ALIGN_UP(IWM_BSSID_EX_FIXED + s->ie_length, 4U);
+            uint32_t ielen = (uint32_t)s->ie_length + s->sec_len;
+            uint32_t record = IWM_ALIGN_UP(IWM_BSSID_EX_FIXED + ielen, 4U);
             store_u32(out + off, record);
             memcpy(out + off + 4, s->bssid, sizeof(s->bssid));
             store_u32(out + off + 12, s->ssid_length);
@@ -92,9 +138,12 @@ static int put_scan_list(struct iwm_adapter *a, struct iwm_oid_request *r)
             store_u32(out + off + 76, 16); /* FH configuration length */
             store_u32(out + off + 92, s->infrastructure_mode);
             memcpy(out + off + 96, s->rates, sizeof(s->rates));
-            store_u32(out + off + 112, s->ie_length);
+            store_u32(out + off + 112, ielen);
             if (s->ie_length)
                 memcpy(out + off + IWM_BSSID_EX_FIXED, s->ies, s->ie_length);
+            if (s->sec_len)                 /* elements that did not fit ies[] */
+                memcpy(out + off + IWM_BSSID_EX_FIXED + s->ie_length, s->sec,
+                       s->sec_len);
             off += record;
         }
     }
@@ -106,6 +155,7 @@ static int put_scan_list(struct iwm_adapter *a, struct iwm_oid_request *r)
 int iwm_genmac_oid_get(struct iwm_adapter *a, struct iwm_oid_request *r)
 {
     struct iwm_ndis_ssid ssid;
+    uint32_t value;
     if (!a || !r)
         return IWM_EINVAL;
     switch (r->oid) {
@@ -124,7 +174,9 @@ int iwm_genmac_oid_get(struct iwm_adapter *a, struct iwm_oid_request *r)
     case OID_PRIVATE_WRAPPER_STATUSCHANGE: return put_u32(r, a->status_generation);
     case OID_PRIVATE_WRAPPER_GENMAC_VERSION: return put_u32(r, IWM_GENMAC_VERSION);
     case OID_PRIVATE_WRAPPER_WINDRIVER_NIFNAME:
-        return put(r, "IWMAC.NIF", 10);
+        /* XWLAN reads the title of this adapter from <MPTS macs dir>\<this
+         * name>; the installed NIF is IWM32.NIF (install/IWM32.NIF). */
+        return put(r, "IWM32.NIF", 10);
     case OID_GEN_LINK_SPEED:
         /* NDIS reports units of 100 bits/second. */
         return put_u32(r, a->link_speed_kbps * 10UL);
@@ -157,15 +209,89 @@ int iwm_genmac_oid_get(struct iwm_adapter *a, struct iwm_oid_request *r)
     case OID_802_11_AUTHENTICATION_MODE:
         return put_u32(r, a->authentication_mode);
     case OID_802_11_ENCRYPTION_STATUS:
-        return put_u32(r, a->encryption_status);
+        /* NDIS 5.1: a cipher that is enabled but has no key installed reads
+         * back as "...KeyAbsent", and as "...Enabled" once the key is in.  A
+         * supplicant sets Encryption3Enabled and checks for
+         * Encryption3KeyAbsent to learn that the adapter does CCMP, and XWLAN
+         * treats KeyAbsent as "not connected yet".  Only AES (CCMP) can be
+         * keyed here, so TKIP and WEP read back as they were set, which
+         * correctly shows them as unsupported. */
+        value = a->encryption_status;
+        if (value == IWM_ENCRYPTION_AES_ENABLED && !a->pairwise_key)
+            value = IWM_ENCRYPTION_AES_KEY_ABSENT;
+        return put_u32(r, value);
     case OID_802_11_PRIVACY_FILTER:
         return put_u32(r, a->privacy_filter);
     case OID_802_11_BSSID_LIST:
         return put_scan_list(a, r);
+    case OID_802_11_ASSOCIATION_INFORMATION:
+        return put_assoc_info(a, r);
     default:
         r->ndis_status = IWM_NDIS_STATUS_NOT_SUPPORTED;
         return IWM_ENOTSUP;
     }
+}
+
+/* NDIS_802_11_KEY: Length, KeyIndex, KeyLength (3 x le32), BSSID (6 bytes at
+ * offset 12), KeyRSC (le64) and KeyMaterial.  The supplicant's compiler decides
+ * the padding before the 64-bit KeyRSC, so KeyMaterial sits at Length -
+ * KeyLength (32 with natural alignment, 28 packed) and KeyRSC takes the eight
+ * bytes just before it.  NDIS_802_11_REMOVE_KEY: Length, KeyIndex, BSSID. */
+#define IWM_KEY_HDR_MIN      18U     /* through the BSSID */
+#define IWM_KEY_INDEX_TX     0x80000000UL
+#define IWM_KEY_INDEX_PAIR   0x40000000UL
+#define IWM_KEY_INDEX_RSC    0x20000000UL
+#define IWM_KEY_INDEX_MASK   0x000000ffUL
+
+static int key_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
+{
+    const uint8_t *d = (const uint8_t *)r->data;
+    struct iwm_key_req *k = &a->key_req;
+    uint32_t length, index, keylen = 0, off;
+    int remove = r->oid == OID_802_11_REMOVE_KEY;
+
+    r->ndis_status = IWM_NDIS_STATUS_INVALID_DATA;
+    if (!d || r->data_length < 8U + 6U)
+        return IWM_EINVAL;
+    length = iwm_get_le32(d);
+    index = iwm_get_le32(d + 4);
+    if (length > r->data_length || length < 8U + 6U)
+        return IWM_EINVAL;
+    memset(k, 0, sizeof(*k));
+    k->remove = (uint8_t)remove;
+    k->pairwise = (index & IWM_KEY_INDEX_PAIR) ? 1U : 0U;
+    k->tx = (index & IWM_KEY_INDEX_TX) ? 1U : 0U;
+    k->index = (uint8_t)(index & IWM_KEY_INDEX_MASK);
+    if (remove) {
+        memcpy(k->bssid, d + 8, 6);
+        k->pending = 1;
+        r->bytes_done = length;
+        r->ndis_status = 0;
+        return IWM_OK;
+    }
+    if (length < IWM_KEY_HDR_MIN || r->data_length < 12U)
+        return IWM_EINVAL;
+    keylen = iwm_get_le32(d + 8);
+    if (keylen == 0 || keylen > IWM_KEY_MAX || length < keylen ||
+        length - keylen < IWM_KEY_HDR_MIN) {
+        return IWM_EINVAL;
+    }
+    off = length - keylen;
+    if (keylen != 16U) {                  /* TKIP (32), WEP (5, 13): no */
+        r->ndis_status = IWM_NDIS_STATUS_NOT_SUPPORTED;
+        return IWM_ENOTSUP;
+    }
+    memcpy(k->bssid, d + 12, 6);
+    k->keylen = (uint8_t)keylen;
+    memcpy(k->key, d + off, keylen);
+    if ((index & IWM_KEY_INDEX_RSC) && off >= IWM_KEY_HDR_MIN + 8U) {
+        k->rsc_valid = 1;
+        memcpy(k->rsc, d + off - 8U, 8);
+    }
+    k->pending = 1;
+    r->bytes_done = length;
+    r->ndis_status = 0;
+    return IWM_OK;
 }
 
 int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
@@ -179,6 +305,23 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
         if (!r->data || r->data_length < sizeof(*ssid)) return IWM_EINVAL;
         ssid = (const struct iwm_ndis_ssid *)r->data;
         if (ssid->length > sizeof(a->ssid)) return IWM_EINVAL;
+        /* d56: wpa_supplicant "disconnects" by setting a random 32-byte
+         * SSID with control bytes (w30: the driver scanned 4 times for it,
+         * blocking the single-threaded supplicant for up to 11 s).  An empty
+         * SSID or one with a control byte means: leave, do not search. */
+        {
+            uint32_t k;
+            for (k = 0; k < ssid->length && ssid->ssid[k] >= 0x20U; ++k)
+                ;
+            if (ssid->length == 0 || k < ssid->length) {
+                a->ssid_length = 0;
+                if (a->connected || a->assoc_request == 1)
+                    a->assoc_request = 2;
+                ++a->status_generation;
+                r->bytes_done = sizeof(*ssid);
+                return IWM_OK;
+            }
+        }
         memcpy(a->ssid, ssid->ssid, ssid->length);
         a->ssid_length = (uint8_t)ssid->length;
         /* Policy: a non-empty SSID asks for association once the runtime
@@ -263,11 +406,13 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
         r->bytes_done = sizeof(value);
         return IWM_OK;
     case OID_802_11_ADD_WEP:
-    case OID_802_11_ADD_KEY:
-    case OID_802_11_REMOVE_KEY:
-        /* Key-command construction is a required milestone before WPA traffic. */
+        ++a->key_oids;                    /* WEP is not supported */
         r->ndis_status = IWM_NDIS_STATUS_NOT_SUPPORTED;
         return IWM_ENOTSUP;
+    case OID_802_11_ADD_KEY:
+    case OID_802_11_REMOVE_KEY:
+        ++a->key_oids;
+        return key_oid_set(a, r);
     default:
         r->ndis_status = IWM_NDIS_STATUS_NOT_SUPPORTED;
         return IWM_ENOTSUP;
@@ -342,11 +487,34 @@ void iwm_genmac_link_up(struct iwm_adapter *a, const uint8_t bssid[6],
     ++a->status_generation;
 }
 
+void iwm_genmac_set_assoc_info(struct iwm_adapter *a, uint16_t req_cap,
+                               uint16_t listen, const uint8_t ap[6],
+                               const uint8_t *ie, uint8_t ie_len,
+                               uint16_t resp_cap, uint16_t status, uint16_t aid)
+{
+    if (!a || !ap)
+        return;
+    a->ai_valid = 1;
+    a->ai_req_cap = req_cap;
+    a->ai_listen = listen;
+    memcpy(a->ai_ap, ap, 6);
+    a->ai_ie_len = 0;
+    if (ie && ie_len && ie_len <= sizeof(a->ai_ie)) {
+        memcpy(a->ai_ie, ie, ie_len);
+        a->ai_ie_len = ie_len;
+    }
+    a->ai_resp_cap = resp_cap;
+    a->ai_status = status;
+    a->ai_aid = aid;
+}
+
 void iwm_genmac_link_down(struct iwm_adapter *a)
 {
     if (!a)
         return;
     a->connected = 0;
+    a->ai_valid = 0;
+    a->pairwise_key = 0;
     memset(a->bssid, 0, sizeof(a->bssid));
     if (a->state == IWM_ADAPTER_ASSOCIATED || a->state == IWM_ADAPTER_SCANNING)
         a->state = IWM_ADAPTER_READY;

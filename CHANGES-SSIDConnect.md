@@ -1,5 +1,10 @@
 # Changes
 
+## 0.8
+
+- Added `/BSSID xx:xx:xx:xx:xx:xx` to associate with one specific access point (open networks only). It sets `OID_802_11_BSSID` before `OID_802_11_SSID`; a connect without `/BSSID` resets it to "any" (all-ones), so an earlier `/BSSID` run is not inherited.
+- `/BSSID` is rejected with `/SCAN`, `/DISC`, `/WPA`, and `/WPACONF`; all-zero, all-ones, and group addresses are rejected.
+
 ## 0.7
 
 - Added `/WPA auto|wpa|wpa2|wpa3|transition` to generate a temporary `wpa_supplicant` configuration and launch `WPA_SUPPLICANT.EXE`.

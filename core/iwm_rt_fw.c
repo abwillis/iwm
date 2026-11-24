@@ -271,8 +271,10 @@ void iwm_rt_fw_paging_cmd(const struct iwm_rt_fw *rt, uint8_t *out)
                  IWM_PAGING_PAGE_SHIFT);
 }
 
-static int cmd_wait(struct iwm_rt_fw *rt, uint8_t cmd, uint8_t group,
-                    const void *payload, uint16_t len)
+/* Response payload goes to buf (cap bytes); cmd_wait() uses rt->scratch. */
+static int cmd_wait_buf(struct iwm_rt_fw *rt, uint8_t cmd, uint8_t group,
+                        const void *payload, uint16_t len, uint8_t *buf,
+                        uint16_t cap)
 {
     uint16_t seq = 0;
     int rc;
@@ -280,8 +282,8 @@ static int cmd_wait(struct iwm_rt_fw *rt, uint8_t cmd, uint8_t group,
         rt->fail_cmd = cmd;
         return IWM_EIO;
     }
-    rt->rxq->resp_buf = rt->scratch;
-    rt->rxq->resp_cap = (uint16_t)sizeof(rt->scratch);
+    rt->rxq->resp_buf = buf;
+    rt->rxq->resp_cap = cap;
     rc = iwm_tx_send_cmd(rt->tx, cmd, group, payload, len, &seq);
     if (rc == IWM_OK)
         rc = iwm_rx_wait_resp(rt->rxq, seq, IWM_RT_CMD_TIMEOUT_US);
@@ -304,6 +306,13 @@ static int cmd_wait(struct iwm_rt_fw *rt, uint8_t cmd, uint8_t group,
         }
     }
     return rc;
+}
+
+static int cmd_wait(struct iwm_rt_fw *rt, uint8_t cmd, uint8_t group,
+                    const void *payload, uint16_t len)
+{
+    return cmd_wait_buf(rt, cmd, group, payload, len, rt->scratch,
+                        (uint16_t)sizeof(rt->scratch));
 }
 
 /* Send one replayed command: payload from the table (zero-filled past the
@@ -367,6 +376,28 @@ int iwm_rt_fw_send(struct iwm_rt_fw *rt, uint16_t id, const uint8_t *payload,
     if (rc == IWM_OK && resp && resp_cap)
         memcpy(resp, rt->scratch,
                IWM_MIN((uint32_t)resp_cap, (uint32_t)sizeof(rt->scratch)));
+    return rc;
+}
+
+int iwm_rt_fw_send_large(struct iwm_rt_fw *rt, uint16_t id,
+                         const uint8_t *payload, uint16_t length,
+                         uint8_t *resp, uint16_t resp_cap, uint16_t *resp_len)
+{
+    int rc;
+    if (!rt || !rt->rxq || !rt->tx || (length && !payload) || !resp ||
+        !resp_cap)
+        return IWM_EINVAL;
+    if (!rt->tx->scheduler_started || !rt->rxq->alive_seen)
+        return IWM_ESTATE;
+    if (length > IWM_TX_CMD_MAX_PAYLOAD)
+        return IWM_EOVERFLOW;
+    if (length)
+        memcpy(g_rt_cmd, payload, length);
+    memset(resp, 0, resp_cap);
+    rc = cmd_wait_buf(rt, (uint8_t)id, (uint8_t)(id >> 8), g_rt_cmd, length,
+                      resp, resp_cap);
+    if (resp_len)
+        *resp_len = rc == IWM_OK ? rt->rxq->resp_len : 0;
     return rc;
 }
 

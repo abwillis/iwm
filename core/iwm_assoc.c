@@ -171,16 +171,32 @@ static unsigned bss_rates(const struct iwm_scan_result *bss, uint8_t *out)
  * channel width set 20 MHz only, no SGI-40, no 40 MHz DSSS/CCK, maximum
  * A-MSDU length 3839.  Kept from Linux: LDPC, dynamic SM power save, SGI-20,
  * TX STBC, one-stream RX STBC, A-MPDU factor 3 / density 5, MCS 0-15. */
-static const uint8_t g_ht20_ie[28] = {
+/* IWM_ASSOC_HT_LINUX: the Linux element on this AP instead (capability info
+ * 0x19e7, highest rate 300) followed by Linux's Extended Capabilities element
+ * (id 127, 8 bytes: 04 00 00 00 00 00 00 40). */
+static const uint8_t g_ht20_ie[IWM_ASSOC_HT_BLOCK] = {
     45, 26,
+#if IWM_ASSOC_HT_LINUX
+    0xe7, 0x19,                                      /* HT capability info */
+#else
     0xa5, 0x01,                                      /* HT capability info */
+#endif
     0x17,                                            /* A-MPDU parameters */
     0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   /* RX MCS */
+#if IWM_ASSOC_HT_LINUX
+    0x2c, 0x01,                                      /* highest rate 300 */
+#else
     0x90, 0x00,                                      /* highest rate 144 */
+#endif
     0x01, 0x00, 0x00, 0x00,                          /* TX MCS defined */
     0x00, 0x00,                                      /* HT extended caps */
     0x00, 0x00, 0x00, 0x00,                          /* TxBF */
     0x00                                             /* ASEL */
+#if IWM_ASSOC_HT_LINUX
+    ,
+    127, 8,                                          /* Extended Capabilities */
+    0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40
+#endif
 };
 
 uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
@@ -195,6 +211,9 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
         cap |= (uint16_t)(iwm_get_le16(as->bss.ies + 10) &
                           (IWM_80211_CAP_SHORT_PREAMBLE |
                            IWM_80211_CAP_SHORT_SLOT));
+    if (as->sec_len)
+        cap |= IWM_80211_CAP_PRIVACY;       /* a secured association */
+    as->req_cap = cap;
     put_le16(b, cap);
     put_le16(b + 2, IWM_ASSOC_LISTEN_INTERVAL);
     p = b + 4;
@@ -224,10 +243,18 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
         for (i = 0; i < rest; ++i)
             *p++ = rates[first + i];
     }
+    if (as->sec_len && as->sec[0] == 48U) {      /* RSN follows the rates */
+        memcpy(p, as->sec, as->sec_len);
+        p += as->sec_len;
+    }
     if (as->ht && (as->bss.ht ||
                    (bss_find_ie(&as->bss, 45, &hl) != NULL && hl >= 26U))) {
         memcpy(p, g_ht20_ie, sizeof(g_ht20_ie));
         p += sizeof(g_ht20_ie);
+    }
+    if (as->sec_len && as->sec[0] == 221U) {     /* WPA vendor element */
+        memcpy(p, as->sec, as->sec_len);
+        p += as->sec_len;
     }
     if (bss_has_wmm(&as->bss)) {
         *p++ = 221;                                  /* vendor specific */
@@ -248,6 +275,204 @@ uint16_t iwm_assoc_build_deauth(struct iwm_assoc *as, uint16_t reason)
     put_le16(b, reason);
     as->frame_len = 26;
     return as->frame_len;
+}
+
+/* ---- WPA / WPA2 association element */
+static unsigned cipher_code(const uint8_t *s, int rsn)
+{
+    const uint8_t oui_rsn[3] = { 0x00, 0x0f, 0xac };
+    const uint8_t oui_wpa[3] = { 0x00, 0x50, 0xf2 };
+    const uint8_t *oui = rsn ? oui_rsn : oui_wpa;
+    if (s[0] != oui[0] || s[1] != oui[1] || s[2] != oui[2])
+        return IWM_WPA_CIPHER_OTHER;
+    switch (s[3]) {
+    case 1: return IWM_WPA_CIPHER_WEP40;
+    case 2: return IWM_WPA_CIPHER_TKIP;
+    case 4: return IWM_WPA_CIPHER_CCMP;
+    case 5: return IWM_WPA_CIPHER_WEP104;
+    default: return IWM_WPA_CIPHER_OTHER;
+    }
+}
+
+static unsigned akm_code(const uint8_t *s, int rsn)
+{
+    const uint8_t oui_rsn[3] = { 0x00, 0x0f, 0xac };
+    const uint8_t oui_wpa[3] = { 0x00, 0x50, 0xf2 };
+    const uint8_t *oui = rsn ? oui_rsn : oui_wpa;
+    if (s[0] != oui[0] || s[1] != oui[1] || s[2] != oui[2])
+        return IWM_WPA_AKM_OTHER;
+    if (s[3] == 1)
+        return IWM_WPA_AKM_8021X;
+    if (s[3] == 2)
+        return IWM_WPA_AKM_PSK;
+    return IWM_WPA_AKM_OTHER;
+}
+
+int iwm_wpa_parse_ie(const uint8_t *ie, unsigned len, struct iwm_wpa_info *out)
+{
+    unsigned pos, n, i;
+    int rsn;
+    if (!ie || !out || len < 2U || (unsigned)ie[1] + 2U > len)
+        return IWM_EFORMAT;
+    len = (unsigned)ie[1] + 2U;
+    memset(out, 0, sizeof(*out));
+    if (ie[0] == 48U) {
+        rsn = 1;
+        pos = 2;                                  /* version */
+    } else if (ie[0] == 221U && len >= 8U && ie[2] == 0x00 && ie[3] == 0x50 &&
+               ie[4] == 0xf2 && ie[5] == 1U) {
+        rsn = 0;
+        pos = 6;                                  /* version after OUI + type */
+    } else {
+        return IWM_EFORMAT;
+    }
+    out->rsn = (uint8_t)rsn;
+    if (pos + 2U + 4U > len || iwm_get_le16(ie + pos) != 1U)
+        return IWM_EFORMAT;
+    pos += 2U;
+    memcpy(out->group_suite, ie + pos, 4);
+    out->group = (uint8_t)cipher_code(ie + pos, rsn);
+    pos += 4U;
+    if (pos + 2U > len)
+        return IWM_OK;                            /* defaults: CCMP/TKIP + AKM 1 */
+    n = iwm_get_le16(ie + pos);
+    pos += 2U;
+    if (pos + 4U * n > len)
+        return IWM_EFORMAT;
+    for (i = 0; i < n; ++i)
+        out->pairwise |= (uint8_t)cipher_code(ie + pos + 4U * i, rsn);
+    pos += 4U * n;
+    if (pos + 2U > len)
+        return IWM_OK;
+    n = iwm_get_le16(ie + pos);
+    pos += 2U;
+    if (pos + 4U * n > len)
+        return IWM_EFORMAT;
+    for (i = 0; i < n; ++i)
+        out->akm |= (uint8_t)akm_code(ie + pos + 4U * i, rsn);
+    pos += 4U * n;
+    if (rsn && pos + 2U <= len)
+        out->caps = iwm_get_le16(ie + pos);
+    return IWM_OK;
+}
+
+static const uint8_t *find_sec(const uint8_t *p, unsigned n, int rsn,
+                               unsigned *len)
+{
+    unsigned pos = 0;
+    while (pos + 2U <= n) {
+        unsigned l = p[pos + 1U];
+        if (pos + 2U + l > n)
+            break;
+        if (rsn ? (p[pos] == 48U) :
+            (p[pos] == 221U && l >= 4U && p[pos + 2U] == 0x00 &&
+             p[pos + 3U] == 0x50 && p[pos + 4U] == 0xf2 && p[pos + 5U] == 1U)) {
+            *len = 2U + l;
+            return p + pos;
+        }
+        pos += 2U + l;
+    }
+    return NULL;
+}
+
+const uint8_t *iwm_wpa_find_ie(const struct iwm_scan_result *bss, int rsn,
+                               unsigned *len)
+{
+    const uint8_t *p;
+    unsigned l = 0;
+    if (!bss || !len)
+        return NULL;
+    if (bss->ie_length > IWM_80211_FIXED_LEN) {
+        p = find_sec(bss->ies + IWM_80211_FIXED_LEN,
+                     bss->ie_length - IWM_80211_FIXED_LEN, rsn, &l);
+        if (p) {
+            *len = l;
+            return p;
+        }
+    }
+    p = find_sec(bss->sec, bss->sec_len, rsn, &l);
+    if (p)
+        *len = l;
+    return p;
+}
+
+int iwm_wpa_build_ie(const struct iwm_scan_result *bss, uint32_t auth_mode,
+                     uint32_t enc_status, uint8_t *out, unsigned cap)
+{
+    struct iwm_wpa_info info;
+    const uint8_t *ie;
+    unsigned len = 0;
+    int rsn, psk;
+    unsigned want;
+    uint8_t *p = out;
+    uint8_t pair[4];
+    uint8_t akm[4];
+    if (auth_mode == IWM_AUTH_WPA2 || auth_mode == IWM_AUTH_WPA2_PSK) {
+        rsn = 1;
+    } else if (auth_mode == IWM_AUTH_WPA || auth_mode == IWM_AUTH_WPA_PSK) {
+        rsn = 0;
+    } else {
+        return 0;                                 /* open, shared, ad hoc WPA */
+    }
+    psk = (auth_mode == IWM_AUTH_WPA2_PSK || auth_mode == IWM_AUTH_WPA_PSK);
+    if (!bss || !out || cap < 24U)
+        return IWM_EINVAL;
+    if (enc_status == IWM_ENCRYPTION_AES_ENABLED ||
+        enc_status == IWM_ENCRYPTION_AES_KEY_ABSENT)
+        want = IWM_WPA_CIPHER_CCMP;
+    else if (enc_status == IWM_ENCRYPTION_TKIP_ENABLED ||
+             enc_status == IWM_ENCRYPTION_TKIP_KEY_ABSENT)
+        want = IWM_WPA_CIPHER_TKIP;
+    else
+        return IWM_ENOTSUP;
+    ie = iwm_wpa_find_ie(bss, rsn, &len);
+    if (!ie || iwm_wpa_parse_ie(ie, len, &info) != IWM_OK)
+        return IWM_ENOTSUP;
+    if (info.group != IWM_WPA_CIPHER_TKIP && info.group != IWM_WPA_CIPHER_CCMP)
+        return IWM_ENOTSUP;
+    if (!(info.pairwise & want))
+        return IWM_ENOTSUP;
+    if (!(info.akm & (psk ? IWM_WPA_AKM_PSK : IWM_WPA_AKM_8021X)))
+        return IWM_ENOTSUP;
+    if (rsn && (info.caps & IWM_RSN_CAP_MFPR))
+        return IWM_ENOTSUP;                       /* no management protection */
+    pair[0] = rsn ? 0x00 : 0x00;
+    pair[1] = rsn ? 0x0f : 0x50;
+    pair[2] = rsn ? 0xac : 0xf2;
+    pair[3] = (uint8_t)(want == IWM_WPA_CIPHER_CCMP ? 4 : 2);
+    akm[0] = pair[0]; akm[1] = pair[1]; akm[2] = pair[2];
+    akm[3] = (uint8_t)(psk ? 2 : 1);
+    if (rsn) {
+        *p++ = 48;
+        *p++ = 20;
+        *p++ = 1; *p++ = 0;                       /* version */
+    } else {
+        *p++ = 221;
+        *p++ = 22;
+        *p++ = 0x00; *p++ = 0x50; *p++ = 0xf2; *p++ = 1;
+        *p++ = 1; *p++ = 0;                       /* version */
+    }
+    memcpy(p, info.group_suite, 4); p += 4;
+    *p++ = 1; *p++ = 0;                           /* one pairwise cipher */
+    memcpy(p, pair, 4); p += 4;
+    *p++ = 1; *p++ = 0;                           /* one AKM */
+    memcpy(p, akm, 4); p += 4;
+    if (rsn) {
+        *p++ = 0; *p++ = 0;                       /* capabilities: none */
+    }
+    return (int)(p - out);
+}
+
+void iwm_assoc_set_security(struct iwm_assoc *as, const uint8_t *ie,
+                            unsigned len)
+{
+    if (!as)
+        return;
+    as->sec_len = 0;
+    if (ie && len && len <= IWM_ASSOC_SEC_MAX) {
+        memcpy(as->sec, ie, len);
+        as->sec_len = (uint8_t)len;
+    }
 }
 
 void iwm_assoc_init(struct iwm_assoc *as, struct iwm_adapter *adapter,
@@ -274,6 +499,15 @@ int iwm_assoc_select_band(const struct iwm_scan_cache *cache,
                           const uint8_t *bssid, uint32_t max_khz,
                           struct iwm_scan_result *out)
 {
+    return iwm_assoc_select_range(cache, ssid, ssid_length, bssid, 0, max_khz,
+                                  out);
+}
+
+int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
+                           const uint8_t *ssid, uint8_t ssid_length,
+                           const uint8_t *bssid, uint32_t min_khz,
+                           uint32_t max_khz, struct iwm_scan_result *out)
+{
     int best = -1;
     uint16_t i;
     if (!cache || !out || (!bssid && (!ssid || ssid_length == 0)))
@@ -283,6 +517,8 @@ int iwm_assoc_select_band(const struct iwm_scan_cache *cache,
         if (r->infrastructure_mode != IWM_INFRASTRUCTURE_BSS)
             continue;
         if (max_khz && r->ds_config_khz >= max_khz)
+            continue;
+        if (r->ds_config_khz < min_khz)
             continue;
         if (bssid) {
             if (!mac_equal(r->bssid, bssid))
@@ -356,7 +592,7 @@ int iwm_assoc_start(struct iwm_assoc *as, const struct iwm_scan_result *bss,
     as->tries = 0;
     as->status = 0;
     as->aid = 0;
-    if (bss->privacy)
+    if (bss->privacy && !as->sec_len)
         return fail(as, IWM_AF_PRIVACY, IWM_ENOTSUP);
     as->state = IWM_AS_AUTH;
     if (as->ops && as->ops->prepare) {

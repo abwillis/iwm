@@ -275,11 +275,22 @@ int main(void)
     /* ---- HT20 announcement (policy as->ht): only when the BSS has an HT
      * capabilities element; placed before the WMM element. */
     {
-        static const uint8_t ht20[28] = {
-            45, 26, 0xa5, 0x01, 0x17,
+        /* d38 capture: the HT capabilities and Extended Capabilities elements
+         * Linux sent to this AP (assoc request, bytes 0x4c-0x73) */
+        static const uint8_t ht20[IWM_ASSOC_HT_BLOCK] = {
+            45, 26,
+#if IWM_ASSOC_HT_LINUX
+            0xe7, 0x19, 0x17,
+            0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x2c, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00,
+            127, 8, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40
+#else
+            0xa5, 0x01, 0x17,
             0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x90, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00
+#endif
         };
         static const uint8_t wmm[9] = { 221, 7, 0x00, 0x50, 0xf2, 2, 0, 1, 0 };
         struct iwm_scan_result hb = make_bss(AP1, "lab", -50, 0, 0, 0x0421);
@@ -300,12 +311,19 @@ int main(void)
         as.ht = 1;
         assert(iwm_assoc_start(&as, &hb, (const uint8_t *)"lab", 3, 0) == IWM_OK);
         l = iwm_assoc_build_assoc_req(&as);
-        assert(l == plain + 28U + 9U);
-        assert(memcmp(as.frame + plain, ht20, 28) == 0);
-        assert(memcmp(as.frame + plain + 28, wmm, 9) == 0);
+        assert(l == plain + IWM_ASSOC_HT_BLOCK + 9U);
+        assert(memcmp(as.frame + plain, ht20, IWM_ASSOC_HT_BLOCK) == 0);
+        assert(memcmp(as.frame + plain + IWM_ASSOC_HT_BLOCK, wmm, 9) == 0);
+#if IWM_ASSOC_HT_LINUX
+        /* Linux's capability info 0x19e7: 20/40 MHz (bit 1), SGI-20 and SGI-40
+         * (bits 5, 6), A-MSDU 7935 (bit 11), DSSS/CCK in 40 MHz (bit 12) */
+        assert(iwm_get_le16(as.frame + plain + 2) == 0x19e7U);
+        assert(as.frame[plain + 28] == 127 && as.frame[plain + 29] == 8);
+#else
         /* no 40 MHz item: channel width set (bit 1), SGI-40 (bit 6), A-MSDU
          * 7935 (bit 11) and DSSS/CCK in 40 MHz (bit 12) are all clear */
         assert((iwm_get_le16(as.frame + plain + 2) & 0x1842U) == 0);
+#endif
         /* the AP has no HT element, or a short one: not announced */
         hb.ies[12] = 61;
         setup(&a, &as, &m);
@@ -344,8 +362,8 @@ int main(void)
         as.ht = 1;
         assert(iwm_assoc_start(&as, &fb, (const uint8_t *)"lab", 3, 0) == IWM_OK);
         l = iwm_assoc_build_assoc_req(&as);
-        assert(l == plain + 28U + 9U && as.frame[plain] == 45 &&
-               memcmp(as.frame + plain + 28, wmm9, 9) == 0);
+        assert(l == plain + IWM_ASSOC_HT_BLOCK + 9U && as.frame[plain] == 45 &&
+               memcmp(as.frame + plain + IWM_ASSOC_HT_BLOCK, wmm9, 9) == 0);
         fb.ht = 0;                                    /* HT policy needs an HT AP */
         setup(&a, &as, &m);
         as.ht = 1;

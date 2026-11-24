@@ -55,6 +55,76 @@ static ULONG g_nd_ind_declined;
 static USHORT g_nd_ind_lastrc;
 static USHORT g_nd_ind_type;
 static char g_message_file[] = "IWM32.MSG";
+static int g_cfg_lan = -1;      /* PROTOCOL.INI LANNUMBER; -1 = not set */
+
+/* d50: receive-indication contract diagnostics.
+ *
+ * The d49/w25 log showed two Ethernet IPv4 frames offered to the protocol and
+ * both answered FRAME_REJECTED (4).  Those two frames were IGMP general
+ * queries (IP protocol 2, source 0.0.0.0, destination 224.0.0.1), which a
+ * protocol with no IP address may decline on its own.  The log cannot
+ * separate "protocol declined this frame" from "MAC broke the lookahead
+ * contract", so each indication is now classified and the protocol's
+ * observable behaviour is recorded: indication state around the upcall, the
+ * Indicate byte on exit, and every TransferData request made during the
+ * upcall.
+ *
+ * IWM_NDIS_RX_MODE (build with -dIWM_NDIS_RX_MODE=n) selects the indication
+ * sequence for A/B runs:
+ *   0  d49 sequence: IndicationsOff, NdisRcvLkAhead(indicate=0xff),
+ *      IndicationsOn only if the Indicate byte is still non-zero,
+ *      IndicationsComplete.
+ *   1  no explicit IndicationsOff before NdisRcvLkAhead; otherwise as 0.
+ *   2  as 0, but IndicationsOn is issued whenever Drv32 still reports
+ *      indications disabled after the upcall, independent of the byte.
+ */
+#ifndef IWM_NDIS_RX_MODE
+#define IWM_NDIS_RX_MODE 0
+#endif
+
+#define IWM_NDRX_LOG 12U
+
+enum {
+    NDRX_OTHER, NDRX_ARP, NDRX_IGMP, NDRX_DHCP, NDRX_ICMP, NDRX_IPOTHER,
+    NDRX_EAPOL, NDRX_CLASSES
+};
+
+struct iwm_ndrx {
+    ULONG  ind_pre;         /* NdisGetInfo(NDISINFO_Indications) on entry */
+    ULONG  ind_off;         /* ... after the Off step, before the upcall */
+    ULONG  ind_la;          /* ... straight after NdisRcvLkAhead returns */
+    ULONG  ind_end;         /* ... after IndicationsOn/Complete */
+    USHORT rc;              /* NdisRcvLkAhead return code */
+    USHORT len;             /* frame length offered */
+    USHORT type;            /* Ethernet type */
+    USHORT sport;           /* UDP source port, else 0 */
+    USHORT dport;           /* UDP destination port, else 0 */
+    USHORT xfers;           /* NdisDriverXferRx calls during the upcall */
+    USHORT x_off;           /* first TransferData frame offset */
+    USHORT x_req;           /* bytes requested by the first TransferData */
+    USHORT x_got;           /* bytes copied by the first TransferData */
+    UCHAR  proto;           /* IP protocol, else 0 */
+    UCHAR  dip[4];          /* IP destination, else 0 */
+    UCHAR  flag_out;        /* Indicate byte on return */
+    UCHAR  cls;
+};
+
+static struct iwm_ndrx g_ndrx[IWM_NDRX_LOG];
+static ULONG g_ndrx_n;                      /* records stored */
+static ULONG g_ndrx_cls_offered[NDRX_CLASSES];
+static ULONG g_ndrx_cls_ok[NDRX_CLASSES];
+static ULONG g_ndrx_xfer_calls;
+static ULONG g_ndrx_xfer_bytes;
+static ULONG g_ndrx_xfer_bad;
+static ULONG g_ndrx_xfer_outside;           /* TransferData with no upcall */
+static USHORT g_cur_xfers;
+static USHORT g_cur_xoff;
+static USHORT g_cur_xreq;
+static USHORT g_cur_xgot;
+
+static const char *const g_ndrx_cls_name[NDRX_CLASSES] = {
+    "other", "arp", "igmp", "dhcp", "icmp", "ip", "eapol"
+};
 
 static void copy_bytes(void *dst, const void *src, USHORT len)
 {
@@ -187,10 +257,52 @@ static int register_mac(void *context, struct iwm_adapter *adapter)
     return IWM_OK;
 }
 
+/* Fill the protocol/addressing fields of a record from an Ethernet II frame
+ * and return its class.  Bounds are checked against the frame length. */
+static UCHAR ndrx_classify(struct iwm_ndrx *r, const UCHAR *f, USHORT len)
+{
+    USHORT ihl;
+
+    r->proto = 0;
+    r->dip[0] = r->dip[1] = r->dip[2] = r->dip[3] = 0;
+    r->sport = 0;
+    r->dport = 0;
+    if (len < ETH_HLEN)
+        return NDRX_OTHER;
+    if (r->type == 0x0806U)
+        return NDRX_ARP;
+    if (r->type == 0x888eU)
+        return NDRX_EAPOL;
+    if (r->type != 0x0800U || len < ETH_HLEN + 20U)
+        return NDRX_OTHER;
+    ihl = (USHORT)((f[ETH_HLEN] & 0x0fU) * 4U);
+    r->proto = f[ETH_HLEN + 9];
+    r->dip[0] = f[ETH_HLEN + 16];
+    r->dip[1] = f[ETH_HLEN + 17];
+    r->dip[2] = f[ETH_HLEN + 18];
+    r->dip[3] = f[ETH_HLEN + 19];
+    if (r->proto == 17U && ihl >= 20U && len >= ETH_HLEN + ihl + 4U) {
+        r->sport = (USHORT)((f[ETH_HLEN + ihl] << 8) | f[ETH_HLEN + ihl + 1]);
+        r->dport = (USHORT)((f[ETH_HLEN + ihl + 2] << 8) |
+                            f[ETH_HLEN + ihl + 3]);
+        if (r->sport == 67U || r->sport == 68U ||
+            r->dport == 67U || r->dport == 68U)
+            return NDRX_DHCP;
+    }
+    if (r->proto == 2U)
+        return NDRX_IGMP;
+    if (r->proto == 1U)
+        return NDRX_ICMP;
+    return NDRX_IPOTHER;
+}
+
 static int indicate_receive(void *context, const void *frame, uint16_t length)
 {
     UCHAR indicate;
     ULONG rc;
+    struct iwm_ndrx rec;
+    UCHAR *zp;
+    USHORT zi;
 
     (void)context;
     if (!g_registered || !frame || length < ETH_HLEN ||
@@ -208,6 +320,17 @@ static int indicate_receive(void *context, const void *frame, uint16_t length)
     g_rx_active = 1;
     g_rx_len = length;
     copy_bytes(g_rx_frame, frame, length);
+    zp = (UCHAR *)&rec;
+    for (zi = 0; zi < (USHORT)sizeof(rec); ++zi)
+        zp[zi] = 0;
+    rec.type = g_nd_ind_type;
+    rec.len = length;
+    rec.cls = ndrx_classify(&rec, g_rx_frame, length);
+    rec.ind_pre = NdisGetInfo(NDISINFO_Indications);
+    g_cur_xfers = 0;
+    g_cur_xoff = 0;
+    g_cur_xreq = 0;
+    g_cur_xgot = 0;
     ++AdapterSS.MssFR;
     AdapterSS.MssFRByt += length;
     if (g_rx_frame[0] & 1U) {
@@ -221,11 +344,34 @@ static int indicate_receive(void *context, const void *frame, uint16_t length)
     }
 
     indicate = 0xffU;
+#if IWM_NDIS_RX_MODE != 1
     NdisIndicationsOff();
+#endif
+    rec.ind_off = NdisGetInfo(NDISINFO_Indications);
     rc = NdisRcvLkAhead(&indicate, g_rx_frame, length, length);
+    rec.ind_la = NdisGetInfo(NDISINFO_Indications);
+    rec.flag_out = indicate;
+#if IWM_NDIS_RX_MODE == 2
+    if (NdisGetInfo(NDISINFO_Indications))
+        NdisIndicationsOn();
+#else
     if (indicate)
         NdisIndicationsOn();
+#endif
     NdisIndicationsComplete();
+    rec.ind_end = NdisGetInfo(NDISINFO_Indications);
+    rec.rc = (USHORT)rc;
+    rec.xfers = g_cur_xfers;
+    rec.x_off = g_cur_xoff;
+    rec.x_req = g_cur_xreq;
+    rec.x_got = g_cur_xgot;
+
+    ++g_ndrx_cls_offered[rec.cls];
+    if (rc == SUCCESS)
+        ++g_ndrx_cls_ok[rec.cls];
+    if (g_ndrx_n < IWM_NDRX_LOG)
+        g_ndrx[g_ndrx_n++] = rec;
+
     g_nd_ind_lastrc = (USHORT)rc;
     if (rc == SUCCESS)
         ++g_nd_ind_ok;
@@ -235,15 +381,42 @@ static int indicate_receive(void *context, const void *frame, uint16_t length)
         ++g_nd_ind_rc;
     g_rx_active = 0;
     g_rx_len = 0;
-    return rc == SUCCESS ? IWM_OK : IWM_EIO;
+    /* A protocol declining a frame is its decision, not a MAC failure. */
+    if (rc == SUCCESS || rc == FRAME_NOT_RECOGNIZED || rc == FRAME_REJECTED)
+        return IWM_OK;
+    return IWM_EIO;
 }
 
 void iwm_d32_ndis_log_rx(const char *why)
 {
+    unsigned i;
+
     dprintf(0,
         "iwm: ndis rx %s ind %lu ok %lu declined %lu busy %lu fail %lu lastrc %04x type %04x\n",
         why, g_nd_ind, g_nd_ind_ok, g_nd_ind_declined, g_nd_ind_busy,
         g_nd_ind_rc, (unsigned)g_nd_ind_lastrc, (unsigned)g_nd_ind_type);
+    dprintf(0,
+        "iwm: ndrx %s mode %d xfer calls %lu bytes %lu bad %lu outside %lu\n",
+        why, (int)IWM_NDIS_RX_MODE, g_ndrx_xfer_calls, g_ndrx_xfer_bytes,
+        g_ndrx_xfer_bad, g_ndrx_xfer_outside);
+    for (i = 0; i < NDRX_CLASSES; ++i)
+        if (g_ndrx_cls_offered[i])
+            dprintf(0, "iwm: ndrx cls %s offered %lu accepted %lu\n",
+                    g_ndrx_cls_name[i], g_ndrx_cls_offered[i],
+                    g_ndrx_cls_ok[i]);
+    for (i = 0; i < g_ndrx_n; ++i) {
+        const struct iwm_ndrx *r = &g_ndrx[i];
+
+        dprintf(0,
+            "iwm: ndrx %u cls %s rc %u len %u type %04x ip %u dst %u.%u.%u.%u udp %u>%u ind pre/off/la/end %lu/%lu/%lu/%lu flag-out %02x xfer n %u off %u req %u got %u\n",
+            i, g_ndrx_cls_name[r->cls], (unsigned)r->rc, (unsigned)r->len,
+            (unsigned)r->type, (unsigned)r->proto, (unsigned)r->dip[0],
+            (unsigned)r->dip[1], (unsigned)r->dip[2], (unsigned)r->dip[3],
+            (unsigned)r->sport, (unsigned)r->dport, r->ind_pre, r->ind_off,
+            r->ind_la, r->ind_end, (unsigned)r->flag_out,
+            (unsigned)r->xfers, (unsigned)r->x_off, (unsigned)r->x_req,
+            (unsigned)r->x_got);
+    }
 }
 
 static void transmit_complete(void *context, void *packet, int status)
@@ -274,6 +447,8 @@ void iwm_d32_ndis_bind(struct iwm_ndis_context *ndis,
     ndis->callback_context = 0;
     ndis->adapter = adapter;
     g_adapter = adapter;
+    if (g_cfg_lan >= 0)
+        adapter->lan_number = (uint8_t)g_cfg_lan;
 }
 
 int __syscall NdisDriverInitAdapter(void)
@@ -295,10 +470,45 @@ int __syscall NdisDriverOpen(void)
     return g_adapter ? 0 : 1;
 }
 
+/* d52: OID_PRIVATE_WRAPPER_LANNUMBER.  XWLAN reads it (DimQueryIpInterface) and
+ * starts WPA_SUPPLICANT.EXE as "-i lan<N>", and uses it for DHCP; it was never
+ * set and always read 0.  The adapter cannot learn its TCP/IP interface number
+ * itself (it is the position of the NIF in the TCPIP_NIF Bindings list), so
+ * it is configured, in the adapter's own section of PROTOCOL.INI:
+ *
+ *     [IWM32_NIF]
+ *        DriverName = WRND32$
+ *        LANNUMBER = 1
+ *
+ * Not set: 0, as before.  (g_cfg_lan is declared with the other globals.) */
+
+/* Decimal 0..99; anything else (including no value) is rejected. */
+static int parse_lan(const char *s)
+{
+    int n = 0;
+    unsigned digits = 0;
+
+    if (!s)
+        return -1;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    while (*s >= '0' && *s <= '9' && digits < 3U) {
+        n = n * 10 + (*s - '0');
+        ++s;
+        ++digits;
+    }
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    if (!digits || *s || n > 99)
+        return -1;
+    return n;
+}
+
 int __syscall NdisDriverProcessParms(struct ModCfg *config)
 {
     struct KeywordEntry *entry;
     char *driver_name;
+    char *lan;
     unsigned i;
 
     if (!config)
@@ -309,6 +519,14 @@ int __syscall NdisDriverProcessParms(struct ModCfg *config)
         return -4;
     for (i = 0; i < NAME_LEN; ++i)
         AdapterCC.CcName[i] = config->ModName[i];
+    entry = FindKey(config, "LANNUMBER");
+    lan = entry ? GetConfigString(entry) : 0;
+    g_cfg_lan = parse_lan(lan);
+    dprintf(0, "iwm: NDIS LANNUMBER %d (%s)\n", g_cfg_lan,
+            lan ? (g_cfg_lan >= 0 ? "PROTOCOL.INI" : "invalid, using 0")
+                : "not set, using 0");
+    if (g_adapter && g_cfg_lan >= 0)
+        g_adapter->lan_number = (uint8_t)g_cfg_lan;
     return 0;
 }
 
@@ -422,12 +640,27 @@ int __syscall NdisDriverXferRx(USHORT *copied, USHORT frame_offset,
     USHORT i;
     USHORT amount;
     void *destination;
+    USHORT requested;
 
     if (copied)
         *copied = 0;
+    ++g_ndrx_xfer_calls;
+    if (!g_rx_active)
+        ++g_ndrx_xfer_outside;
     if (!copied || !descriptor || !g_rx_active || frame_offset > g_rx_len ||
-        descriptor->TDDataCount > MAX_TD_DATABLK)
+        descriptor->TDDataCount > MAX_TD_DATABLK) {
+        ++g_ndrx_xfer_bad;
         return INVALID_PARAMETER;
+    }
+
+    requested = 0;
+    for (i = 0; i < descriptor->TDDataCount; ++i)
+        requested = (USHORT)(requested + descriptor->TDDataBlk[i].TDDataLen);
+    if (!g_cur_xfers) {
+        g_cur_xoff = frame_offset;
+        g_cur_xreq = requested;
+    }
+    ++g_cur_xfers;
 
     available = (USHORT)(g_rx_len - frame_offset);
     total = 0;
@@ -440,13 +673,18 @@ int __syscall NdisDriverXferRx(USHORT *copied, USHORT frame_offset,
         destination = data_pointer(descriptor->TDDataBlk[i].TDPtrType,
                                    descriptor->TDDataBlk[i].TDDataPtr,
                                    amount);
-        if (!destination)
+        if (!destination) {
+            ++g_ndrx_xfer_bad;
             return INVALID_PARAMETER;
+        }
         copy_bytes(destination, g_rx_frame + frame_offset + total, amount);
         total = (USHORT)(total + amount);
         available = (USHORT)(available - amount);
     }
     *copied = total;
+    g_ndrx_xfer_bytes += total;
+    if (g_cur_xfers == 1U)
+        g_cur_xgot = total;
     return SUCCESS;
 }
 

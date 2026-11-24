@@ -12,6 +12,12 @@
 #define IWM_RX_RBD_ALIGNMENT    4096U
 #define IWM_RX_STATUS_ALIGNMENT 16U
 #define IWM_RX_FRAME_SIZE_MASK  0x00003fffUL
+/* Receive buffer framing (Linux FH_RSCSR_*): a buffer holds several packets,
+ * each starting on a 64-byte boundary; the firmware ends the list with a
+ * packet header of 0x55550000.  Bits 16-21 of the header carry the queue. */
+#define IWM_RX_FRAME_INVALID    0x55550000UL
+#define IWM_RX_FRAME_ALIGN      0x40U
+#define IWM_RX_FRAME_RXQ_MASK   0x003f0000UL
 #define IWM_RX_CMD_ALIVE        0x01U
 #define IWM_RX_ALIVE_STATUS_OK  0xcafeU
 /* Linux SEQ_RX_FRAME: set in unsolicited notifications, clear in responses. */
@@ -31,6 +37,11 @@ struct iwm_rx_alive_info {
     uint16_t flags;
     uint32_t lmac_major;
     uint32_t lmac_minor;
+    /* d60: error table addresses the running image reports (Linux
+     * iwl_alive_ntf_v3: lmac error_event_table_ptr at payload offset 20,
+     * umac error_info_addr at 60); 0 when the ALIVE was shorter. */
+    uint32_t lmac_err;
+    uint32_t umac_err;
     uint8_t valid;
 };
 
@@ -59,6 +70,7 @@ struct iwm_rx_queue {
     uint32_t widx_direct;    /* after a direct PRPH write; ~0 if not needed */
     struct iwm_rx_alive_info alive;
     uint16_t last_seq;
+    uint32_t last_flags;     /* length-and-flags word of the packet being handled */
     /* Host-command response capture (iwm_rx_wait_resp). */
     uint8_t resp_wait;
     uint8_t resp_seen;
@@ -95,6 +107,8 @@ int iwm_rx_wait_resp(struct iwm_rx_queue *queue, uint16_t seq,
 void iwm_rx_debug(struct iwm_rx_queue *queue, uint32_t out[5]);
 
 /* Parse one receive buffer.  Exposed for deterministic host tests. */
+/* Process every packet of one receive buffer (not only the first); returns the
+ * first error, IWM_OK otherwise. */
 int iwm_rx_process_buffer(struct iwm_rx_queue *queue,
                           const uint8_t *buffer, uint32_t capacity);
 

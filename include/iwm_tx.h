@@ -31,6 +31,16 @@
 #define IWM_TX_TXCMD_STA_OFF       16U
 #define IWM_TX_TXCMD_DRAM_LSB_OFF  44U
 #define IWM_TX_TXCMD_DRAM_MSB_OFF  48U
+/* d51: raw copy of the first data-queue frames handed to the firmware, kept
+ * for the log so they can be compared byte for byte with a Linux capture.
+ * cmd[] is the TX command (56 bytes, zero padded to 64); frame[] holds the
+ * first 64 bytes of the 802.11 frame (header, LLC/SNAP, start of the IP
+ * header). */
+#ifndef IWM_TX_DUMP_N
+#define IWM_TX_DUMP_N              6U    /* 136 bytes each, in the 64 KB DGROUP */
+#endif
+#define IWM_TX_DUMP_CMD            64U
+#define IWM_TX_DUMP_FRAME          64U
 #define IWM_TX_OFFLOAD_MH_SHIFT    8U
 #define IWM_TX_OFFLOAD_MH_PAD      0x2000U
 #define IWM_TX_CMD_FIFO            7U
@@ -85,6 +95,15 @@ struct iwm_tx_fq {
     uint32_t stale;           /* responses outside the in-flight window */
 };
 
+struct iwm_tx_dump {
+    uint16_t seq;             /* TX command sequence (queue << 8 | index) */
+    uint16_t length;          /* full 802.11 frame length */
+    uint16_t hdr_len;         /* 802.11 header length passed to the TX path */
+    uint16_t frame_len;       /* bytes kept in frame[] */
+    uint8_t cmd[IWM_TX_DUMP_CMD];
+    uint8_t frame[IWM_TX_DUMP_FRAME];
+};
+
 struct iwm_tx_transport {
     struct iwm_adapter *adapter;
     struct iwm_dma_block keep_warm;
@@ -100,6 +119,8 @@ struct iwm_tx_transport {
     uint8_t allocated;
     uint8_t prepared;
     uint8_t scheduler_started;
+    uint8_t dump_n;                            /* entries used in dump[] */
+    struct iwm_tx_dump dump[IWM_TX_DUMP_N];    /* first data-queue frames */
 };
 
 void iwm_tx_init(struct iwm_tx_transport *tx, struct iwm_adapter *adapter);

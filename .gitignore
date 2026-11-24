@@ -8,4 +8,8 @@ build/
 *.os2
 *.lnk
 *.log
+*repo_bundle.txt
+*.diff
+*.patch
 SSIDConnect/
+out-*/

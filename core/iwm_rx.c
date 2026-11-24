@@ -254,8 +254,9 @@ int iwm_rx_program(struct iwm_rx_queue *q)
     return IWM_OK;
 }
 
-int iwm_rx_process_buffer(struct iwm_rx_queue *q,
-                          const uint8_t *buf, uint32_t capacity)
+/* One packet at buf; capacity is what is left of the receive buffer. */
+static int rx_packet(struct iwm_rx_queue *q,
+                     const uint8_t *buf, uint32_t capacity)
 {
     uint32_t frame_len, payload_len;
     const uint8_t *payload;
@@ -267,6 +268,7 @@ int iwm_rx_process_buffer(struct iwm_rx_queue *q,
         ++q->malformed;
         return IWM_EFORMAT;
     }
+    q->last_flags = iwm_get_le32(buf);
     q->last_cmd = buf[4];
     q->last_group = buf[5];
     q->last_seq = iwm_get_le16(buf + 6U);
@@ -303,11 +305,48 @@ int iwm_rx_process_buffer(struct iwm_rx_queue *q,
         q->alive.lmac_major = iwm_get_le32(payload + 4U);
         q->alive.lmac_minor = iwm_get_le32(payload + 8U);
     }
+    q->alive.lmac_err = payload_len >= 24U ? iwm_get_le32(payload + 20U) : 0;
+    q->alive.umac_err = payload_len >= 64U ? iwm_get_le32(payload + 60U) : 0;
     if (q->alive.status != IWM_RX_ALIVE_STATUS_OK)
         return IWM_EIO;
     q->alive.valid = 1;
     q->alive_seen = 1;
     return IWM_OK;
+}
+
+/* A 9000-family receive buffer carries several packets (Linux
+ * iwl_pcie_rx_handle_rb): w12 capture, 537 packets in 492 buffers, 28 buffers
+ * with two to eight packets.  The next packet starts at
+ * ALIGN(4 + frame_len, 64); 0x55550000 in the length word ends the list. */
+int iwm_rx_process_buffer(struct iwm_rx_queue *q,
+                          const uint8_t *buf, uint32_t capacity)
+{
+    uint32_t off = 0, lnf, step;
+    int rc, first_error = IWM_OK;
+
+    if (!q || !buf || capacity < 8U)
+        return IWM_EINVAL;
+    while (off + 8U < capacity) {
+        lnf = iwm_get_le32(buf + off);
+        if (lnf == IWM_RX_FRAME_INVALID)
+            break;
+        step = ((lnf & IWM_RX_FRAME_SIZE_MASK) + 4U +
+                (IWM_RX_FRAME_ALIGN - 1U)) & ~(IWM_RX_FRAME_ALIGN - 1U);
+        /* After the first packet anything that is not a complete packet
+         * header ends the walk silently (Linux: len < sizeof(*pkt) or
+         * offset > max_len); the first packet keeps its counted EFORMAT. */
+        if (off && ((lnf & IWM_RX_FRAME_RXQ_MASK) ||
+                    (lnf & IWM_RX_FRAME_SIZE_MASK) < 4U ||
+                    off + step > capacity))
+            break;
+        rc = rx_packet(q, buf + off, capacity - off);
+        if (rc != IWM_OK && first_error == IWM_OK)
+            first_error = rc;
+        if (rc == IWM_EFORMAT || rc == IWM_EINVAL)
+            break;                      /* first packet unusable */
+        off += step;
+    }
+    return first_error;
 }
 
 int iwm_rx_drain(struct iwm_rx_queue *q)

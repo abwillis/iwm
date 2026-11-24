@@ -181,6 +181,12 @@ void iwm_rt_fw_set_notif_hook(struct iwm_rt_fw *rt, iwm_rt_notif_fn fn,
 int iwm_rt_fw_send(struct iwm_rt_fw *rt, uint16_t id, const uint8_t *payload,
                    uint16_t length, uint8_t *resp, uint16_t resp_cap,
                    uint16_t *resp_len);
+/* Diagnostics: as iwm_rt_fw_send(), but the response payload is copied
+ * straight into resp, up to resp_cap bytes (STATISTICS_CMD 0x9c answers 564
+ * bytes on API 46, far more than the 64-byte scratch). */
+int iwm_rt_fw_send_large(struct iwm_rt_fw *rt, uint16_t id,
+                         const uint8_t *payload, uint16_t length,
+                         uint8_t *resp, uint16_t resp_cap, uint16_t *resp_len);
 /* Locate the paging sections of the REGULAR image, allocate and fill the
  * DMA blocks.  Returns IWM_OK with paging_blocks == 0 when the image has no
  * paging.  Call before or after the runtime load. */

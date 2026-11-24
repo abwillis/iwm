@@ -537,6 +537,17 @@ int iwm_tx_send_frame(struct iwm_tx_transport *tx, unsigned queue,
     memset(buf + off, 0, pad);
     off += pad;
     memcpy(buf + off, frame + hdr_len, (uint32_t)length - hdr_len);
+    if (queue == IWM_TX_DATA_QUEUE && tx->dump_n < IWM_TX_DUMP_N) {
+        struct iwm_tx_dump *dump = &tx->dump[tx->dump_n++];
+        memset(dump, 0, sizeof(*dump));
+        dump->seq = sequence;
+        dump->length = length;
+        dump->hdr_len = hdr_len;
+        dump->frame_len = (uint16_t)IWM_MIN((uint32_t)length,
+                                            (uint32_t)IWM_TX_DUMP_FRAME);
+        memcpy(dump->cmd, tc, IWM_TX_TXCMD_SIZE);
+        memcpy(dump->frame, frame, dump->frame_len);
+    }
     tb0 = IWM_MIN(total, IWM_TX_FIRST_TB_COPY);
     memcpy((uint8_t *)q->first_tb.vaddr + (uint32_t)slot * IWM_TX_FIRST_TB_SIZE,
            buf, tb0);
