@@ -155,10 +155,13 @@ int iwm_scan_parse_mpdu(const uint8_t *p, uint32_t len,
         } else {
             ie_room = 0;   /* keep whole IEs in order; stop at the first miss */
             /* security elements past the copy limit are kept apart */
-            if (id == 48U ||
+            if (id == 48U || (id == 244U && l <= 6U) ||
                 (id == 221U && l >= 4U && v[0] == 0x00U && v[1] == 0x50U &&
                  v[2] == 0xf2U && v[3] == 1U)) {
-                r->sec_flags |= (id == 48U) ? IWM_SEC_RSN : IWM_SEC_WPA;
+                /* d72: RSNXE (244) too - the supplicant compares the beacon's
+                 * RSNXE with the one in message 3 of the 4-way handshake */
+                if (id != 244U)
+                    r->sec_flags |= (id == 48U) ? IWM_SEC_RSN : IWM_SEC_WPA;
                 if ((uint32_t)r->sec_len + 2U + l <= IWM_SCAN_SEC_MAX) {
                     memcpy(r->sec + r->sec_len, body + pos, 2U + l);
                     r->sec_len = (uint8_t)(r->sec_len + 2U + l);

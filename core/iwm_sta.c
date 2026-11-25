@@ -250,9 +250,12 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
         if (c->len < IWM_STA_MAC_AID_OFF + 4U)
             return IWM_EFORMAT;
         /* Only words the captured command filled in are replaced. */
-        /* 5 GHz has no CCK rates: no CCK response rates in the context. */
+        /* d83: 5 GHz.  The Linux WPA2 capture (Link_to_Nowhere, 5805 MHz)
+         * sent every MAC context with cck_rates 0x0f and ofdm_rates 0x15
+         * (6/12/24 Mb/s): CCK response rates are not cleared on 5 GHz.  Only
+         * the OFDM response set is taken from the AP. */
         if (sta->band5 && c->len >= IWM_STA_MAC_OFDM_OFF + 4U) {
-            put_le32(out + IWM_STA_MAC_CCK_OFF, 0);
+            put_le32(out + IWM_STA_MAC_CCK_OFF, 0x0fU);
             put_le32(out + IWM_STA_MAC_OFDM_OFF,
                      sta->ofdm_ack ? sta->ofdm_ack : 0x15U);
         }

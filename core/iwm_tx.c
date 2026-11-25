@@ -498,13 +498,23 @@ int iwm_tx_send_frame(struct iwm_tx_transport *tx, unsigned queue,
                       const uint8_t *txcmd, const uint8_t *frame,
                       uint16_t length, uint16_t hdr_len, uint16_t *seq)
 {
+    return iwm_tx_send_frame_mh(tx, queue, txcmd, frame, length, hdr_len,
+                                hdr_len, seq);
+}
+
+int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
+                         const uint8_t *txcmd, const uint8_t *frame,
+                         uint16_t length, uint16_t hdr_len, uint16_t mh_len,
+                         uint16_t *seq)
+{
     struct iwm_tx_fq *q = iwm_tx_fq_get(tx, queue);
     uint16_t idx, next, slot, sequence, pad, bc;
     uint32_t total, tb0, first_pa, off;
     uint8_t *buf, *tc, *tfd, *bct;
     if (!q || !tx->allocated || !tx->scheduler_started || !q->bufs.vaddr)
         return q ? IWM_ESTATE : IWM_EINVAL;
-    if (!txcmd || !frame || hdr_len < 24U || hdr_len > length)
+    if (!txcmd || !frame || hdr_len < 24U || hdr_len > length ||
+        mh_len < hdr_len || mh_len > length || (mh_len & 1U))
         return IWM_EINVAL;
     pad = (uint16_t)((4U - (hdr_len & 3U)) & 3U);
     total = IWM_TX_CMD_HDR_SIZE + IWM_TX_TXCMD_SIZE + (uint32_t)length + pad;
@@ -526,8 +536,11 @@ int iwm_tx_send_frame(struct iwm_tx_transport *tx, unsigned queue,
     memcpy(tc, txcmd, IWM_TX_TXCMD_SIZE);
     put_le16(tc + IWM_TX_TXCMD_LEN_OFF, length);
     put_le16(tc + IWM_TX_TXCMD_OFFLOAD_OFF,
-             (uint16_t)(((uint32_t)(hdr_len / 2U) << IWM_TX_OFFLOAD_MH_SHIFT) |
+             (uint16_t)(((uint32_t)(mh_len / 2U) << IWM_TX_OFFLOAD_MH_SHIFT) |
                         (pad ? IWM_TX_OFFLOAD_MH_PAD : 0U)));
+    if (pad)                              /* d82: tell the NIC about the pad */
+        put_le32(tc + IWM_TX_TXCMD_FLAGS_OFF,
+                 iwm_get_le32(tc + IWM_TX_TXCMD_FLAGS_OFF) | IWM_TX_FLG_MH_PAD);
     /* Linux: scratch = TB0 + command header + offsetof(iwl_tx_cmd, scratch). */
     put_le32(tc + IWM_TX_TXCMD_DRAM_LSB_OFF, first_pa + IWM_TX_CMD_HDR_SIZE + 8U);
     tc[IWM_TX_TXCMD_DRAM_MSB_OFF] = 0;

@@ -448,8 +448,19 @@ int iwm_genmac_scan_add(struct iwm_adapter *a,
         result->ie_length > sizeof(result->ies))
         return IWM_EINVAL;
     cache = a->scan_cache;
-    if (cache->count >= IWM_SCAN_MAX_RESULTS)
-        return IWM_EOVERFLOW;
+    if (cache->count >= IWM_SCAN_MAX_RESULTS) {
+        /* d83: d82 scan - 55 frames, cache full at 28 with 2.4 GHz entries,
+         * 11 lost; 5 GHz BSSs come later in the scan and were never kept.
+         * A stronger result replaces the weakest entry. */
+        uint16_t i, w = 0;
+        for (i = 1; i < cache->count; ++i)
+            if (cache->result[i].rssi_dbm < cache->result[w].rssi_dbm)
+                w = i;
+        if (result->rssi_dbm <= cache->result[w].rssi_dbm)
+            return IWM_EOVERFLOW;
+        memcpy(&cache->result[w], result, sizeof(cache->result[w]));
+        return IWM_OK;
+    }
     dst = &cache->result[cache->count++];
     memcpy(dst, result, sizeof(*dst));
     return IWM_OK;

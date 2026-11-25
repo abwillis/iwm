@@ -12,6 +12,8 @@
 #define CSR_HW_REV           0x028U
 #define HBUS_TARG_WRPTR      0x460U
 
+/* d81/d83: TX sequence of data-queue slot i */
+#define DQS(i) ((uint16_t)((IWM_TX_DATA_QUEUE << 8) | (i)))
 static const uint8_t OWN[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
 static const uint8_t AP[6]  = { 0x0a, 0xbb, 0xcc, 0xdd, 0xee, 0xf0 };
 
@@ -483,6 +485,26 @@ int main(void)
     bss = bss_at(5320000UL);                          /* 5 GHz switched off */
     assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_ENOTSUP && hw.cmds == 0);
 #endif
+#if IWM_BAND_5GHZ
+    /* d83: 5 GHz against the Linux WPA2 capture (channel 161, 5805 MHz):
+     * PHY context channel 161 band 0, MAC context cck 0x0f ofdm 0x15, rate
+     * base OFDM 6M (LQ 0x400d/0x800d, management/EAPOL 0x800d). */
+    bss = bss_at(5805000UL);
+    assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_OK);
+    assert(sta.band5 == 1 && sta.channel == 161 &&
+           sta.rate_base == IWM_RATE_PLCP_6M);
+    assert(get32(hw.last_phy + 16) == 161 && hw.last_phy[20] == 0);
+    assert(get32(hw.last_mac + IWM_STA_MAC_CCK_OFF) == 0x0fU &&
+           get32(hw.last_mac + IWM_STA_MAC_OFDM_OFF) == 0x15U);
+    {
+        static uint8_t mtc[IWM_TX_TXCMD_SIZE];
+        iwm_sta_mgmt_txcmd_build(&sta, 0xb0U, mtc);
+        assert(get32(mtc + IWM_STA_TXCMD_RATE_OFF) == 0x800dUL);
+    }
+    iwm_sta_teardown(&sta);
+    teardown_all();
+    setup();
+#endif
 
     /* ---- full exchange */
     bss = bss_at(2437000UL);
@@ -549,7 +571,9 @@ int main(void)
     assert(hw.cmds == before + IWM_STA_UP + 1U);
     assert(hw.ids[before + IWM_STA_UP] == 0x29);
     assert(get32(hw.te_remove + 8) == 0x2e01 && !sta.te_active);
-    assert(hw.scd_n == 2 && hw.scd[1][3] == 4 && hw.scd[1][6] == 1);
+    assert(hw.scd_n == 2 && hw.scd[1][3] == IWM_TX_DATA_QUEUE &&
+           hw.scd[1][2] == IWM_DATA_TID && hw.scd[1][5] == IWM_DATA_AGG &&
+           hw.scd[1][6] == IWM_DATA_TX_FIFO);
     assert(get32(hw.last_mac + 0x88) == 5 && get32(hw.last_mac + 0x74) == 200);
     assert(get32(hw.last_phy + 16) == 6);
 
@@ -653,16 +677,61 @@ int main(void)
         assert(iwm_data_tx(&d, eth, 60) == IWM_OK && d.tx_ok == 1 && d.seq == 1);
         assert(dq->sent == 1 && dq->write == 1);
         db = (const uint8_t *)dq->bufs.vaddr;
-        assert(db[0] == IWM_TX_CMD_TX && get16(db + 2) == 0x0400);
+        assert(db[0] == IWM_TX_CMD_TX && get16(db + 2) == DQS(0));
         assert(get16(db + 4) == 80U && get16(db + 6) == 0x2d00);  /* len, MH */
-        assert(get32(db + 8) == 0x818U && db[4 + 16] == 0);         /* flags, sta */
-        assert(db[4 + 0x31] == 0x3c && db[4 + 0x32] == 0x0f && db[4 + 0x33] == 0);
+        assert(get32(db + 8) == (0x818UL | IWM_TX_FLG_MH_PAD) &&
+               db[4 + 16] == 0);                    /* flags (+MH_PAD), sta */
+        assert(db[4 + 0x31] == 0x3c && db[4 + 0x32] == 0x0f &&
+               db[4 + 0x33] == IWM_DATA_TID);                      /* tid_tspec */
+        assert(db[60 + 24] == IWM_DATA_TID);                        /* QoS TID */
         assert(db[60] == 0x88 && db[61] == 0x01 && memcmp(db + 64, AP, 6) == 0);
         assert(db[86] == 0 && db[87] == 0);                         /* pad */
         assert(db[88] == 0xaa && db[94] == 0x08 && db[95] == 0x06);
         assert(iwm_data_tx(&d, eth, 60) == IWM_OK && d.seq == 2);
         db += IWM_TX_FRAME_BUF_SIZE;
         assert(db[60 + 22] == 0x10);                                /* seq 1 */
+        /* d62: EAPOL as Linux sends it: tx_flags 0x8, explicit rate,
+         * pm_frame_timeout 2; other data keeps the template */
+        eth[12] = 0x88;
+        eth[13] = 0x8e;
+        eth[14] = 1;
+        eth[15] = 3;
+        eth[19] = 0x01;
+        eth[20] = 0x0a;                                             /* M2 */
+        d.eapol_rate = 0x820aUL;
+        assert(iwm_data_tx(&d, eth, 60) == IWM_OK && d.eapol_tx[2] == 1U);
+        db += IWM_TX_FRAME_BUF_SIZE;
+        assert(get32(db + 8) == (0x8UL | IWM_TX_FLG_MH_PAD) &&
+               get32(db + 16) == 0x820aUL);
+        assert(get16(db + 4 + 52) == IWM_EAPOL_PM && db[4 + 17] == 0);
+        d.eapol_rate = 0;
+        assert(iwm_data_tx(&d, eth, 60) == IWM_OK);
+        db += IWM_TX_FRAME_BUF_SIZE;
+        assert(get32(db + 16) == IWM_DATA_EAPOL_RATE_DEF);
+        eth[12] = 0x08;
+        eth[13] = 0x06;
+        assert(iwm_data_tx(&d, eth, 60) == IWM_OK);
+        db += IWM_TX_FRAME_BUF_SIZE;
+        assert(get32(db + 8) == (0x818UL | IWM_TX_FLG_MH_PAD) &&
+               get32(db + 16) == 0 &&
+               get16(db + 4 + 52) == 0);
+        /* d73: encrypted data: MH size counts the CCMP header (Linux 0x3100),
+         * the pad stays after the 26-byte header, the CCMP header follows */
+        {
+            static const uint8_t k[16] = { 1, 2, 3, 4, 5, 6, 7, 8,
+                                           9, 10, 11, 12, 13, 14, 15, 16 };
+            assert(iwm_data_set_ptk(&d, k, 0) == IWM_OK);
+            assert(iwm_data_tx(&d, eth, 60) == IWM_OK);
+            db += IWM_TX_FRAME_BUF_SIZE;
+            assert(get16(db + 4) == 88U && get16(db + 6) == 0x3100U);
+            assert(db[4 + 17] == IWM_DATA_SEC_CCM && db[61] == 0x41);
+            assert(db[86] == 0 && db[87] == 0);                     /* pad */
+            assert(db[88] == 1 && db[91] == 0x20 && db[96] == 0xaa);
+            iwm_data_clear_ptk(&d);
+            assert(iwm_data_tx(&d, eth, 60) == IWM_OK);
+            db += IWM_TX_FRAME_BUF_SIZE;
+            assert(get16(db + 6) == 0x2d00U);           /* clear: MH 13 + pad */
+        }
     }
 
     /* Action frame (ADDBA response) while associated: queue 5, Linux
@@ -792,22 +861,22 @@ int main(void)
         f[0] = 0x88;
         sq = iwm_tx_fq_get(&tx, IWM_TX_DATA_QUEUE);
         assert(iwm_tx_queue_set_ptr(&tx, IWM_TX_DATA_QUEUE, 0) == IWM_OK);
-        iwm_tx_frame_done(&tx, 0x0402);
-        iwm_tx_frame_done(&tx, 0x0403);
-        iwm_tx_frame_done(&tx, 0x0404);
+        iwm_tx_frame_done(&tx, DQS(2));
+        iwm_tx_frame_done(&tx, DQS(3));
+        iwm_tx_frame_done(&tx, DQS(4));
         assert(sq->read == 0 && sq->done == 0 && sq->stale == 3U);
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         /* In flight: slots 0 and 1.  A response for slot 1 reclaims both, a
          * second one for slot 1 and one for slot 2 do not. */
-        iwm_tx_frame_done(&tx, 0x0401);
+        iwm_tx_frame_done(&tx, DQS(1));
         assert(sq->read == 2 && sq->done == 1U);
-        iwm_tx_frame_done(&tx, 0x0401);
-        iwm_tx_frame_done(&tx, 0x0402);
+        iwm_tx_frame_done(&tx, DQS(1));
+        iwm_tx_frame_done(&tx, DQS(2));
         assert(sq->read == 2 && sq->done == 1U && sq->stale == 5U);
         /* Index wrap: reclaim across 255 -> 0. */
         sq->read = 254; sq->write = 2; sq->done = 0;
-        iwm_tx_frame_done(&tx, 0x0400);
+        iwm_tx_frame_done(&tx, DQS(0));
         assert(sq->read == 1 && sq->done == 1U);
         iwm_tx_frame_done(&tx, 0x0200 + 0x04);     /* unknown queue: ignored */
         iwm_tx_frame_done(&tx, 0x0900);
@@ -825,12 +894,12 @@ int main(void)
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         fq = iwm_tx_fq_get(&tx, IWM_TX_DATA_QUEUE);
         b = (const uint8_t *)fq->bufs.vaddr;
-        assert(seq == 0x0400 && get16(b + 6) == 0x2d00);          /* MH 13 + pad */
+        assert(seq == DQS(0) && get16(b + 6) == 0x2d00);          /* MH 13 + pad */
         assert(get16((const uint8_t *)fq->tfds.vaddr + 14) == ((4U + 56U + 62U - 20U) << 4));
         for (i = 1; i < IWM_TX_FRAME_WINDOW - 1U; ++i)
             assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_EBUSY);
-        iwm_tx_frame_done(&tx, 0x0400);
+        iwm_tx_frame_done(&tx, DQS(0));
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         assert(iwm_tx_send_frame(&tx, 3, tc, f, 60, 26, &seq) == IWM_EINVAL);
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 20, 24, &seq) == IWM_EINVAL);

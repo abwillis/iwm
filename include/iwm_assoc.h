@@ -187,6 +187,15 @@ int iwm_assoc_select_band(const struct iwm_scan_cache *cache,
 
 /* Same with a lower limit as well: BSSs with min_khz <= channel < max_khz (0:
  * no limit on that side).  min_khz 3000000 and max_khz 0 selects 5 GHz only. */
+/* d84: selection score = RSSI, + IWM_ASSOC_5GHZ_BOOST dB for a 5 GHz BSS
+ * (wpa_supplicant and Linux prefer 5 GHz the same way).  d83: the 2.4 GHz
+ * BSS of Link_to_Nowhere (-36 dBm) won over the 5 GHz one (-37 dBm) although
+ * the supplicant's network block named the 5 GHz BSSID; the supplicant then
+ * dropped every message 1 from the "wrong" AP and the AP gave up (deauth 15).
+ * 0 = plain RSSI. */
+#ifndef IWM_ASSOC_5GHZ_BOOST
+#define IWM_ASSOC_5GHZ_BOOST 10
+#endif
 int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
                            const uint8_t *ssid, uint8_t ssid_length,
                            const uint8_t *bssid, uint32_t min_khz,

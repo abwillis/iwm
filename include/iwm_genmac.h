@@ -87,7 +87,12 @@
  * against 10,632 for the 32 results of 332 bytes before. */
 #define IWM_SCAN_MAX_RESULTS 28U
 #define IWM_SCAN_MAX_IE      256U
-#define IWM_SCAN_SEC_MAX     46U           /* an RSN (22) and a WPA (24) element */
+/* d72: + an RSNXE (id 244).  w8/rtl-wpa: Link_to_Nowhere puts "f4 01 20"
+ * (SAE hash-to-element) at the end of its beacon, past the copy limit; the
+ * supplicant saw no RSNXE in the scan list, found one in message 3 and left
+ * with reason 17 (IE_IN_4WAY_DIFFERS).  The scan cache is allocated, not in
+ * the linked data group, so the 8 bytes per result cost no DGROUP. */
+#define IWM_SCAN_SEC_MAX     54U           /* RSN (22) + WPA (24) + RSNXE (<= 8) */
 /* sec_flags */
 #define IWM_SEC_RSN          0x01U    /* an RSN element (id 48) is in the frame */
 #define IWM_SEC_WPA          0x02U    /* a WPA element (vendor 00:50:f2:01) is in it */

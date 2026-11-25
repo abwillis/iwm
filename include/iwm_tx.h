@@ -17,7 +17,16 @@
  * published at every load, SCD_QUEUE_CFG queue 5 = station 0 TID 8 FIFO 3
  * before authentication, queue 4 = station 0 TID 0 FIFO 1 after
  * association).  Each has a 256-entry TFD ring and a 32-slot buffer window. */
-#define IWM_TX_DATA_QUEUE          4U
+/* d81: data queue number.  Linux (WPA2 capture) sends best-effort data
+ * (TID 0) on queue 10: SCD_QUEUE_CFG 0a000000 40010101 (TID 0, FIFO 1 = BE,
+ * window 64), ADD_STA tfd_queue_msk 0x430, TXPATH_FLUSH mask 0x430.  The
+ * driver's data queue was 4 (Linux's TID 7 voice queue).  -dIWM_TX_DATA_QUEUE=4
+ * for the old number.  Must be 2..15 (CBBC 0-15 bank) and not 5. */
+#ifndef IWM_TX_DATA_QUEUE
+#define IWM_TX_DATA_QUEUE          10U
+#endif
+/* tfd_queue_msk of ADD_STA / queue mask of TXPATH_FLUSH: data + management */
+#define IWM_TX_QMASK  ((1UL << IWM_TX_DATA_QUEUE) | (1UL << 5))
 #define IWM_TX_MGMT_QUEUE          5U
 #define IWM_TX_FRAME_QUEUES        2U
 #define IWM_TX_FRAME_WINDOW        32U
@@ -43,6 +52,18 @@
 #define IWM_TX_DUMP_FRAME          64U
 #define IWM_TX_OFFLOAD_MH_SHIFT    8U
 #define IWM_TX_OFFLOAD_MH_PAD      0x2000U
+/* d82: TX_CMD_FLG_MH_PAD (tx_flags bit 20), "2-byte padding after the MAC
+ * header".  Linux iwl_trans_pcie_tx() (pre-gen2) sets it in the TX command
+ * when the TX command + header TB is not dword-sized, i.e. for every frame
+ * with a 26-byte QoS header.  The Linux captures could not show it: the
+ * kprobe sits at iwl_trans_pcie_tx+0x4, before the transport sets the flag,
+ * so the captured tx_flags (0x18/0x818) never carried it and neither did
+ * this driver.  Without it the firmware sends the two pad bytes as data:
+ * the AndroidAP relay (w43a) showed "00 00 aa aa 03" after the QoS header,
+ * and no QoS data frame was ever answered while non-QoS (24-byte header, no
+ * pad) frames were (fpfg). */
+#define IWM_TX_TXCMD_FLAGS_OFF     4U
+#define IWM_TX_FLG_MH_PAD          0x00100000UL
 #define IWM_TX_CMD_FIFO            7U
 #define IWM_TX_HW_QUEUE_SIZE       256U
 #define IWM_TX_CMD_WINDOW          32U
@@ -158,6 +179,16 @@ int iwm_tx_queue_set_ptr(struct iwm_tx_transport *tx, unsigned queue,
 int iwm_tx_send_frame(struct iwm_tx_transport *tx, unsigned queue,
                       const uint8_t *txcmd, const uint8_t *frame,
                       uint16_t length, uint16_t hdr_len, uint16_t *seq);
+/* d73: as iwm_tx_send_frame(), with the MAC-header size the firmware is told
+ * (offload_assist MH size) given apart from hdr_len.  For a frame the
+ * firmware encrypts, Linux counts the security header in it: CCMP QoS data
+ * has offload_assist 0x3100 = MH 17 words (26 header + 8 CCMP) | PAD, the pad
+ * still going after the 26-byte header (WPA2 capture).  mh_len = hdr_len
+ * gives iwm_tx_send_frame(). */
+int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
+                         const uint8_t *txcmd, const uint8_t *frame,
+                         uint16_t length, uint16_t hdr_len, uint16_t mh_len,
+                         uint16_t *seq);
 /* TX response for seq (queue << 8 | index): reclaim through that slot.  A
  * response for a slot that is not in flight is ignored and counted in
  * iwm_tx_fq.stale. */

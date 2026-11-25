@@ -36,7 +36,7 @@ typedef unsigned long APIRET;
 #endif
 
 #define PROGRAM_NAME "ssidconnect"
-#define PROGRAM_VERSION "0.9"
+#define PROGRAM_VERSION "0.10"
 #define DEFAULT_DEVICE "\\DEV\\WRND32$"
 #define DEFAULT_TIMEOUT_SECONDS 30UL
 #define DEFAULT_POLL_MS 250UL
@@ -189,7 +189,7 @@ static void usage(FILE *stream)
         "  /SCAN                   List SSIDs; not with /SSID, /INT, /DISC, or /SD\n"
         "  /DISC                   Disassociate from /SSID; /INT requires /SD\n"
         "  /BSSID xx:xx:xx:xx:xx:xx\n"
-        "                           Associate only to this BSSID (open network only)\n"
+        "                           Associate only to this BSSID\n"
         "  /DEV device             GenMAC device (default: \\DEV\\WRND32$)\n"
         "  /TIMEOUT seconds        Link wait, 1 through 600 (default: 30)\n"
         "  /POLL milliseconds      Poll interval, 50 through 5000 (default: 250)\n"
@@ -614,12 +614,6 @@ static int parse_options(int argc, char **argv, struct options *opt)
     }
     if (opt->keep_conf && opt->wpa == WPA_MODE_NONE) {
         fputs("SSIDCONNECT: /KEEPCONF applies to a generated configuration; use it with /WPA. A /WPACONF file is never deleted.\n",
-              stderr);
-        return -1;
-    }
-    if (opt->have_bssid &&
-        (opt->wpa != WPA_MODE_NONE || opt->wpa_conf_existing)) {
-        fputs("SSIDCONNECT: /BSSID is supported for open networks only.\n",
               stderr);
         return -1;
     }
@@ -1752,6 +1746,24 @@ int main(int argc, char **argv)
     }
 
     if (wpa_connect) {
+        /* 0.10: the OS/2 wpa_supplicant accepts bssid= in its network block
+         * but never sets OID_802_11_BSSID, so the driver chose the BSS by
+         * itself (d83: the 2.4 GHz one).  /BSSID sets it here, before the
+         * supplicant starts; without /BSSID it is reset to "any". */
+        if (opt.have_bssid) {
+            if (!request_bssid(driver, opt.bssid, 1)) {
+                platform_close_driver(driver);
+                return EXIT_CONNECT;
+            }
+            if (!opt.quiet)
+                printf("SSIDCONNECT: association restricted to BSSID %02x:%02x:%02x:%02x:%02x:%02x.\n",
+                       opt.bssid[0], opt.bssid[1], opt.bssid[2],
+                       opt.bssid[3], opt.bssid[4], opt.bssid[5]);
+        } else {
+            static const unsigned char any_bssid[6] =
+                { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+            (void)request_bssid(driver, any_bssid, 0);
+        }
         if (!prepare_wpa_config(&opt, wpa_config, &wpa_temporary)) {
             fprintf(stderr,
                     "SSIDCONNECT: unable to %s WPA configuration file.\n",

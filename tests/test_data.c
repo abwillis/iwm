@@ -137,7 +137,8 @@ int main(void)
     assert(out[0] == 0x88 && out[1] == 0x01 && out[2] == 0 && out[3] == 0);
     assert(memcmp(out + 4, AP, 6) == 0 && memcmp(out + 10, OWN, 6) == 0 &&
            memcmp(out + 16, GW, 6) == 0);
-    assert(out[22] == 0 && out[23] == 0 && out[24] == 0 && out[25] == 0);
+    assert(out[22] == 0 && out[23] == 0 && out[24] == IWM_DATA_TID &&
+           out[25] == 0);
     assert(memcmp(out + 26, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8) == 0);
     assert(out[34] == 0x40 && out[79] == 0x40 + 45);
     /* sequence field, IPX bridge tunnel, 802.3 length, bounds */

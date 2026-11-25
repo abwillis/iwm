@@ -503,6 +503,12 @@ int iwm_assoc_select_band(const struct iwm_scan_cache *cache,
                                   out);
 }
 
+static int32_t band_score(const struct iwm_scan_result *r)
+{
+    return r->rssi_dbm +
+           (r->ds_config_khz >= 3000000UL ? (int32_t)IWM_ASSOC_5GHZ_BOOST : 0);
+}
+
 int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
                            const uint8_t *ssid, uint8_t ssid_length,
                            const uint8_t *bssid, uint32_t min_khz,
@@ -527,7 +533,8 @@ int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
                    memcmp(r->ssid, ssid, ssid_length) != 0) {
             continue;
         }
-        if (best < 0 || r->rssi_dbm > cache->result[best].rssi_dbm)
+        if (best < 0 ||
+            band_score(r) > band_score(&cache->result[best]))
             best = (int)i;
     }
     if (best < 0)

@@ -543,7 +543,12 @@ static ULONG g_dhcp_stray;                      /* port 68, unknown xid */
  * initial_rate +4, status le16 +36 (low byte 1 = success). */
 static ULONG g_dq_resp;
 static ULONG g_dq_ok;
-static uint8_t g_dq_last[40];
+/* d67: 44 bytes = the whole single-frame iwl_mvm_tx_resp_v3 (status le16 at
+ * 36, sequence le16 at 38) plus the SCD SSN le32 that follows the status
+ * array (offset 40 with frame_count 1).  Mgmt responses in w37 confirm it:
+ * byte_cnt at 30 = 26/30/130 (deauth/auth/assoc), the dword at 40 = 1/2/3. */
+#define IWM_DQ_RESP_KEEP 44U
+static uint8_t g_dq_last[IWM_DQ_RESP_KEEP];
 static uint32_t g_dq_last_len;
 static ULONG g_addba_req;         /* ADDBA requests from the BSS */
 static ULONG g_addba_ok;          /* declined and queued */
@@ -1005,6 +1010,117 @@ static void dirrate_note(const uint8_t *p, uint32_t len);
 #endif
 
 /* Notification hook: station layer (time event, TX responses) and data. */
+/* d69: what the BSS sends after this station's first data frame.  w38w: the
+ * AP acknowledged message 2 on air (status 0201, no retries, air time of one
+ * 1 Mb/s attempt plus ACK) and answered seconds later with a new message 1;
+ * w38o: two DHCP DISCOVERs acknowledged, no OFFER.  This shows whether a
+ * reply (message 3, OFFER) reaches the receiver and is lost on the way to the
+ * supplicant/NDIS, or never arrives.  Every MPDU from the BSS except beacons,
+ * from the first data-queue TX response on: frame control, length, RX status
+ * word, mac_flags2, QoS control and the first 16 body bytes (SNAP, ethertype
+ * and, for EAPOL, version/type/length/descriptor/key info). */
+#ifndef IWM_RXAFTER_N
+#define IWM_RXAFTER_N 60U
+#endif
+static unsigned g_rxafter_n;
+static ULONG g_rxafter_more;
+
+/* d77: decode the payload of a data frame from the BSS: ARP (op, sender and
+ * target IP), IPv4 (protocol, addresses, UDP ports) and, for BOOTP, the DHCP
+ * message type, xid and yiaddr.  off = first byte after the 802.11 header,
+ * pad and CCMP header (the RFC 1042 SNAP header). */
+static void rxip_note(const uint8_t *f, uint32_t fl, uint32_t off)
+{
+    const uint8_t *b = f + off, *ip, *u, *bp;
+    uint32_t n, ihl, k;
+    unsigned et, mt = 0;
+    if (off + 8U > fl)
+        return;
+    n = fl - off;
+    et = ((unsigned)b[6] << 8) | b[7];
+    if (et == 0x0806U && n >= 8U + 28U) {
+        ip = b + 8;
+        dprintf(0, "iwm: rxip arp op %u sender %u.%u.%u.%u target %u.%u.%u.%u\n",
+                (unsigned)ip[7], ip[14], ip[15], ip[16], ip[17],
+                ip[24], ip[25], ip[26], ip[27]);
+        return;
+    }
+    if (et != 0x0800U || n < 8U + 20U) {
+        dprintf(0, "iwm: rxip ethertype %04x len %lu\n", et, (ULONG)n);
+        return;
+    }
+    ip = b + 8;
+    ihl = (ip[0] & 0x0fU) * 4U;
+    if (ihl < 20U || 8U + ihl > n)
+        return;
+    if (ip[9] != 17U || 8U + ihl + 8U > n) {
+        dprintf(0, "iwm: rxip ip proto %u %u.%u.%u.%u > %u.%u.%u.%u\n",
+                (unsigned)ip[9], ip[12], ip[13], ip[14], ip[15],
+                ip[16], ip[17], ip[18], ip[19]);
+        return;
+    }
+    u = ip + ihl;
+    if ((u[3] == 68U && u[2] == 0U) || (u[1] == 67U && u[0] == 0U)) {
+        bp = u + 8;
+        if (8U + ihl + 8U + 240U <= n) {
+            for (k = 240U; 8U + ihl + 8U + k + 2U < n && bp[k] != 255U;
+                 k += (bp[k] == 0U) ? 1U : 2U + bp[k + 1U])
+                if (bp[k] == 53U) {
+                    mt = bp[k + 2U];
+                    break;
+                }
+            dprintf(0, "iwm: rxip dhcp op %u type %u xid %02x%02x%02x%02x flags %02x%02x yiaddr %u.%u.%u.%u from %u.%u.%u.%u to %u.%u.%u.%u\n",
+                    (unsigned)bp[0], mt, bp[4], bp[5], bp[6], bp[7], bp[10],
+                    bp[11], bp[16], bp[17], bp[18], bp[19], ip[12], ip[13],
+                    ip[14], ip[15], ip[16], ip[17], ip[18], ip[19]);
+            return;
+        }
+    }
+    dprintf(0, "iwm: rxip udp %u.%u.%u.%u:%u > %u.%u.%u.%u:%u\n",
+            ip[12], ip[13], ip[14], ip[15], ((unsigned)u[0] << 8) | u[1],
+            ip[16], ip[17], ip[18], ip[19], ((unsigned)u[2] << 8) | u[3]);
+}
+
+static void rxafter_note(const uint8_t *payload, uint32_t len)
+{
+    const uint8_t *f, *b;
+    uint32_t fl, hdr, i;
+    uint8_t body[16];
+    if (!g_dq_seen || iwm_rx_mpdu_frame(payload, len, &f, &fl) != IWM_OK ||
+        fl < 24U || memcmp(f + 10, g_data.bssid, 6) != 0)
+        return;
+    if ((f[0] & 0x0cU) == 0x00U && (f[0] & 0xf0U) == 0x80U)
+        return;                                   /* beacon */
+    if (g_rxafter_n >= IWM_RXAFTER_N) {
+        ++g_rxafter_more;
+        return;
+    }
+    ++g_rxafter_n;
+    hdr = 24U;
+    if ((f[0] & 0x0cU) == 0x08U && (f[0] & 0x80U))
+        hdr = 26U;
+    if ((f[0] & 0x0cU) == 0x08U && (f[0] & 0x80U) && (f[1] & 0x80U))
+        hdr += 4U;
+    if (payload[IWM_RX_MPDU_MFLG2_OFF] & IWM_RX_MPDU_MFLG2_PAD)
+        hdr += 2U;
+    memset(body, 0, sizeof(body));
+    b = f + hdr;
+    for (i = 0; i < 16U && hdr + i < fl; ++i)
+        body[i] = b[i];
+    /* d77: what the data frame carries (home/l2n: decrypted frames arrive but
+     * nothing shows whether one is a DHCP reply) */
+    if ((f[0] & 0x0cU) == 0x08U && !(f[0] & 0x40U))
+        rxip_note(f, fl, hdr + ((f[1] & 0x40U) ? IWM_CCMP_HDR_LEN : 0U));
+    dprintf(0, "iwm: rxafter %u fc %02x%02x len %lu st %04x mf2 %02x qos %04x a1 %02x%02x body %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x tx %lu\n",
+            g_rxafter_n, f[0], f[1], (ULONG)fl,
+            (unsigned)iwm_get_le16(payload + IWM_RX_MPDU_STATUS_OFF),
+            payload[IWM_RX_MPDU_MFLG2_OFF],
+            (f[0] & 0x80U) && fl >= 26U ? (unsigned)(f[24] | (f[25] << 8)) : 0xffffU,
+            f[8], f[9], body[0], body[1], body[2], body[3], body[4], body[5],
+            body[6], body[7], body[8], body[9], body[10], body[11], body[12],
+            body[13], body[14], body[15], (ULONG)g_dq_seen);
+}
+
 static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
                       const uint8_t *payload, uint32_t len)
 {
@@ -1021,7 +1137,7 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         g_dq_last_len = len;
         memset(g_dq_last, 0, sizeof(g_dq_last));
         memcpy(g_dq_last, payload, len < sizeof(g_dq_last) ? len : sizeof(g_dq_last));
-        if (len >= 38U && g_dq_last[36] == 0x01)
+        if (len >= 38U && g_dq_last[36] == 0x01)  /* TX_STATUS_SUCCESS */
             ++g_dq_ok;
         /* d59: w32/ws.log - message 2 left the supplicant twice (tx 0/2) and
          * the AP answered each time with a new message 1, never message 3.
@@ -1031,13 +1147,32 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
          * (no ACK); retries = failure_frame, rate = initial rate. */
         if (g_eapol_on && g_dq_txlog < IWM_DQ_TXLOG && len >= 38U) {
             ++g_dq_txlog;
-            dprintf(0, "iwm: dqtx %lu seq %04x status %04x retries %u rts %u rate %08lx fc %04x\n",
+            dprintf(0, "iwm: dqtx %lu seq %04x status %04x retries %u rts %u rate %08lx fc %04x seqctl %04x bytes %u ssn %lu\n",
                     g_dq_resp, (unsigned)seq,
                     (unsigned)iwm_get_le16(g_dq_last + 36),
                     (unsigned)g_dq_last[3], (unsigned)g_dq_last[2],
                     (ULONG)iwm_get_le32(g_dq_last + 4),
-                    (unsigned)iwm_get_le16(g_dq_last + 34));
+                    (unsigned)iwm_get_le16(g_dq_last + 34),
+                    (unsigned)iwm_get_le16(g_dq_last + 28),
+                    (unsigned)iwm_get_le16(g_dq_last + 30),
+                    len >= 44U ? (ULONG)(iwm_get_le32(g_dq_last + 40) & 0xfffUL)
+                               : 0UL);
+            /* d61: w33 decoded only part of the response ("status 0201");
+             * the raw words settle the layout against the Linux capture. */
+            log_frame("dqtxraw", g_dq_last,
+                      len < IWM_DQ_RESP_KEEP ? (unsigned)len : IWM_DQ_RESP_KEEP);
         }
+    }
+    if (group == 0 && cmd == IWM_TX_CMD_TX && g_eapol_on && len >= 38U &&
+        ((seq >> 8) & 0x1fU) == IWM_TX_MGMT_QUEUE && g_dq_txlog < IWM_DQ_TXLOG) {
+        ++g_dq_txlog;                             /* d70: EAPOL on queue 5 */
+        dprintf(0, "iwm: mqtx seq %04x status %04x retries %u rate %08lx fc %04x seqctl %04x bytes %u ssn %lu\n",
+                (unsigned)seq, (unsigned)iwm_get_le16(payload + 36),
+                (unsigned)payload[3], (ULONG)iwm_get_le32(payload + 4),
+                (unsigned)iwm_get_le16(payload + 34),
+                (unsigned)iwm_get_le16(payload + 28),
+                (unsigned)iwm_get_le16(payload + 30),
+                len >= 44U ? (ULONG)(iwm_get_le32(payload + 40) & 0xfffUL) : 0UL);
     }
 #if IWM_DIAG
     if (group <= 1U && cmd == IWM_CMD_RX_MPDU && g_data.up) {
@@ -1045,18 +1180,123 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         dirrate_note(payload, len);
     }
 #endif
-    if (group <= 1U && cmd == IWM_CMD_RX_MPDU && g_data.up)
+    if (group <= 1U && cmd == IWM_CMD_RX_MPDU && g_data.up) {
+        rxafter_note(payload, len);
         data_rx(payload, len);
+    }
 }
 
 static int sta_is_up(void);
 
+/* d70: EAPOL before the pairwise key goes as non-QoS data on the management
+ * queue (5, TID 8), the path Linux uses for non-QoS data.  w33-w39: the
+ * second frame on data queue 4 asserted the firmware in every WPA run,
+ * whatever its TX command (flags 0x818/0x8, LQ/explicit rate, pm_frame_timeout
+ * 2/0), TID (0/7) or aggregation (on/off); queue 5 carried every management
+ * frame of every run without one.  The 802.11 sequence number continues the
+ * management counter (non-QoS frames share it).  -dIWM_EAPOL_MGMTQ=0 sends
+ * EAPOL on queue 4 again. */
+#ifndef IWM_EAPOL_MGMTQ
+#define IWM_EAPOL_MGMTQ 1
+#endif
+/* d79: 1 = all data (open and WPA2, any size) as non-QoS frames on queue 5;
+ * 0 = QoS TID 7 data on queue 4 (d77 and earlier). */
+/* d81: 0 by default again - data goes as QoS TID 0 on the best-effort queue
+ * (IWM_TX_DATA_QUEUE 10).  1 = the d79 non-QoS queue-5 path (fpfww: working
+ * WPA2 traffic at 1 Mb/s). */
+#ifndef IWM_DATA_NONQOS
+#define IWM_DATA_NONQOS 0
+#endif
+#if IWM_EAPOL_MGMTQ
+#define IWM_EAPOL_MQ_MAX 512U  /* EAPOL body; M2 is 121 bytes (DGROUP: keep small) */
+static uint8_t g_mq_frame[24U + 8U + IWM_EAPOL_MQ_MAX];
+
+static int eapol_tx_mgmtq(const uint8_t *eth, unsigned short len)
+{
+    uint16_t n;
+    unsigned sq;
+    int rc;
+    if (!sta_is_up() || !g_data.up)
+        return IWM_ESTATE;
+    if (len < 14U || len > 14U + IWM_EAPOL_MQ_MAX)
+        return IWM_EINVAL;
+    n = (uint16_t)(24U + 8U + (len - 14U));
+    g_mq_frame[0] = 0x08;                         /* data, non-QoS */
+    g_mq_frame[1] = 0x01;                         /* ToDS */
+    g_mq_frame[2] = 0;
+    g_mq_frame[3] = 0;
+    memcpy(g_mq_frame + 4, g_data.bssid, 6);
+    memcpy(g_mq_frame + 10, g_data.own, 6);
+    memcpy(g_mq_frame + 16, eth, 6);              /* DA */
+    sq = ((unsigned)g_as.seq & 0x0fffU) << 4;
+    g_as.seq = (uint16_t)((g_as.seq + 1U) & 0x0fffU);
+    g_mq_frame[22] = (uint8_t)sq;
+    g_mq_frame[23] = (uint8_t)(sq >> 8);
+    g_mq_frame[24] = 0xaa;
+    g_mq_frame[25] = 0xaa;
+    g_mq_frame[26] = 0x03;
+    g_mq_frame[27] = 0;
+    g_mq_frame[28] = 0;
+    g_mq_frame[29] = 0;
+    g_mq_frame[30] = eth[12];
+    g_mq_frame[31] = eth[13];
+    memcpy(g_mq_frame + 32, eth + 14, (unsigned)len - 14U);
+    rc = iwm_sta_tx_mgmt(&g_sta, g_mq_frame, n);
+    if (eth[12] != 0x88 || eth[13] != 0x8e)
+        return rc;                     /* d78: other data is not logged here */
+    dprintf(0, "iwm: eapolmq len %u seq %u rc %d sent %lu resp %lu\n",
+            (unsigned)n, sq >> 4, rc, (ULONG)g_sta.tx_sent,
+            (ULONG)g_sta.tx_resp);
+    log_frame("eapolmq", g_mq_frame, n < 64U ? n : 64U);
+    return rc;
+}
+#endif
+
+static void log_txdump(const char *why);
+
 int iwm_d32_data_tx(const void *eth, unsigned short len)
 {
+    /* d74: the first two encrypted data frames, TX command and 802.11
+     * header exactly as queued (offload_assist must read 3100 after d73;
+     * w45 could not show it: log_txdump ran only on the EAPOL path). */
+    static unsigned enc_dumped;
+    int rc;
     /* The link is set early (see as_up); the TX queue is ready with the station */
     if (!sta_is_up())
         return IWM_ESTATE;
-    return iwm_data_tx(&g_data, (const uint8_t *)eth, (uint16_t)len);
+#if IWM_DATA_NONQOS
+    /* d79: fpfg (d78) - on the open BSS, DHCP and ARP sent as non-QoS data on
+     * management queue 5 were answered (OFFER, ACK, ARP reply; 192.168.10.20
+     * leased) while the same frames as QoS TID 7 data on queue 4 never were.
+     * All data now goes this way, encrypted with the pairwise key once it is
+     * installed.  Rate and retries are the management TX command's. */
+    {
+        static uint8_t txc[IWM_TX_TXCMD_SIZE];
+        static unsigned nq_logged;
+        unsigned sq = ((unsigned)g_as.seq & 0x0fffU) << 4;
+        g_as.seq = (uint16_t)((g_as.seq + 1U) & 0x0fffU);
+        iwm_sta_mgmt_txcmd_build(&g_sta, 0x08U, txc);
+        rc = iwm_data_tx_nonqos(&g_data, (const uint8_t *)eth, (uint16_t)len,
+                                IWM_TX_MGMT_QUEUE, txc, (uint16_t)sq);
+        if (nq_logged < 6U && !g_in_isr) {
+            ++nq_logged;
+            dprintf(0, "iwm: nonqos tx len %u type %02x%02x enc %u seq %u rc %d\n",
+                    (unsigned)len, ((const uint8_t *)eth)[12],
+                    ((const uint8_t *)eth)[13], (unsigned)g_data.ptk_valid,
+                    sq >> 4, rc);
+        }
+        (void)enc_dumped;
+        return rc;
+    }
+#else
+    rc = iwm_data_tx(&g_data, (const uint8_t *)eth, (uint16_t)len);
+    if (rc == IWM_OK && g_data.ptk_valid && enc_dumped < 2U) {
+        ++enc_dumped;
+        if (!g_in_isr)
+            log_txdump("encdata");
+    }
+    return rc;
+#endif
 }
 
 /* From the interrupt handler: drain RX when the runtime firmware is up and
@@ -1245,6 +1485,16 @@ static void crash_probe(const char *tag, int force)
         return;
     if ((seen && g_err_logged) || (!seen && !force))
         return;
+    {
+        const struct iwm_tx_fq *dq = iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE);
+        const struct iwm_tx_fq *mq = iwm_tx_fq_get(&g_tx, IWM_TX_MGMT_QUEUE);
+        dprintf(0,
+            "iwm: crashq %s data wr %u rd %u sent %lu done %lu stale %lu | mgmt wr %u rd %u sent %lu done %lu | cmd wr %u rd %u\n",
+            tag, (unsigned)dq->write, (unsigned)dq->read, (ULONG)dq->sent,
+            (ULONG)dq->done, (ULONG)dq->stale, (unsigned)mq->write,
+            (unsigned)mq->read, (ULONG)mq->sent, (ULONG)mq->done,
+            (unsigned)g_tx.write, (unsigned)g_tx.read);
+    }
     dprintf(0,
         "iwm: crashprobe %s phase %s err %08lx at-phase %s irq %lu/%lu dq %lu/%lu eapol-tx %lu/%lu int %08lx fh %08lx tmo %u\n",
         tag, g_phase_name[g_phase < PH_PHASES ? g_phase : 0],
@@ -1403,8 +1653,7 @@ static void run_xwlan_scan(void)
 
 /* ---- Milestones E1/E2: association.  E1 (core/iwm_assoc.c) runs the 802.11
  * exchange; E2 (core/iwm_sta.c) replays the captured Linux firmware commands
- * and sends the frames on queue 5.  Only 2.4 GHz was captured, so selection
- * is limited to it. */
+ * and sends the frames on queue 5.  Both bands are used (IWM_ASSOC_BAND). */
 #define IWM_AS_MAX_WAIT_US 4000000UL
 /* Band policy.  IWM_ASSOC_BAND: 0 = the strongest BSS on either band, 24 = 2.4
  * GHz only (the behaviour up to d48), 5 = 5 GHz only.  5 GHz needs
@@ -2317,6 +2566,11 @@ static void as_up(void *c, uint16_t aid)
     g_phase = PH_ASSOC_UP;
     iwm_data_link(&g_data, g_ad.mac, g_as_bss.bssid);
     iwm_data_set_secure(&g_data, g_as.sec_len != 0U);
+    /* EAPOL at the lowest basic rate on antenna B, as Linux sends it before
+     * the port is authorized (CCK 1M on 2.4 GHz APs with CCK basic rates). */
+    g_data.eapol_rate = g_sta.rate_base ?
+                        (g_sta.rate_base | IWM_RATE_ANT_B) :
+                        IWM_DATA_EAPOL_RATE_DEF;
     rc = iwm_sta_up(&g_sta, aid);
     log_sta_cmds(first);
     dprintf(0, "iwm: assoc up aid %u sta rc %d phase %u\n", (unsigned)aid, rc,
@@ -2352,6 +2606,9 @@ static void as_down(void *c)
     crash_probe("down", 1);              /* deauth queued, nothing torn down */
     if (g_data.secure)
         log_wpa("down");
+    /* d77: data path and NDIS indications of the whole association (home,
+     * l2n: 60+ frames decrypted, nothing showed what TCP/IP did with them) */
+    log_data("down");
     iwm_data_unlink(&g_data);
     g_phase = PH_TEARDOWN;
     iwm_sta_teardown(&g_sta);
@@ -2980,6 +3237,15 @@ static void xtest_suite(void)
 #endif
 #endif
 
+/* d83: the driver's own DHCP/data probe after every association.  It was a
+ * diagnostic for the data path (d24-d77); since d82 the OS/2 stack's DHCP
+ * works, and the probe only delays the association IOCTL, sends DISCOVERs
+ * with a fixed client id on open networks and fails (rc -7, port closed) on
+ * WPA2.  -dIWM_DHCP_PROBE=1 brings it back. */
+#ifndef IWM_DHCP_PROBE
+#define IWM_DHCP_PROBE 0
+#endif
+
 static void run_dhcp_probe(void)
 {
     g_rxlog_n = 0;
@@ -3108,7 +3374,7 @@ static void run_associate(void)
                                    IWM_AS_MIN_KHZ, IWM_AS_MAX_KHZ, &g_as_bss);
     }
     if (rc != IWM_OK) {
-        dprintf(0, "iwm: assoc select '%s' rc %d cache %u scans %u: no matching 2.4 GHz BSS\n",
+        dprintf(0, "iwm: assoc select '%s' rc %d cache %u scans %u: no matching BSS\n",
                 name, rc, (unsigned)g_scan.count, k);
         return;
     }
@@ -3181,7 +3447,9 @@ static void run_associate(void)
         dprintf(0, "iwm: assoc retry %u of %u after fail %u\n", attempt + 1U,
                 (unsigned)IWM_ASSOC_RETRIES, (unsigned)g_as.fail);
     }
+#if IWM_DHCP_PROBE
     run_dhcp_probe();
+#endif
 }
 
 static int run_scan_probe(void)
@@ -3595,7 +3863,25 @@ static int wrapper_oid(struct iwm_os2_ioctl *r, int *rc)
             break;
         }
         g_phase = PH_EAPOL_TX;
+        {
+            /* d61: w33 - the second EAPOL frame never got a TX response and
+             * the firmware asserted (SW_ERR, phase eapol-tx, dq 1 of 2).
+             * Queue state before each send, and the TX command and frame
+             * exactly as queued, to compare the frame that worked with the
+             * one that did not. */
+            struct iwm_tx_fq *dq = iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE);
+            dprintf(0, "iwm: eapoltx %lu len %lu dq wr %u rd %u sent %lu done %lu stale %lu seq %u\n",
+                    g_eapol_sent + 1UL, room, (unsigned)dq->write,
+                    (unsigned)dq->read, (ULONG)dq->sent, (ULONG)dq->done,
+                    (ULONG)dq->stale, (unsigned)g_data.seq);
+        }
+#if IWM_EAPOL_MGMTQ
+        if (room >= 14U && d[12] == 0x88 && d[13] == 0x8e && !g_data.ptk_valid)
+            *rc = eapol_tx_mgmtq(d, (unsigned short)room);
+        else
+#endif
         *rc = iwm_d32_data_tx(d, (unsigned short)room);
+        log_txdump("eapol");
         if (*rc == IWM_OK) {
             ++g_eapol_sent;
             ++g_eapol_tx_ok;

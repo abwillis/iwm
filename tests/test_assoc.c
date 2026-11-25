@@ -144,6 +144,22 @@ int main(void)
     assert(iwm_assoc_select(&cache, (const uint8_t *)"la", 2, NULL, &sel) == IWM_ENODEV);
     assert(iwm_assoc_select(&cache, NULL, 0, NULL, &sel) == IWM_EINVAL);
     assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, NULL, NULL) == IWM_EINVAL);
+    /* d84: a 5 GHz BSS of the same SSID wins within IWM_ASSOC_5GHZ_BOOST dB
+     * (d83: 2.4 GHz -36 against 5 GHz -37), a much stronger 2.4 GHz one
+     * still wins; a requested BSSID overrides the preference. */
+    cache.result[0].ds_config_khz = 5745000UL;
+    cache.result[1].ds_config_khz = 2427000UL;          /* AP1 on 2.4 GHz */
+    cache.result[0].rssi_dbm = -51;
+    assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, NULL, &sel) == IWM_OK);
+    assert(memcmp(sel.bssid, AP2, 6) == 0);
+    cache.result[0].rssi_dbm = -50 - IWM_ASSOC_5GHZ_BOOST - 1;
+    assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, NULL, &sel) == IWM_OK);
+    assert(memcmp(sel.bssid, AP1, 6) == 0);
+    assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, AP2, &sel) == IWM_OK &&
+           memcmp(sel.bssid, AP2, 6) == 0);
+    cache.result[0].ds_config_khz = 2412000UL;
+    cache.result[1].ds_config_khz = 5180000UL;
+    cache.result[0].rssi_dbm = -70;
 
     /* ---- Exact authentication frame (30 bytes) and sequence counting. */
     setup(&a, &as, &m);

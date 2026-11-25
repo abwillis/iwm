@@ -12,7 +12,7 @@ const uint8_t iwm_data_txcmd[IWM_TX_TXCMD_SIZE] = {
     0x00,0x00,0x00,0x00,0x18,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
     0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
     0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,
-    0x00,0x3c,0x0f,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x3c,0x0f,IWM_DATA_TID,0x00,0x00,0x00,0x00,   /* tid_tspec */
 };
 
 static uint8_t g_data_frame[IWM_DATA_FRAME_MAX];
@@ -127,18 +127,18 @@ void iwm_data_clear_ptk(struct iwm_data *d)
 /* Insert the CCMP header after the 26-byte QoS header and set Protected.  The
  * PN counts up from 1; byte layout as Linux iwl_mvm_set_tx_cmd_pn(). */
 static uint16_t ccmp_wrap(struct iwm_data *d, uint8_t *f, uint16_t flen,
-                          uint16_t cap)
+                          uint16_t cap, uint16_t hdr)
 {
     uint8_t *h;
     uint16_t i;
-    if (flen < IWM_DATA_QOS_HDR || (uint32_t)flen + IWM_CCMP_HDR_LEN > cap)
+    if (flen < hdr || (uint32_t)flen + IWM_CCMP_HDR_LEN > cap)
         return 0;
-    for (i = flen; i > IWM_DATA_QOS_HDR; --i)     /* open a gap, back to front */
+    for (i = flen; i > hdr; --i)                  /* open a gap, back to front */
         f[i - 1U + IWM_CCMP_HDR_LEN] = f[i - 1U];
     f[1] |= 0x40U;
     if (++d->ptk_pn_lo == 0)
         ++d->ptk_pn_hi;
-    h = f + IWM_DATA_QOS_HDR;
+    h = f + hdr;
     h[0] = (uint8_t)d->ptk_pn_lo;
     h[1] = (uint8_t)(d->ptk_pn_lo >> 8);
     h[2] = 0;
@@ -172,7 +172,7 @@ uint16_t iwm_data_eth_to_80211(struct iwm_data *d, const uint8_t *eth,
     memcpy(out + 16, eth, 6);             /* DA */
     out[22] = (uint8_t)(d->seq << 4);
     out[23] = (uint8_t)(d->seq >> 4);
-    out[24] = IWM_DATA_TID;               /* QoS control: TID 0, normal ack */
+    out[24] = IWM_DATA_TID;               /* QoS control: TID, normal ack */
     out[25] = 0;
     /* RFC 1042 SNAP; 802.1H bridge tunnel for IPX and AARP. */
     out[26] = 0xaa;
@@ -185,6 +185,89 @@ uint16_t iwm_data_eth_to_80211(struct iwm_data *d, const uint8_t *eth,
     out[33] = eth[13];
     memcpy(out + 34, eth + IWM_DATA_ETH_HDR, body);
     return flen;
+}
+
+/* d79: non-QoS data (fc 08 01, 24-byte header, no pad) on a caller-chosen
+ * queue with a caller-built TX command.  fpfg: the open BSS answered DHCP and
+ * ARP sent this way on management queue 5 and never answered the same frames
+ * as QoS TID 7 data on queue 4.  With a pairwise key the frame gets the
+ * Protected bit and a CCMP header after the 24-byte header, and the TX
+ * command carries the key (sec_ctl 2, key at 20, MH size 24 + 8).  seqctl is
+ * the 802.11 sequence-control field (non-QoS frames share one counter with
+ * the management frames, kept by the caller). */
+int iwm_data_tx_nonqos(struct iwm_data *d, const uint8_t *eth, uint16_t len,
+                       unsigned queue, const uint8_t *txcmd, uint16_t seqctl)
+{
+    uint16_t flen, body, type, seq = 0, info = 0;
+    uint8_t cls, *out = g_data_frame;
+    int rc, enc;
+    if (!d || !d->tx || !eth || !txcmd)
+        return IWM_EINVAL;
+    if (!d->up)
+        return IWM_ESTATE;
+    if (len < IWM_DATA_ETH_HDR || len > IWM_DATA_ETH_MAX)
+        return d->tx_last_rc = IWM_EINVAL;
+    type = (uint16_t)((eth[12] << 8) | eth[13]);
+    if (type < 0x0600U)                   /* 802.3 length field: not handled */
+        return d->tx_last_rc = IWM_EINVAL;
+    cls = iwm_data_eapol_class(eth, len, &info);
+    enc = d->ptk_valid;
+    if (d->secure && !enc && !cls) {      /* the port is still closed */
+        ++d->tx_held;
+        return IWM_ESTATE;
+    }
+    body = (uint16_t)(len - IWM_DATA_ETH_HDR);
+    flen = (uint16_t)(IWM_DATA_HDR3 + IWM_DATA_SNAP_LEN + body);
+    out[0] = 0x08;                        /* data, non-QoS */
+    out[1] = 0x01;                        /* ToDS */
+    out[2] = 0;
+    out[3] = 0;
+    memcpy(out + 4, d->bssid, 6);
+    memcpy(out + 10, d->own, 6);
+    memcpy(out + 16, eth, 6);             /* DA */
+    out[22] = (uint8_t)seqctl;
+    out[23] = (uint8_t)(seqctl >> 8);
+    out[24] = 0xaa;
+    out[25] = 0xaa;
+    out[26] = 0x03;
+    out[27] = 0x00;
+    out[28] = 0x00;
+    out[29] = (uint8_t)((type == 0x8137U || type == 0x80f3U) ? 0xf8 : 0x00);
+    out[30] = eth[12];
+    out[31] = eth[13];
+    memcpy(out + 32, eth + IWM_DATA_ETH_HDR, body);
+    memcpy(g_data_txcmd, txcmd, IWM_TX_TXCMD_SIZE);
+    if (enc) {
+        flen = ccmp_wrap(d, out, flen, (uint16_t)sizeof(g_data_frame),
+                         IWM_DATA_HDR3);
+        if (!flen) {
+            ++d->tx_err;
+            return d->tx_last_rc = IWM_EINVAL;
+        }
+        g_data_txcmd[IWM_DATA_TXCMD_SEC_OFF] = IWM_DATA_SEC_CCM;
+        memcpy(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, d->ptk, 16);
+    }
+    rc = iwm_tx_send_frame_mh(d->tx, queue, g_data_txcmd, out, flen,
+                              IWM_DATA_HDR3,
+                              (uint16_t)(IWM_DATA_HDR3 +
+                                         (enc ? IWM_CCMP_HDR_LEN : 0U)),
+                              &seq);
+    if (enc)
+        memset(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, 0, 16);
+    if (rc == IWM_OK) {
+        ++d->tx_ok;
+        ++d->tx_nonqos;
+        if (enc)
+            ++d->tx_enc;
+        if (cls) {
+            ++d->eapol_tx[cls];
+            if (cls != 7)
+                d->eapol_tx_info = info;
+        }
+    } else {
+        ++d->tx_err;
+    }
+    return d->tx_last_rc = rc;
 }
 
 int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
@@ -210,11 +293,26 @@ int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
     }
     memcpy(g_data_txcmd, iwm_data_txcmd, IWM_TX_TXCMD_SIZE);
     if (cls) {
-        g_data_txcmd[IWM_DATA_TXCMD_PM_OFF] = (uint8_t)IWM_DATA_PM_MGMT;
+        g_data_txcmd[IWM_DATA_TXCMD_PM_OFF] = (uint8_t)IWM_EAPOL_PM;
         g_data_txcmd[IWM_DATA_TXCMD_PM_OFF + 1U] = 0;
+#if IWM_EAPOL_LINUX_CMD
+        {
+            uint32_t rate = d->eapol_rate ? d->eapol_rate
+                                          : IWM_DATA_EAPOL_RATE_DEF;
+            uint8_t *f = g_data_txcmd + IWM_DATA_TXCMD_FLAGS_OFF;
+            uint8_t *r = g_data_txcmd + IWM_DATA_TXCMD_RATE_OFF;
+            f[0] = (uint8_t)IWM_DATA_TX_FLG_ACK;
+            f[1] = f[2] = f[3] = 0;
+            r[0] = (uint8_t)rate;
+            r[1] = (uint8_t)(rate >> 8);
+            r[2] = (uint8_t)(rate >> 16);
+            r[3] = (uint8_t)(rate >> 24);
+        }
+#endif
     }
     if (enc) {
-        flen = ccmp_wrap(d, g_data_frame, flen, (uint16_t)sizeof(g_data_frame));
+        flen = ccmp_wrap(d, g_data_frame, flen, (uint16_t)sizeof(g_data_frame),
+                         IWM_DATA_QOS_HDR);
         if (!flen) {
             ++d->tx_err;
             return d->tx_last_rc = IWM_EINVAL;
@@ -222,8 +320,15 @@ int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
         g_data_txcmd[IWM_DATA_TXCMD_SEC_OFF] = IWM_DATA_SEC_CCM;
         memcpy(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, d->ptk, 16);
     }
-    rc = iwm_tx_send_frame(d->tx, IWM_TX_DATA_QUEUE, g_data_txcmd,
-                           g_data_frame, flen, IWM_DATA_QOS_HDR, &seq);
+    /* d73: w43a - the AP relayed our first encrypted DHCP frame with "00 00"
+     * in front of the SNAP header: the firmware was told a 26-byte MAC
+     * header (offload_assist 0x2d00) and sent the 2-byte pad as data.  Linux
+     * gives 0x3100 (MH 26 + 8 CCMP bytes, pad) for the same frame. */
+    rc = iwm_tx_send_frame_mh(d->tx, IWM_TX_DATA_QUEUE, g_data_txcmd,
+                              g_data_frame, flen, IWM_DATA_QOS_HDR,
+                              (uint16_t)(IWM_DATA_QOS_HDR +
+                                         (enc ? IWM_CCMP_HDR_LEN : 0U)),
+                              &seq);
     if (enc)
         memset(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, 0, 16);
     if (rc == IWM_OK) {

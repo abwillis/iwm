@@ -39,6 +39,7 @@
 #define IWM_DATA_ETH_MAX        1514U
 #define IWM_DATA_QOS_HDR        26U
 #define IWM_DATA_SNAP_LEN       8U
+#define IWM_DATA_HDR3           24U    /* non-QoS data header */
 #define IWM_CCMP_HDR_LEN        8U
 #define IWM_CCMP_MIC_LEN        8U
 #define IWM_DATA_FRAME_MAX      (IWM_DATA_QOS_HDR + IWM_CCMP_HDR_LEN + \
@@ -54,7 +55,27 @@
 #define IWM_RX_MPDU_STATUS_SEC_MASK 0x0700U
 #define IWM_RX_MPDU_STATUS_SEC_CCM  0x0200U
 #define IWM_RX_PKT_RADA             0x04000000UL
-#define IWM_DATA_TID            0U
+/* d63: data TID.  w34/w35: queue 4 set up for TID 0 on the best-effort FIFO
+ * (aggregation queue) took the first EAPOL frame and the firmware asserted on
+ * the second (LMAC 0edc, UMAC 20000070, both runs alike, with either TX
+ * command).  Linux (WPA2 capture) sends EAPOL and its first data on queue 4
+ * set up for TID 7 on the voice FIFO (SCD_QUEUE_CFG 04070000 40030101,
+ * tid_tspec 7, QoS TID 7): six frames, no assert.  7 = that layout; build
+ * with -dIWM_DATA_TID=0 for the earlier TID 0 / best-effort queue. */
+#ifndef IWM_DATA_TID
+#define IWM_DATA_TID            0U    /* d81: best effort, as Linux queue 10 */
+#endif
+/* d65: aggregate flag of the data queue's SCD_QUEUE_CFG.  w34-w36: queue 4
+ * enabled as an aggregation queue asserted the firmware on its second frame
+ * (LMAC 0edc / UMAC 20000070, hcmd = FIFO, slot 1), with TID 0 or 7; queue 5,
+ * a non-aggregation queue, never did.  0 = plain queue (test); build with
+ * -dIWM_DATA_AGG=1 for the Linux setting. */
+#ifndef IWM_DATA_AGG
+#define IWM_DATA_AGG            0U
+#endif
+#define IWM_DATA_TX_FIFO        (IWM_DATA_TID >= 6U ? 3U : \
+                                 (IWM_DATA_TID >= 4U ? 2U : \
+                                  (IWM_DATA_TID == 1U || IWM_DATA_TID == 2U ? 0U : 1U)))
 #define IWM_RX_MPDU_MFLG2_OFF   3U
 #define IWM_RX_MPDU_MFLG2_PAD   0x20U
 #define IWM_RX_MPDU_MFLG2_AMSDU 0x40U   /* hardware de-aggregated subframe */
@@ -64,7 +85,7 @@ struct iwm_data {
     uint8_t up;
     uint8_t own[6];
     uint8_t bssid[6];
-    uint16_t seq;             /* 802.11 sequence number for TID 0 */
+    uint16_t seq;             /* 802.11 sequence number for IWM_DATA_TID */
     uint32_t tx_ok;
     uint32_t tx_err;
     int32_t tx_last_rc;
@@ -100,6 +121,10 @@ struct iwm_data {
     uint32_t tx_held;         /* non-EAPOL frames held back until the key is in */
     uint32_t rx_decrypted;    /* protected frames the firmware decrypted */
     uint32_t ptk_installs;
+    /* d62: rate_n_flags for EAPOL frames (lowest basic rate with the antenna
+     * bit), set by the OS layer at association; 0 = IWM_DATA_EAPOL_RATE_DEF. */
+    uint32_t eapol_rate;
+    uint32_t tx_nonqos;       /* frames sent by iwm_data_tx_nonqos() */
 };
 
 /* Class of an Ethernet frame for the EAPOL counters: 0 not EAPOL (ethertype
@@ -114,6 +139,30 @@ uint8_t iwm_data_eapol_class(const uint8_t *eth, uint16_t len,
  * EAPOL (Linux PM_FRAME_MGMT for IEEE80211_TX_CTRL_PORT_CTRL_PROTO frames). */
 #define IWM_DATA_TXCMD_PM_OFF   52U
 #define IWM_DATA_PM_MGMT        2U
+/* d69: pm_frame_timeout used for EAPOL.  w38o/w38w: two data frames on queue
+ * 4 with pm_frame_timeout 0 (open path, DHCP probes) both completed; the
+ * second EAPOL frame with pm_frame_timeout 2 asserted the firmware in every
+ * run since w33 - with TID 0 or 7, aggregation on or off, tx_flags 0x818 or
+ * 0x8, LQ or explicit rate.  0 = test; -dIWM_EAPOL_PM=2 for the Linux value
+ * (PM_FRAME_MGMT). */
+#ifndef IWM_EAPOL_PM
+#define IWM_EAPOL_PM            0U
+#endif
+/* d62: EAPOL TX command as Linux sends it (WPA2 capture, the only EAPOL
+ * frame in out-wpa2/iwl-tx-payloads.txt): tx_flags 0x0008 (ACK only: no
+ * STA_RATE, no SEQ_CTL), an explicit rate_n_flags (lowest basic rate,
+ * antenna B: 0x800d on that 5 GHz AP) and pm_frame_timeout 2.  w33/w34: the
+ * first M2, sent with the data template (tx_flags 0x0818, rate from the LQ
+ * table), was acknowledged; the second never got a TX response and the
+ * firmware asserted while handling it (LMAC hcmd c0104001 = data queue
+ * index 1).  Build with -dIWM_EAPOL_LINUX_CMD=0 for the old command. */
+#ifndef IWM_EAPOL_LINUX_CMD
+#define IWM_EAPOL_LINUX_CMD     1
+#endif
+#define IWM_DATA_TXCMD_FLAGS_OFF 4U
+#define IWM_DATA_TXCMD_RATE_OFF  12U
+#define IWM_DATA_TX_FLG_ACK      0x00000008UL
+#define IWM_DATA_EAPOL_RATE_DEF  0x0000800dUL   /* OFDM 6M, antenna B */
 
 void iwm_data_init(struct iwm_data *d, struct iwm_tx_transport *tx);
 /* Associated: start converting frames for this BSS. */
@@ -134,6 +183,10 @@ uint16_t iwm_data_eth_to_80211(struct iwm_data *d, const uint8_t *eth,
                                uint16_t len, uint8_t *out, uint16_t cap);
 /* Convert and queue on data queue 4. */
 int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len);
+/* d79: as non-QoS data on queue with txcmd as the base TX command (see
+ * iwm_data.c); seqctl = 802.11 sequence-control field. */
+int iwm_data_tx_nonqos(struct iwm_data *d, const uint8_t *eth, uint16_t len,
+                       unsigned queue, const uint8_t *txcmd, uint16_t seqctl);
 /* iwm_data_dhcp_discover() with a chosen BOOTP flags field: 0x0000 asks the
  * server for a reply unicast to our MAC (what Linux dhcpcd sends), 0x8000
  * (IWM_DHCP_BROADCAST, what iwm_data_dhcp_discover() sends) for a reply

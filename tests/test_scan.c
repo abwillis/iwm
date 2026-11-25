@@ -60,6 +60,26 @@ int main(void)
     assert(r.ie_length == 238U);          /* fixed 12 + all IEs */
     assert(r.ies[8] == 100 && r.ies[12] == 0 && r.ies[13] == 4);
 
+    /* d72: elements past the copy limit: RSN and RSNXE (id 244) are kept in
+     * sec[], in order; other elements are not. */
+    {
+        uint32_t p2 = 48U + 24U + 12U;
+        memset(buf + p2, 0, 600);
+        buf[p2++] = 0; buf[p2++] = 4; memcpy(buf + p2, "test", 4); p2 += 4;
+        buf[p2++] = 221; buf[p2++] = 250; p2 += 250;   /* fills ies[] */
+        buf[p2++] = 48; buf[p2++] = 20;
+        memcpy(buf + p2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04"
+                         "\x01\x00\x00\x0f\xac\x02\x00\x00", 20); p2 += 20;
+        buf[p2++] = 191; buf[p2++] = 12; p2 += 12;     /* not kept */
+        buf[p2++] = 244; buf[p2++] = 1; buf[p2++] = 0x20;
+        buf[0] = (uint8_t)(p2 - 48U);              /* mpdu_len (le16) */
+        buf[1] = (uint8_t)((p2 - 48U) >> 8);
+        assert(iwm_scan_parse_mpdu(buf, p2, &r) == IWM_OK);
+        assert(r.sec_len == 22U + 3U && r.sec[0] == 48U && r.sec[22] == 244U &&
+               r.sec[23] == 1U && r.sec[24] == 0x20U);
+        assert((r.sec_flags & IWM_SEC_RSN) && !(r.sec_flags & IWM_SEC_CUT));
+    }
+
     /* Probe response, 5 GHz from the descriptor, hidden SSID, no privacy. */
     len = tb_build(buf, IWM_80211_SUBTYPE_PROBE_RESP, bss1, "", 36, 0,
                    0x48, IWM_80211_CAP_ESS, 0x0003);
@@ -235,6 +255,20 @@ int main(void)
     r.bssid[5] = 0x57;                    /* existing entry still updatable */
     assert(iwm_genmac_scan_upsert(&a, &r) == IWM_OK);
     assert(cache.count == IWM_SCAN_MAX_RESULTS);
+    /* d83: a stronger new BSS (a 5 GHz one late in the scan) replaces the
+     * weakest entry; the strongest entry (-40) stays */
+    {
+        int32_t weak = r.rssi_dbm;
+        uint16_t k, found = 0;
+        r.bssid[5] = 0xfe;
+        r.rssi_dbm = weak + 10;
+        assert(iwm_genmac_scan_upsert(&a, &r) == IWM_OK);
+        assert(cache.count == IWM_SCAN_MAX_RESULTS);
+        for (k = 0; k < cache.count; ++k)
+            if (cache.result[k].bssid[5] == 0xfe)
+                ++found;
+        assert(found == 1 && cache.result[0].rssi_dbm == -40);
+    }
 
     puts("scan parser tests passed");
     return 0;

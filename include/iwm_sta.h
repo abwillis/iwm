@@ -38,12 +38,14 @@
 #define IWM_STA_PHY_BAND_5     0U   /* Linux PHY_BAND_5; IWM_PHY_BAND_5 in the BSD header */
 #define IWM_STA_MAC_CCK_OFF    32U  /* MAC context cck_rates (ACK/CTS response set) */
 #define IWM_STA_MAC_OFDM_OFF   36U  /* MAC context ofdm_rates */
-/* 5 GHz.  The Linux captures are 2.4 GHz only, so the 5 GHz commands are the
- * 2.4 GHz ones with the four band-dependent items changed: PHY context band and
- * channel, no CCK in the MAC context, OFDM 6 Mbit/s as the initial rate (CCK is
- * not valid on 5 GHz), and the channel number computed from the 5 GHz grid.
- * Not yet confirmed against a Linux 5 GHz capture.  0: 5 GHz is refused with
- * IWM_ENOTSUP as before. */
+/* 5 GHz: the 2.4 GHz commands with the band-dependent items changed: PHY
+ * context band 0 and channel, MAC context response rates cck 0x0f / ofdm 0x15
+ * (or the AP's basic OFDM set), OFDM 6 Mbit/s as the LQ, management and EAPOL
+ * rate (0x400d/0x800d), and the channel number from the 5 GHz grid.  d83:
+ * checked against the Linux WPA2 capture, which is a 5 GHz association
+ * (channel 161): PHY 000000a1 band 0, MAC cck 0x0f ofdm 0x15, LQ and EAPOL
+ * 0x800d.  Linux uses 80 MHz (PHY width 2, control position 5); this driver
+ * stays at 20 MHz.  0: 5 GHz is refused with IWM_ENOTSUP. */
 #ifndef IWM_BAND_5GHZ
 #define IWM_BAND_5GHZ          1
 #endif
