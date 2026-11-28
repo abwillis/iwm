@@ -1,0 +1,97 @@
+D=./iwlcap-L3b
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> sed -n '/^offset (ssn/,$p' $D/iwl-ba-notif-summary.txt
+offset (ssn - sn - span and ssn - sn - txed, mod 256): value counts per mark
+  ba_nasdown_wlp0s20f3 ssn-sn-span=0: 10221
+  ba_nasdown_wlp0s20f3 ssn-sn-span=1: 4
+  ba_nasdown_wlp0s20f3 ssn-sn-span=224: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-span=226: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-span=228: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-span=230: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-span=235: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-span=239: 2
+  ba_nasdown_wlp0s20f3 ssn-sn-span=241: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-span=242: 3
+  ba_nasdown_wlp0s20f3 ssn-sn-span=244: 4
+  ba_nasdown_wlp0s20f3 ssn-sn-span=245: 3
+  ba_nasdown_wlp0s20f3 ssn-sn-span=246: 2
+  ba_nasdown_wlp0s20f3 ssn-sn-span=247: 6
+  ba_nasdown_wlp0s20f3 ssn-sn-span=248: 7
+  ba_nasdown_wlp0s20f3 ssn-sn-span=249: 6
+  ba_nasdown_wlp0s20f3 ssn-sn-span=250: 6
+  ba_nasdown_wlp0s20f3 ssn-sn-span=251: 20
+  ba_nasdown_wlp0s20f3 ssn-sn-span=252: 29
+  ba_nasdown_wlp0s20f3 ssn-sn-span=253: 21
+  ba_nasdown_wlp0s20f3 ssn-sn-span=254: 31
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=0: 10068
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=1: 26
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=10: 2
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=11: 4
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=12: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=13: 3
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=2: 20
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=224: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=226: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=230: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=235: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=236: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=237: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=238: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=239: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=24: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=241: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=242: 4
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=243: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=244: 4
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=245: 3
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=247: 8
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=248: 10
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=249: 9
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=250: 15
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=251: 25
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=252: 37
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=253: 30
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=254: 31
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=255: 12
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=26: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=3: 18
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=31: 1
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=4: 6
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=5: 6
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=6: 6
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=7: 6
+  ba_nasdown_wlp0s20f3 ssn-sn-txed=8: 4
+  wpa_ping_wlp0s20f3 ssn-sn-span=0: 28
+  wpa_ping_wlp0s20f3 ssn-sn-txed=0: 27
+  wpa_ping_wlp0s20f3 ssn-sn-txed=250: 1
+  wpa_stats_kick_wlp0s20f3 ssn-sn-span=0: 1
+  wpa_stats_kick_wlp0s20f3 ssn-sn-txed=0: 1
+first changes of each offset, up to 8 per mark (line = row in iwl-ba-notif.txt, notif = record in iwl-notif.txt)
+  ba_nasdown_wlp0s20f3: line 30 notif 72 ts 18138.764022: ssn-sn-span start -> 0 (sn 306 ssn 308 txed 2 done 2 span 2)
+  ba_nasdown_wlp0s20f3: line 994 notif 1039 ts 18141.360048: ssn-sn-span 0 -> 251 (sn 1004 ssn 1003 txed 5 done 4 span 4)
+  ba_nasdown_wlp0s20f3: line 995 notif 1040 ts 18141.364927: ssn-sn-span 251 -> 249 (sn 1003 ssn 1014 txed 14 done 13 span 18)
+  ba_nasdown_wlp0s20f3: line 996 notif 1041 ts 18141.364978: ssn-sn-span 249 -> 0 (sn 1014 ssn 1022 txed 2 done 2 span 8)
+  ba_nasdown_wlp0s20f3: line 1177 notif 1223 ts 18141.877788: ssn-sn-span 0 -> 254 (sn 1979 ssn 1978 txed 4 done 1 span 1)
+  ba_nasdown_wlp0s20f3: line 1178 notif 1224 ts 18141.879062: ssn-sn-span 254 -> 0 (sn 1978 ssn 1985 txed 6 done 6 span 7)
+  ba_nasdown_wlp0s20f3: line 1277 notif 1324 ts 18142.083940: ssn-sn-span 0 -> 249 (sn 2365 ssn 2366 txed 8 done 3 span 8)
+  ba_nasdown_wlp0s20f3: line 1279 notif 1326 ts 18142.083994: ssn-sn-span 249 -> 0 (sn 2367 ssn 2376 txed 4 done 4 span 9)
+  ba_nasdown_wlp0s20f3: line 30 notif 72 ts 18138.764022: ssn-sn-txed start -> 0 (sn 306 ssn 308 txed 2 done 2 span 2)
+  ba_nasdown_wlp0s20f3: line 924 notif 969 ts 18141.198181: ssn-sn-txed 0 -> 253 (sn 708 ssn 708 txed 3 done 0 span 0)
+  ba_nasdown_wlp0s20f3: line 925 notif 970 ts 18141.198208: ssn-sn-txed 253 -> 0 (sn 708 ssn 711 txed 3 done 3 span 3)
+  ba_nasdown_wlp0s20f3: line 994 notif 1039 ts 18141.360048: ssn-sn-txed 0 -> 250 (sn 1004 ssn 1003 txed 5 done 4 span 4)
+  ba_nasdown_wlp0s20f3: line 995 notif 1040 ts 18141.364927: ssn-sn-txed 250 -> 253 (sn 1003 ssn 1014 txed 14 done 13 span 18)
+  ba_nasdown_wlp0s20f3: line 996 notif 1041 ts 18141.364978: ssn-sn-txed 253 -> 6 (sn 1014 ssn 1022 txed 2 done 2 span 8)
+  ba_nasdown_wlp0s20f3: line 997 notif 1042 ts 18141.367636: ssn-sn-txed 6 -> 0 (sn 1023 ssn 1025 txed 2 done 2 span 2)
+  ba_nasdown_wlp0s20f3: line 1064 notif 1109 ts 18141.573789: ssn-sn-txed 0 -> 255 (sn 1433 ssn 1434 txed 2 done 1 span 1)
+  wpa_ping_wlp0s20f3: line 2 notif 28 ts 18128.487787: ssn-sn-span start -> 0 (sn 83 ssn 85 txed 2 done 2 span 2)
+  wpa_ping_wlp0s20f3: line 2 notif 28 ts 18128.487787: ssn-sn-txed start -> 0 (sn 83 ssn 85 txed 2 done 2 span 2)
+  wpa_ping_wlp0s20f3: line 23 notif 53 ts 18130.961209: ssn-sn-txed 0 -> 250 (sn 217 ssn 217 txed 6 done 0 span 0)
+  wpa_ping_wlp0s20f3: line 24 notif 54 ts 18130.961457: ssn-sn-txed 250 -> 0 (sn 217 ssn 223 txed 6 done 6 span 6)
+  wpa_stats_kick_wlp0s20f3: line 10401 notif 10487 ts 18174.524583: ssn-sn-span start -> 0 (sn 1742 ssn 1748 txed 6 done 6 span 6)
+  wpa_stats_kick_wlp0s20f3: line 10401 notif 10487 ts 18174.524583: ssn-sn-txed start -> 0 (sn 1742 ssn 1748 txed 6 done 6 span 6)
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> N=12345; R=2345; T=15210.123456
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> sed -n "$((N-3)),$((N+12))p" $D/iwl-ba-notif.txt
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> grep -m1 "^notif $R " $D/iwl-notif.txt
+notif 2345 ts 18144.614528 mark ba_nasdown_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0xa590 len 28 captured 128 bytes 80af9f80f1870000000040ca7f000000000000000a00ab0c07070300
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> awk -v t=$T '$1=="tx" && $4>t-0.05 && $4<t+0.05' $D/iwl-tx.txt | head -40
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> grep ' mark=ba_nasup' $D/iwl-tx.txt | grep -o 'skblen=[0-9]*' | sort | uniq -c | sort -rn | head
+

@@ -1,5 +1,5 @@
 #!/bin/bash
-# iwl-capture.sh  revision cmp-8a
+# iwl-capture.sh  revision cmp-8g
 # Linux reference capture for the OS/2 Intel 9560/CNVi (8086:a370, fw API 46)
 # driver. Superset of cmp-6 (which is a superset of cmp-5): keeps the
 # register/host-command/TX kprobe capture that folds into the OS/2 WRND32$
@@ -65,6 +65,7 @@
 #
 # Key environment (WPA2 exercise):
 #   WPA_SSID / WPA_PSK / WPA_WAIT=30 / WPA_DRIVER=nl80211 / WPA_SECONDS=8
+#   WPA_BSSID=aa:bb:cc:dd:ee:ff   pin the BSSID (band) in the generated conf
 #
 # Shared:
 #   TRAFFIC=1 DHCP_SECONDS=15 PING_COUNT=10 PCAP=1 PING_TARGET=addr
@@ -75,6 +76,12 @@
 #
 # cmp-7 additions (each 1 = on, 0 = off):
 #   NOTIF=1 NOTIF_CHUNKS=5      notification payload kprobe, 224-byte blocks
+#   BA_PROBE=1 BA_WORDS=32 BA_TXRESP=0   cmp-8e: when iwl_notification_wait_notify
+#                               is not probe-able, probe iwl_mvm_rx_common and
+#                               keep only BA notifications (cmd 0xc5; BA_TXRESP=1
+#                               adds TX responses, cmd 0x1c) as "notif" events,
+#                               BA_WORDS 32-bit words of payload each; decoded
+#                               to iwl-ba-notif.txt / iwl-ba-notif-summary.txt
 #   RXFRAME=1 RXFRAME_CHUNKS=1  ieee80211_rx_napi frame kprobe
 #   RX_FIELDS=1                 render native RX/hcmd events with all fields
 #   STATS_POLL=1 STATS_INTERVAL=1  station dump (statistics) poll in traffic
@@ -108,7 +115,7 @@
 #   failure, ip-route-<tag>.txt, the native event count, and a cleanup that
 #   disables the native tracepoint groups again.
 set -u
-SCRIPT_REV="cmp-8a"
+SCRIPT_REV="cmp-8g"
 T=/sys/kernel/tracing
 GROUP=iwlcap
 TCPDUMP_PID=""
@@ -856,6 +863,7 @@ traffic_step()
         echo "no ping target" |
             tee -a "$TRAFFIC_LOG"
     fi
+    ba_exercise "$I" "$tag"
     sleep 2
     stop_stats_poll
     stats_kick "$I" "$tag"
@@ -955,6 +963,10 @@ wpa_exercise()
             tee -a "$INFO"
         return
     }
+    if [ -n "${WPA_BSSID:-}" ]; then
+        sed -i "s/^}\$/\tbssid=$WPA_BSSID\n}/" "$conf"
+        echo "wpa: BSSID pinned to $WPA_BSSID" | tee -a "$INFO"
+    fi
     start_iw_events
     mark "wpa start $I"
     wpa_supplicant \
@@ -1006,6 +1018,274 @@ wpa_exercise()
         2>>"$OUT_DIR/wpa-cli.log" || true
     stop_iw_events
     sleep 3
+}
+# --------------------------------------------------------------------------
+# ba-1: block-ack reference (BA test plan L1-L4).  Needs IPERF_SERVER (an
+# "iperf3 -s" host on the LAN) and an IPv4 address on the link (traffic_step
+# runs DHCP first).  One capture per run; IPERF_MODES picks the run:
+#   L1 / L2   IPERF_MODES=up   (L2: same, at -70..-75 dBm)
+#   L3        IPERF_MODES=down
+#   L4        IPERF_MODES=udp  (IPERF_UDP_RATE=200M)
+# Each mode gets "ba MODE IF" / "ba MODE done IF" marks, so the decoder
+# (iwl-ba-extract.sh, run on the raw trace at the end) splits by mode.
+# Per run: iwl-ba-run.txt (iw link = BSSID, signal, bitrates; station dump
+# and the mac80211/iwlmvm agg_status and rs_data debugfs files before and
+# after each mode), iperf3-MODE.txt, iwl-src-ba.txt (the Linux structures
+# and handlers the decoder assumes, when kernel-source is installed).
+# Runs inside traffic_step (after the ping, before the lease is released), so
+# TRAFFIC=1 is required.  iperf3 is bound to the wireless address and, when
+# iperf3 supports it, to the device (--bind-dev), so a second interface on the
+# same subnet cannot carry the test.
+# Environment: IPERF_SERVER IPERF_MODES=up IPERF_SECONDS=30
+#              IPERF_UDP_RATE=200M IPERF_EXTRA=""
+# NAS file transfer instead of iperf3 (no TCP/UDP server needed):
+#   IPERF_MODES="nasup nasdown"  (IPERF_MODES defaults to this when
+#                                 IPERF_SERVER is unset and NAS_HOST is set)
+#   NAS_HOST       NAS address (an IP; used for the route check only)
+#   NAS_UP_CMD     shell command that uploads "$NAS_SRC" to the NAS
+#   NAS_DOWN_CMD   shell command that writes the NAS file to stdout; the
+#                  byte count comes from "| wc -c"
+#   NAS_FILE_MB=1024 size of the generated upload file (NAS_SRC_FILE=path
+#                  uses an existing file instead); NAS_TIMEOUT=300 seconds
+# Marks are "ba nasup IF" / "ba nasdown IF"; results go to xfer-MODE.txt and
+# the info file.  A transfer under NAS_MIN_SECONDS (default 20) is flagged.
+# --------------------------------------------------------------------------
+ba_snapshot()
+{
+    local I="$1"
+    local tag="$2"
+    local f="$OUT_DIR/iwl-ba-run.txt"
+    local d
+    {
+        echo "===== $tag ($(date)) ====="
+        iw dev "$I" link 2>&1
+        iw dev "$I" station dump 2>&1
+        grep -i "$I" /proc/net/wireless 2>&1
+    } >> "$f"
+    for d in $(find /sys/kernel/debug/ieee80211 -maxdepth 6 \
+               \( -name agg_status -o -name rs_data -o -name aqm \
+                  -o -name num_ps_buf_frames \) 2>>"$INFO"); do
+        echo "--- $d ---" >> "$f"
+        cat "$d" >> "$f" 2>&1
+    done
+}
+ba_src()
+{
+    local d="${IWL_SRC:-/usr/src/linux/drivers/net/wireless/intel/iwlwifi}"
+    local f="$OUT_DIR/iwl-src-ba.txt"
+    : > "$f"
+    if [ ! -d "$d" ]; then
+        echo "no iwlwifi source at $d (install kernel-source or set IWL_SRC)" |
+            tee -a "$INFO" "$f"
+        return 0
+    fi
+    {
+        echo "===== kernel $(uname -r) ====="
+        echo "===== fw/api/tx.h: BA notification, TX response, AGG_TX_STATE ====="
+        awk '/^(struct|enum) iwl_(mvm_ba_notif|mvm_compressed_ba|compressed_ba|mvm_tx_resp|tx_resp|agg_tx_status)/,/^}/' \
+            "$d/fw/api/tx.h" 2>>"$INFO"
+        echo "===== mvm/ops.c: iwl_mvm_rx_common (BA and TX response dispatch) ====="
+        awk '/^(static )?(inline )?void iwl_mvm_rx_common\(/,/^}/' \
+            "$d/mvm/ops.c" 2>>"$INFO"
+        grep -n 'AGG_TX_STATE\|BA_NOTIF\|COMPRESSED_BA\|TX_STATUS_' \
+            "$d/fw/api/tx.h" "$d/fw/api/commands.h" 2>>"$INFO"
+        echo "===== mvm/tx.c: BA and aggregation handlers ====="
+        awk '/^[a-z].*iwl_mvm_(rx_ba_notif|rx_tx_cmd_agg|rx_tx_cmd_agg_dbg|get_scd_ssn|rx_tx_cmd|tx_reclaim)\(/,/^}/' \
+            "$d/mvm/tx.c" 2>>"$INFO"
+        echo "===== iwl-debug.h: debug level masks (iwlwifi debug=MASK) ====="
+        grep -n 'define IWL_DL_\|define IWL_DEBUG_TX_REPLY\|define IWL_DEBUG_TX_QUEUES' \
+            "$d/iwl-debug.h" 2>>"$INFO"
+        echo "===== mvm/rs.c: what rate scaling takes from a BA ====="
+        grep -n 'ampdu_ack_len\|ampdu_len\|IEEE80211_TX_STAT_AMPDU\|rs_drv_mac80211_tx_status\|iwl_mvm_rs_tx_status' \
+            "$d/mvm/rs.c" "$d/mvm/tx.c" 2>>"$INFO"
+    } >> "$f"
+    echo "wrote $f ($(wc -l < "$f") lines)" | tee -a "$INFO"
+}
+ba_route_dev()
+{
+    # $1 = target host, $2 = local address; prints the egress device
+    ip -4 route get "$1" from "$2" 2>>"$INFO" |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+}
+ba_nas_xfer()
+{
+    local m="$1"
+    local f="$OUT_DIR/xfer-$m.txt"
+    local to="${NAS_TIMEOUT:-300}"
+    local t0
+    local t1
+    local rc
+    local bytes
+    sync
+    echo 3 > /proc/sys/vm/drop_caches || true
+    t0=$(date +%s.%N)
+    if [ "$m" = "nasup" ]; then
+        bytes=$(stat -c %s "$NAS_SRC")
+        timeout "$to" bash -c "$NAS_UP_CMD" > "$f" 2>&1
+        rc=$?
+    else
+        timeout "$to" bash -c "$NAS_DOWN_CMD" 2> "$f" |
+            wc -c > "$f.bytes"
+        rc=${PIPESTATUS[0]}
+        bytes=$(cat "$f.bytes")
+    fi
+    t1=$(date +%s.%N)
+    cat "$f" >> "$OUT_DIR/iwl-ba-run.txt"
+    awk -v m="$m" -v b="$bytes" -v a="$t0" -v c="$t1" -v rc="$rc" \
+        -v min="${NAS_MIN_SECONDS:-20}" 'BEGIN {
+        d = c - a
+        if (d <= 0) d = 0.001
+        if (rc == 124)
+            printf "%s: TIMED OUT after %.1f s, no valid throughput (raise NAS_TIMEOUT or lower NAS_FILE_MB)\n", m, d
+        else if (rc != 0)
+            printf "%s: FAILED (exit %d after %.1f s), no throughput; see xfer-%s.txt\n", m, rc, d, m
+        else {
+            printf "%s: %.1f Mbit/s  (%d bytes in %.1f s)\n", m, b * 8 / d / 1e6, b, d
+            if (d < min)
+                printf "%s: NOTE transfer %.1f s is under NAS_MIN_SECONDS=%d; check iwl-tx-seq.txt for a steady plateau (raise NAS_FILE_MB, or lower NAS_MIN_SECONDS)\n", m, d, min
+        }
+    }' | tee -a "$INFO" "$OUT_DIR/iwl-ba-run.txt"
+    if [ "$rc" -ne 0 ]; then
+        head -n 3 "$f" | sed "s/^/$m output: /" | tee -a "$INFO"
+    fi
+}
+ba_exercise()
+{
+    local I="$1"
+    local tag="$2"
+    local m
+    local args
+    local ip4
+    local bind=""
+    local rdev
+    local sig
+    local modes
+    local made=""
+    local nas_ok=""
+    local secs="${IPERF_SECONDS:-30}"
+    if [ -z "${IPERF_SERVER:-}" ] && [ -z "${NAS_HOST:-}" ]; then
+        echo "neither IPERF_SERVER nor NAS_HOST set; BA exercise skipped" |
+            tee -a "$INFO"
+        return 0
+    fi
+    if ! have_ipv4 "$I"; then
+        echo "no IPv4 address on $I; BA exercise skipped" | tee -a "$INFO"
+        return 0
+    fi
+    modes="${IPERF_MODES:-}"
+    if [ -z "$modes" ]; then
+        if [ -n "${IPERF_SERVER:-}" ]; then
+            modes="up"
+        else
+            modes="nasup nasdown"
+        fi
+    fi
+    ip4=$(ip -4 -o addr show dev "$I" scope global |
+        awk '{ split($4, a, "/"); print a[1]; exit }')
+    if [ -n "${IPERF_SERVER:-}" ] && command -v iperf3 >/dev/null; then
+        bind="-B $ip4"
+        if iperf3 --help 2>&1 | grep -q -- '--bind-dev'; then
+            bind="$bind --bind-dev $I"
+        fi
+        rdev=$(ba_route_dev "$IPERF_SERVER" "$ip4")
+        echo "BA exercise $tag: route to $IPERF_SERVER via ${rdev:-?}, bind '$bind'" |
+            tee -a "$INFO"
+        case "$bind" in
+            *--bind-dev*) ;;
+            *)
+                if [ "$rdev" != "$I" ]; then
+                    echo "WARNING: route to $IPERF_SERVER is not $I and iperf3 has no --bind-dev; traffic would not use the wireless link (unplug other interfaces)" |
+                        tee -a "$INFO"
+                fi
+                ;;
+        esac
+    fi
+    if [ -n "${NAS_HOST:-}" ]; then
+        rdev=$(ba_route_dev "$NAS_HOST" "$ip4")
+        echo "BA exercise $tag: route to NAS $NAS_HOST via ${rdev:-?}" |
+            tee -a "$INFO"
+        if [ "$rdev" = "$I" ]; then
+            nas_ok=1
+        else
+            echo "WARNING: route to NAS $NAS_HOST is not $I; NAS modes skipped (unplug other interfaces, use the NAS IP not a name)" |
+                tee -a "$INFO"
+        fi
+    fi
+    sig=$(iw dev "$I" link 2>>"$INFO" | awk '/signal:/ { print $2; exit }')
+    echo "BA exercise $tag: signal ${sig:-?} dBm" | tee -a "$INFO"
+    case " $modes " in
+        *" nasup "*)
+            if [ -n "$nas_ok" ] && [ -n "${NAS_UP_CMD:-}" ]; then
+                NAS_SRC="${NAS_SRC_FILE:-}"
+                if [ -z "$NAS_SRC" ]; then
+                    NAS_SRC=$(mktemp "${TMPDIR:-/var/tmp}/ba-src.XXXXXX")
+                    made=1
+                    echo "creating ${NAS_FILE_MB:-1024} MB upload file $NAS_SRC" |
+                        tee -a "$INFO"
+                    dd if=/dev/urandom of="$NAS_SRC" bs=1M \
+                        count="${NAS_FILE_MB:-1024}" status=none ||
+                        echo "WARNING: upload file creation failed" |
+                            tee -a "$INFO"
+                fi
+                export NAS_SRC
+            fi
+            ;;
+    esac
+    ba_src
+    ba_snapshot "$I" "$tag before"
+    for m in $modes; do
+        case "$m" in
+            up) args="" ;;
+            down) args="-R" ;;
+            udp) args="-u -b ${IPERF_UDP_RATE:-200M}" ;;
+            nasup)
+                if [ -z "$nas_ok" ] || [ -z "${NAS_UP_CMD:-}" ] ||
+                    [ ! -s "${NAS_SRC:-}" ]; then
+                    echo "nasup skipped (needs NAS_HOST, NAS_UP_CMD, source file)" |
+                        tee -a "$INFO"
+                    continue
+                fi
+                ;;
+            nasdown)
+                if [ -z "$nas_ok" ] || [ -z "${NAS_DOWN_CMD:-}" ]; then
+                    echo "nasdown skipped (needs NAS_HOST, NAS_DOWN_CMD)" |
+                        tee -a "$INFO"
+                    continue
+                fi
+                ;;
+            *)
+                echo "unknown IPERF_MODES entry '$m'" | tee -a "$INFO"
+                continue
+                ;;
+        esac
+        case "$m" in
+            nasup|nasdown)
+                mark "ba $m $I"
+                echo "===== NAS $m $(date) =====" >> "$OUT_DIR/iwl-ba-run.txt"
+                ba_nas_xfer "$m"
+                mark "ba $m done $I"
+                ba_snapshot "$I" "$tag after $m"
+                continue
+                ;;
+        esac
+        if [ -z "${IPERF_SERVER:-}" ] || [ -z "$bind" ]; then
+            echo "$m skipped (needs IPERF_SERVER and iperf3)" |
+                tee -a "$INFO"
+            continue
+        fi
+        mark "ba $m $I"
+        echo "===== iperf3 $m $(date) =====" >> "$OUT_DIR/iwl-ba-run.txt"
+        timeout $((secs + 20)) iperf3 -c "$IPERF_SERVER" -t "$secs" \
+            $bind $args ${IPERF_EXTRA:-} 2>&1 |
+            tee "$OUT_DIR/iperf3-$m.txt" |
+            tee -a "$OUT_DIR/iwl-ba-run.txt"
+        mark "ba $m done $I"
+        echo "iperf3 $m result:" | tee -a "$INFO"
+        tail -n 4 "$OUT_DIR/iperf3-$m.txt" | tee -a "$INFO"
+        ba_snapshot "$I" "$tag after $m"
+    done
+    [ -n "$made" ] && rm -f "$NAS_SRC"
+    return 0
 }
 pm_exercise()
 {
@@ -1662,6 +1942,7 @@ capture()
     local CMD_FN=""
     local TX_FN=""
     local NOTIF_FN=""
+    local BA_FN=""
     local STAT_FN=""
     local RXF_FN=""
     local RXD_FN=""
@@ -1754,6 +2035,12 @@ capture()
         if [ -z "$NOTIF_FN" ] && has_fn iwl_mvm_handle_rx_statistics; then
             STAT_FN=iwl_mvm_handle_rx_statistics
         fi
+        # cmp-8e: BA notifications and TX responses without the notif_wait
+        # hook: (mvm, rxb, pkt) dispatcher every non-MPDU notification passes.
+        if [ -z "$NOTIF_FN" ] && [ "${BA_PROBE:-1}" = "1" ] &&
+            has_fn iwl_mvm_rx_common; then
+            BA_FN=iwl_mvm_rx_common
+        fi
     fi
     # cmp-7: (hw, pubsta, skb, napi): frames iwlmvm hands to mac80211.
     if [ "${RXFRAME:-1}" = "1" ] && has_fn ieee80211_rx_napi; then
@@ -1783,7 +2070,22 @@ capture()
         echo "cmd probe:   ${CMD_FN:-<none>}"
         echo "tx probe:    ${TX_FN:-<none>}"
         echo "notif probe: ${NOTIF_FN:-${STAT_FN:-<none>}}"
+        echo "ba probe:    ${BA_FN:-<none>}"
         echo "rxf probe:   ${RXF_FN:-<none>}"
+        echo "iwlwifi debug mask: $(cat /sys/module/iwlwifi/parameters/debug 2>&1)"
+        echo "BA-related symbols in available_filter_functions:"
+        for fn in iwl_notification_wait_notify iwl_mvm_rx_common \
+            iwl_mvm_rx_ba_notif iwl_mvm_rx_tx_cmd iwl_mvm_tx_reclaim \
+            iwl_mvm_rx_tx_cmd_agg iwl_mvm_rx_tx_cmd_agg_dbg \
+            iwl_mvm_rx_tx_cmd_single iwl_mvm_rs_tx_status \
+            iwl_mvm_sta_tx_agg_oper iwl_mvm_sta_tx_agg_start
+        do
+            if has_fn "$fn"; then
+                echo "  $fn: present"
+            else
+                echo "  $fn: absent"
+            fi
+        done
     } >> "$INFO"
     cat "$INFO"
     [ -n "$W32_FN" ] ||
@@ -1885,7 +2187,12 @@ capture()
         die "cannot unload iwlmvm/iwlwifi (stop NetworkManager and wpa_supplicant first: systemctl stop NetworkManager wpa_supplicant)"
     echo 0 > "$T/tracing_on"
     echo > "$T/trace"
-    echo "${BUF_KB:-65536}" > "$T/buffer_size_kb"
+    echo "${BUF_KB:-65536}" > "$T/buffer_size_kb" || {
+        echo "WARNING: BUF_KB=${BUF_KB:-65536} rejected (per-CPU size; not enough memory?); using 65536" |
+            tee -a "$INFO"
+        echo 65536 > "$T/buffer_size_kb" ||
+            die "cannot set trace buffer size"
+    }
     cleanup
     trap cleanup EXIT INT TERM
     try_probe \
@@ -1947,6 +2254,41 @@ capture()
     else
         echo "WARNING: no notification probe target; statistics only via native fields" |
             tee -a "$INFO"
+    fi
+    # cmp-8e: BA notifications (0xc5) and optionally TX responses (0x1c) as
+    # "notif" events (the name the BA decoders read).  pkt is the third
+    # argument of iwl_mvm_rx_common; its register comes from the prototype in
+    # the kernel source when that is installed.  The event filter keeps
+    # everything else out; if the filter cannot be set the probe is removed
+    # again rather than recording every notification.
+    if [ -n "$BA_FN" ]; then
+        BAPR=$(ba_pkt_reg)
+        BAREG="${BAPR%% *}"
+        BAARGS=""
+        for i in $(seq 0 $(( (${BA_WORDS:-32} + 55) / 56 - 1 ))); do
+            BAW=$(( ${BA_WORDS:-32} - i * 56 ))
+            [ "$BAW" -gt 56 ] && BAW=56
+            BAARGS="$BAARGS n$i=+$((8 + i * 224))($BAREG):x32[$BAW]"
+        done
+        BAFILT="cmd == 197 && grp == 0"
+        if [ "${BA_TXRESP:-0}" = "1" ]; then
+            BAFILT="grp == 0 && (cmd == 197 || cmd == 28)"
+        fi
+        if try_probe \
+            "p:$GROUP/notif iwlmvm:$BA_FN lnf=+0($BAREG):x32 cmd=+4($BAREG):x8 grp=+5($BAREG):x8 seq=+6($BAREG):x16$BAARGS"
+        then
+            if echo "$BAFILT" > "$T/events/$GROUP/notif/filter"; then
+                echo "ba probe: $BA_FN pkt in $BAREG (${BAPR#* }), filter '$BAFILT', ${BA_WORDS:-32} words" |
+                    tee -a "$INFO"
+            else
+                echo "WARNING: cannot set filter '$BAFILT' on the BA probe; probe removed" |
+                    tee -a "$INFO"
+                echo "-:$GROUP/notif" >> "$T/kprobe_events"
+            fi
+        else
+            echo "WARNING: BA probe rejected; BA notifications not captured" |
+                tee -a "$INFO"
+        fi
     fi
     if [ -n "$RXF_FN" ]; then
         RARGS=""
@@ -2084,6 +2426,19 @@ capture()
     extract_cmp7 "$RAW" "$OUT_DIR" ||
         echo "WARNING: cmp-7 extract failed" |
             tee -a "$INFO"
+    ba_decode "$OUT_DIR" ||
+        echo "WARNING: BA notification decode failed" |
+            tee -a "$INFO"
+    # ba-1: block-ack decode (iwl-ba.txt, iwl-agg-txresp.txt, iwl-tx-seq.txt,
+    # iwl-ba-summary.txt); the decoder sits next to this script.
+    if [ -x "$(dirname "$0")/iwl-ba-extract.sh" ]; then
+        "$(dirname "$0")/iwl-ba-extract.sh" "$RAW" "$OUT_DIR" ||
+            echo "WARNING: BA extract failed" |
+                tee -a "$INFO"
+    else
+        echo "NOTE: iwl-ba-extract.sh not found next to $0; run it on $RAW later" |
+            tee -a "$INFO"
+    fi
     # Fold register/command/tx stream into OS/2-comparable tables via cmp-5.
     if find_legacy >/dev/null; then
         delegate process "$RAW" "$OUT_DIR" ||
@@ -2102,8 +2457,269 @@ capture()
         tee -a "$INFO"
     echo "capture complete -> $OUT_DIR"
 }
+# cmp-8e: register holding "struct iwl_rx_packet *pkt" at entry of
+# iwl_mvm_rx_common (x86-64 argument order %di %si %dx %cx %r8 %r9), taken
+# from the prototype in the kernel source.  Prints "REG verified", or
+# "%dx assumed" when the source is not installed or the prototype has no
+# iwl_rx_packet parameter.
+ba_pkt_reg()
+{
+    local d="${IWL_SRC:-/usr/src/linux/drivers/net/wireless/intel/iwlwifi}"
+    local r
+    r=$(awk '
+        /^(static )?(inline )?void iwl_mvm_rx_common\(/ { p = 1 }
+        p { s = s $0 }
+        p && /\)/ { exit }
+        END {
+            sub(/^[^(]*\(/, "", s)
+            sub(/\).*$/, "", s)
+            n = split(s, a, ",")
+            split("%di %si %dx %cx %r8 %r9", r, " ")
+            for (i = 1; i <= n; i++)
+                if (a[i] ~ /iwl_rx_packet/) {
+                    print r[i]
+                    exit
+                }
+        }' "$d/mvm/ops.c" 2>/dev/null)
+    if [ -n "$r" ]; then
+        echo "$r verified"
+    else
+        echo "%dx assumed"
+    fi
+}
+# cmp-8f: decode the BA notifications (cmd 0xc5, group 0) in iwl-notif.txt.
+# The 9560 (old TX API) sends the 28-byte struct iwl_mvm_ba_notif, not the
+# compressed form: +0 u8 sta_addr[6], +6 le16 reserved, +8 u8 sta_id, +9 u8 tid,
+# +10 le16 seq_ctl (SN = seq_ctl >> 4), +12 le64 bitmap (bit n = SN+n acked),
+# +20 le16 scd_flow (TX queue), +22 le16 scd_ssn, +24 u8 txed, +25 u8 txed_2_done,
+# +26 le16 reserved1.  Checked against the first 20 notifications of the L1 and
+# L3 captures: sta_addr = BSSID, scd_flow = 10, popcount(bitmap) = txed_2_done,
+# scd_ssn = SN + bitmap span.  Notifications of any other length are counted,
+# not decoded.  Re-run on a finished capture with: iwl-capture.sh badecode DIR
+ba_decode()
+{
+    local out="$1"
+    local n
+    n=$(grep -c ' cmd 0xc5 grp 0x00 ' "$out/iwl-notif.txt" 2>/dev/null)
+    if [ "${n:-0}" -eq 0 ]; then
+        echo "BA decode: no BA notifications (cmd 0xc5) in iwl-notif.txt" |
+            tee -a "$INFO"
+        return 0
+    fi
+    grep ' cmd 0xc5 grp 0x00 ' "$out/iwl-notif.txt" |
+        awk -v OUT="$out" '
+        function h(o, w, i, v) {
+            v = 0
+            for (i = w - 1; i >= 0; i--)
+                v = v * 256 + strtonum("0x" substr(X, (o + i) * 2 + 1, 2))
+            return v
+        }
+        function pop(o, i, b, k, c) {
+            c = 0
+            for (i = 0; i < 8; i++) {
+                b = h(o + i, 1)
+                for (k = 0; k < 8; k++)
+                    if (and(rshift(b, k), 1))
+                        c++
+            }
+            return c
+        }
+        function span(o, i, k, b, r) {
+            r = 0
+            for (i = 0; i < 8; i++) {
+                b = h(o + i, 1)
+                for (k = 0; k < 8; k++)
+                    if (and(rshift(b, k), 1))
+                        r = i * 8 + k + 1
+            }
+            return r
+        }
+        function hex64(o, i, s) {
+            s = ""
+            for (i = 7; i >= 0; i--)
+                s = s substr(X, (o + i) * 2 + 1, 2)
+            return s
+        }
+        BEGIN {
+            T = OUT "/iwl-ba-notif.txt"
+            S = OUT "/iwl-ba-notif-summary.txt"
+            print "# ts mark sta tid sn bitmap txq ssn txed done span" > T
+            PROCINFO["sorted_in"] = "@ind_str_asc"
+        }
+        {
+            ts = ""
+            mk = ""
+            X = ""
+            len = -1
+            for (i = 1; i <= NF; i++) {
+                if ($i == "ts") ts = $(i + 1)
+                if ($i == "mark") mk = $(i + 1)
+                if ($i == "len") len = $(i + 1)
+                if ($i == "bytes") X = $(i + 1)
+            }
+            if (len != 28 || length(X) < 56) {
+                other[len]++
+                next
+            }
+            nn++
+            sn = int(h(10, 2) / 16)
+            txed = h(24, 1)
+            done = h(25, 1)
+            ssn = h(22, 2)
+            sp = span(12)
+            printf "%s %s sta=%d tid=%d sn=%d bitmap=0x%s txq=%d ssn=%d txed=%d done=%d span=%d\n",
+                ts, mk, h(8, 1), h(9, 1), sn, hex64(12), h(20, 2), ssn, txed, done, sp > T
+            if (done > txed)
+                bad++
+            if (pop(12) != done)
+                badpop++
+            if (((ssn - sn - sp) % 256 + 256) % 256 != 0)
+                badssn++
+            ov[1] = (((ssn - sn - sp) % 256) + 256) % 256
+            ov[2] = (((ssn - sn - txed) % 256) + 256) % 256
+            for (kd = 1; kd <= 2; kd++) {
+                offs[mk " ssn-sn-" (kd == 1 ? "span" : "txed") "=" ov[kd]]++
+                if (!((mk, kd) in ol) || ov[kd] != ol[mk, kd])
+                    if (++nch[mk, kd] <= 8)
+                        chg[mk, kd, nch[mk, kd]] = sprintf("%s: line %d notif %s ts %s: %s %s -> %d (sn %d ssn %d txed %d done %d span %d)",
+                            mk, nn + 1, $2, ts, kd == 1 ? "ssn-sn-span" : "ssn-sn-txed",
+                            ((mk, kd) in ol) ? ol[mk, kd] : "start",
+                            ov[kd], sn, ssn, txed, done, sp)
+                ol[mk, kd] = ov[kd]
+            }
+            n[mk]++
+            tx[mk] += txed
+            dn[mk] += done
+            if (done == 0 && txed > 0)
+                lost[mk]++
+            else if (done < txed)
+                part[mk]++
+            if (!(mk in t0) || ts + 0 < t0[mk])
+                t0[mk] = ts + 0
+            if (ts + 0 > t1[mk])
+                t1[mk] = ts + 0
+            hist[txed]++
+            if (txed > mx)
+                mx = txed
+            q[h(20, 2)]++
+            td[h(9, 1)]++
+            st[h(8, 1)]++
+        }
+        END {
+            print "# BA notifications decoded from iwl-notif.txt (struct iwl_mvm_ba_notif, 28 bytes; see ba_decode in iwl-capture.sh)" > S
+            printf "notifications decoded %d; other lengths:", nn > S
+            no = 0
+            for (l in other) {
+                printf " len %s x%d", l, other[l] > S
+                no++
+            }
+            if (!no)
+                printf " none" > S
+            printf "\n" > S
+            printf "inconsistent: done>txed %d, popcount(bitmap)!=done %d, ssn!=sn+span %d\n", bad, badpop, badssn > S
+            print "per mark: BAs, MPDUs sent (txed), acked (done), mean MPDUs per BA, ack ratio, all-lost BAs, partial BAs, BA/s, MPDU/s" > S
+            for (k in n) {
+                d = t1[k] - t0[k]
+                printf "  %-36s %7d %9d %9d %6.2f %6.4f %6d %6d", k, n[k], tx[k], dn[k],
+                    tx[k] / n[k], tx[k] ? dn[k] / tx[k] : 0, lost[k], part[k] > S
+                if (d > 0)
+                    printf " %8.1f %9.1f\n", n[k] / d, tx[k] / d > S
+                else
+                    printf "      n/a       n/a\n" > S
+            }
+            print "txed (MPDUs per BA) histogram:" > S
+            for (v = 0; v <= mx; v++)
+                if (hist[v])
+                    printf "  %3d: %d\n", v, hist[v] > S
+            print "TX queue (scd_flow) counts:" > S
+            for (v in q)
+                printf "  %s: %d\n", v, q[v] > S
+            print "TID counts:" > S
+            for (v in td)
+                printf "  %s: %d\n", v, td[v] > S
+            print "sta_id counts:" > S
+            for (v in st)
+                printf "  %s: %d\n", v, st[v] > S
+            print "offset (ssn - sn - span and ssn - sn - txed, mod 256): value counts per mark" > S
+            for (k in offs)
+                printf "  %s: %d\n", k, offs[k] > S
+            print "first changes of each offset, up to 8 per mark (line = row in iwl-ba-notif.txt, notif = record in iwl-notif.txt)" > S
+            for (k in n)
+                for (kd = 1; kd <= 2; kd++)
+                    for (j = 1; j <= nch[k, kd] && j <= 8; j++)
+                        print "  " chg[k, kd, j] > S
+        }'
+    echo "BA decode: $n BA notification lines -> iwl-ba-notif.txt, iwl-ba-notif-summary.txt" |
+        tee -a "$INFO"
+    sed '/^txed (MPDUs per BA) histogram/q' "$out/iwl-ba-notif-summary.txt" |
+        tee -a "$INFO"
+}
+# cmp-8d: check the NAS hooks before a capture.  Runs over whatever route the
+# host has (wired is fine) and needs no driver, trace or root, but run it with
+# sudo when the hooks use root's ssh key or credentials.  Uploads
+# NAS_CHECK_MB (default 50) of random data with NAS_UP_CMD, downloads it with
+# NAS_DOWN_CMD and compares size and sha256.
+nascheck()
+{
+    local mb="${NAS_CHECK_MB:-50}"
+    local to="${NAS_TIMEOUT:-300}"
+    local src
+    local rc
+    local want
+    local got
+    local t0
+    local t1
+    local p
+    local open=""
+    [ -n "${NAS_UP_CMD:-}" ] || die "NAS_UP_CMD not set"
+    [ -n "${NAS_DOWN_CMD:-}" ] || die "NAS_DOWN_CMD not set"
+    if [ -n "${NAS_HOST:-}" ]; then
+        echo "route to $NAS_HOST: $(ip -4 route get "$NAS_HOST" 2>&1 | head -n 1)"
+        for p in ${NAS_PORTS:-21 22 80 139 443 445 548 873 2049 5000 5001 5005 5006 8080 8443}; do
+            if timeout 1 bash -c "exec 3<>/dev/tcp/$NAS_HOST/$p" 2>&-; then
+                open="$open $p"
+            fi
+        done
+        echo "open TCP ports on $NAS_HOST:${open:- none of ${NAS_PORTS:-the default list}}"
+    fi
+    src=$(mktemp "${TMPDIR:-/var/tmp}/nascheck.XXXXXX")
+    dd if=/dev/urandom of="$src" bs=1M count="$mb" status=none ||
+        die "cannot create $mb MB test file"
+    want=$(sha256sum < "$src" | cut -d' ' -f1)
+    export NAS_SRC="$src"
+    t0=$(date +%s.%N)
+    timeout "$to" bash -c "$NAS_UP_CMD"
+    rc=$?
+    t1=$(date +%s.%N)
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$src"
+        die "upload failed (exit $rc); fix NAS_UP_CMD before a capture"
+    fi
+    echo "upload: $(awk -v b="$((mb * 1048576))" -v a="$t0" -v c="$t1" 'BEGIN { d = c - a; if (d <= 0) d = 0.001; printf "%.1f Mbit/s in %.1f s", b * 8 / d / 1e6, d }')"
+    t0=$(date +%s.%N)
+    got=$(timeout "$to" bash -c "$NAS_DOWN_CMD" | tee >(wc -c > "$src.bytes") |
+        sha256sum | cut -d' ' -f1)
+    t1=$(date +%s.%N)
+    sleep 1
+    echo "download: $(cat "$src.bytes") bytes (want $((mb * 1048576))), $(awk -v b="$(cat "$src.bytes")" -v a="$t0" -v c="$t1" 'BEGIN { d = c - a; if (d <= 0) d = 0.001; printf "%.1f Mbit/s in %.1f s", b * 8 / d / 1e6, d }')"
+    rm -f "$src" "$src.bytes"
+    if [ "$got" = "$want" ]; then
+        echo "nascheck PASS: round trip matches"
+    else
+        die "nascheck FAIL: downloaded data differs (download command failed, status text on stdout, or wrong remote file)"
+    fi
+}
 echo "iwl-capture.sh revision $SCRIPT_REV"
 case "${1:-capture}" in
+    badecode)
+        [ $# -ge 2 ] || die "usage: $0 badecode OUTDIR"
+        [ -f "$2/iwl-notif.txt" ] || die "$2/iwl-notif.txt not found"
+        INFO="$2/iwl-probe-info.txt"
+        ba_decode "$2"
+        ;;
+    nascheck)
+        nascheck
+        ;;
     capture)
         shift || true
         capture "${1:-$PWD}"

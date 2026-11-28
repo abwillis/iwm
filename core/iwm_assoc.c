@@ -46,13 +46,15 @@ static uint8_t *put_hdr(struct iwm_assoc *as, uint8_t fc0)
     return put_hdr_to(as, as->frame, fc0);
 }
 
-uint16_t iwm_assoc_build_addba_decline(struct iwm_assoc *as,
-                                       const uint8_t *req, uint16_t req_len,
-                                       uint8_t *out, uint16_t cap)
+uint16_t iwm_assoc_build_addba_response(struct iwm_assoc *as,
+                                        const uint8_t *req, uint16_t req_len,
+                                        uint16_t status, uint8_t *out,
+                                        uint16_t cap, struct iwm_addba *ba)
 {
     uint8_t *b;
+    uint16_t p, start;
     if (!as || !as->adapter || !req || !out || as->state != IWM_AS_UP ||
-        cap < 33U || req_len < 33U)
+        !ba || cap < 33U || req_len < 33U)
         return 0;
     if (req[0] != IWM_FC0_ACTION || (req[1] & IWM_FC1_PROTECTED))
         return 0;
@@ -62,16 +64,79 @@ uint16_t iwm_assoc_build_addba_decline(struct iwm_assoc *as,
         return 0;
     if (req[24] != IWM_80211_CAT_BLOCK_ACK || req[25] != IWM_80211_BA_ADDBA_REQ)
         return 0;
+    p = iwm_get_le16(req + 27);
+    start = iwm_get_le16(req + 31);
+    memset(ba, 0, sizeof(*ba));
+    ba->dialog = req[26];
+    ba->amsdu = (uint8_t)(p & 1U);
+    ba->immediate = (uint8_t)((p >> 1) & 1U);
+    ba->tid = (uint8_t)((p >> 2) & 0x0fU);
+    ba->window = (uint16_t)((p >> 6) & 0x03ffU);
+    ba->timeout = iwm_get_le16(req + 29);
+    ba->ssn = (uint16_t)((start >> 4) & 0x0fffU);
     b = put_hdr_to(as, out, IWM_FC0_ACTION);
     b[0] = IWM_80211_CAT_BLOCK_ACK;
     b[1] = IWM_80211_BA_ADDBA_RESP;
     b[2] = req[26];                                  /* dialog token */
-    put_le16(b + 3, IWM_80211_STATUS_REQUEST_DECLINED);
+    put_le16(b + 3, status);
     b[5] = req[27];                                  /* BA parameter set */
     b[6] = req[28];
     b[7] = req[29];                                  /* BA timeout */
     b[8] = req[30];
     return 33;
+}
+
+uint16_t iwm_assoc_build_addba_request(struct iwm_assoc *as, uint8_t tid,
+                                       uint8_t dialog, uint16_t ssn,
+                                       uint16_t window, int amsdu,
+                                       uint8_t *out, uint16_t cap)
+{
+    uint8_t *b;
+    uint16_t p;
+    if (!as || !as->adapter || !out || as->state != IWM_AS_UP || cap < 33U ||
+        tid >= 16U || !window || window > 1023U)
+        return 0;
+    memset(out, 0, 33U);
+    b = put_hdr_to(as, out, IWM_FC0_ACTION);
+    b[0] = IWM_80211_CAT_BLOCK_ACK;
+    b[1] = IWM_80211_BA_ADDBA_REQ;
+    b[2] = dialog;
+    p = (uint16_t)((amsdu ? 1U : 0U) | 2U | ((uint16_t)tid << 2) |
+                   (window << 6));
+    put_le16(b + 3, p);
+    put_le16(b + 5, 0);                         /* no inactivity timeout */
+    put_le16(b + 7, (uint16_t)((ssn & 0x0fffU) << 4));
+    return 33U;
+}
+
+int iwm_assoc_parse_addba_response(const struct iwm_assoc *as,
+                                   const uint8_t *f, uint16_t n,
+                                   uint8_t dialog, uint8_t tid,
+                                   uint16_t *status, uint16_t *window,
+                                   uint16_t *timeout)
+{
+    uint16_t p, st;
+    if (!as || !as->adapter || !f || as->state != IWM_AS_UP || n < 33U ||
+        tid >= 16U)
+        return IWM_EINVAL;
+    if (f[0] != IWM_FC0_ACTION || (f[1] & IWM_FC1_PROTECTED) ||
+        !mac_equal(f + 4, as->adapter->mac) ||
+        !mac_equal(f + 10, as->bss.bssid) ||
+        !mac_equal(f + 16, as->bss.bssid) ||
+        f[24] != IWM_80211_CAT_BLOCK_ACK ||
+        f[25] != IWM_80211_BA_ADDBA_RESP || f[26] != dialog)
+        return IWM_ENODEV;
+    st = iwm_get_le16(f + 27);
+    p = iwm_get_le16(f + 29);
+    if (!st && (((p >> 2) & 0x0fU) != tid || !(p & 2U)))
+        return IWM_EFORMAT;
+    if (status)
+        *status = st;
+    if (window)
+        *window = (uint16_t)((p >> 6) & 0x03ffU);
+    if (timeout)
+        *timeout = iwm_get_le16(f + 31);
+    return IWM_OK;
 }
 
 uint16_t iwm_assoc_build_auth(struct iwm_assoc *as)
@@ -165,12 +230,10 @@ static unsigned bss_rates(const struct iwm_scan_result *bss, uint8_t *out)
     return n;
 }
 
-/* HT capabilities element announced when as->ht is set and the BSS has one:
- * the element Linux sent on this card (d26 capture) with every 40 MHz item
- * removed, because the PHY context replayed by iwm_sta.c is 20 MHz wide:
- * channel width set 20 MHz only, no SGI-40, no 40 MHz DSSS/CCK, maximum
- * A-MSDU length 3839.  Kept from Linux: LDPC, dynamic SM power save, SGI-20,
- * TX STBC, one-stream RX STBC, A-MPDU factor 3 / density 5, MCS 0-15. */
+/* HT capabilities element announced when as->ht is set and the BSS has one.
+ * The fallback build has every 40 MHz item removed; IWM_ASSOC_HT_LINUX uses
+ * the exact 20/40 MHz element captured from Linux and d87 programs a matching
+ * wide PHY context when the AP permits it. */
 /* IWM_ASSOC_HT_LINUX: the Linux element on this AP instead (capability info
  * 0x19e7, highest rate 300) followed by Linux's Extended Capabilities element
  * (id 127, 8 bytes: 04 00 00 00 00 00 00 40). */
@@ -197,6 +260,13 @@ static const uint8_t g_ht20_ie[IWM_ASSOC_HT_BLOCK] = {
     127, 8,                                          /* Extended Capabilities */
     0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40
 #endif
+};
+
+/* Linux association request on this 9560: VHT cap 0x039071f6, RX/TX MCS
+ * 0-9 for two streams, and TX extended-NSS-bandwidth capable. */
+static const uint8_t g_vht_ie[IWM_ASSOC_VHT_BLOCK] = {
+    191, 12, 0xf6, 0x71, 0x90, 0x03, 0xfa, 0xff, 0x00, 0x00,
+    0xfa, 0xff, 0x00, 0x20
 };
 
 uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
@@ -251,6 +321,12 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
                    (bss_find_ie(&as->bss, 45, &hl) != NULL && hl >= 26U))) {
         memcpy(p, g_ht20_ie, sizeof(g_ht20_ie));
         p += sizeof(g_ht20_ie);
+    }
+    if (as->ht && as->bss.network_type == IWM_NETWORK_TYPE_OFDM5 &&
+        (as->bss.vht ||
+         (bss_find_ie(&as->bss, 191, &hl) != NULL && hl >= 12U))) {
+        memcpy(p, g_vht_ie, sizeof(g_vht_ie));
+        p += sizeof(g_vht_ie);
     }
     if (as->sec_len && as->sec[0] == 221U) {     /* WPA vendor element */
         memcpy(p, as->sec, as->sec_len);

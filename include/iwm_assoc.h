@@ -21,6 +21,7 @@
 #define IWM_80211_CAT_BLOCK_ACK 3U
 #define IWM_80211_BA_ADDBA_REQ  0U
 #define IWM_80211_BA_ADDBA_RESP 1U
+#define IWM_80211_BA_DELBA       2U
 #define IWM_FC0_DEAUTH        0xc0U
 #define IWM_FC1_PROTECTED     0x40U
 
@@ -47,9 +48,9 @@
 /* HT capabilities announced in the association request.  1: exactly what Linux
  * sent to this AP (d38 capture): capability info 0x19e7 (20/40 MHz, SGI-40,
  * 40 MHz DSSS/CCK, A-MSDU 7935 added to the 20 MHz items), highest rate 300,
- * and the Extended Capabilities element (id 127) that follows it.  Linux
- * announces 40 MHz while its PHY context is 20 MHz, the same as the replayed
- * one.  0: the 20 MHz-only element used until d44 (capability info 0x01a5,
+ * and the Extended Capabilities element (id 127) that follows it.  d87 now
+ * programs a matching 40/80 MHz PHY when the AP's operation elements allow
+ * it.  0: the 20 MHz-only element used until d44 (capability info 0x01a5,
  * highest rate 144, no Extended Capabilities element). */
 #ifndef IWM_ASSOC_HT_LINUX
 #define IWM_ASSOC_HT_LINUX           1
@@ -61,6 +62,9 @@
 #else
 #define IWM_ASSOC_HT_BLOCK           28U
 #endif
+/* d87: the 9560 VHT capabilities element from the Linux 80 MHz association
+ * request.  It is appended only for a 5 GHz BSS that advertises VHT. */
+#define IWM_ASSOC_VHT_BLOCK          14U
 
 enum iwm_assoc_state {
     IWM_AS_IDLE = 0,
@@ -105,8 +109,8 @@ struct iwm_assoc {
     uint8_t tries;
     uint8_t ssid_length;
     uint8_t ssid[32];
-    /* Policy, set by the OS layer after iwm_assoc_init(): announce HT (20 MHz
-     * only, no aggregation) when the BSS has an HT capabilities element. */
+    /* Policy, set by the OS layer after iwm_assoc_init(): announce HT and,
+     * on a 5 GHz VHT BSS, VHT capabilities. */
     uint8_t ht;
     struct iwm_scan_result bss;
     uint16_t status;          /* last status or reason code from the AP */
@@ -201,20 +205,43 @@ int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
                            const uint8_t *bssid, uint32_t min_khz,
                            uint32_t max_khz, struct iwm_scan_result *out);
 
-/* An HT AP sends an ADDBA Request (Block Ack action, category 3 action 0) for
- * TID 0 right after association (Linux log: Linux answered 24 ms after its
- * association request).  Accepting needs a receive reorder buffer, which this
- * driver does not have, so the request is declined: ADDBA Response (action 1)
- * with status 37 (request declined), the dialog token, parameter set and
- * timeout echoed from the request.  Returns the length written to out (33),
- * or 0 when req is not an ADDBA Request from our BSS to this station, or the
- * state is not UP.  out is separate from as->frame because this runs from
- * the RX callback while a frame may be in flight.  An AP never sends one to a
- * station that did not announce HT. */
-#define IWM_80211_STATUS_REQUEST_DECLINED 37U
-uint16_t iwm_assoc_build_addba_decline(struct iwm_assoc *as,
-                                       const uint8_t *req, uint16_t req_len,
+/* Parsed immediate block-ack agreement.  ssn is the 12-bit sequence number,
+ * window is the requested receive window (1..1023), and amsdu is parameter
+ * bit 0. */
+struct iwm_addba {
+    uint8_t dialog;
+    uint8_t tid;
+    uint8_t immediate;
+    uint8_t amsdu;
+    uint16_t window;
+    uint16_t timeout;
+    uint16_t ssn;
+};
+
+/* Transmit-side block ack.  Build an immediate-BA ADDBA request for the AP;
+ * ssn is the next QoS sequence number and window is normally 64.  The parser
+ * accepts only an unprotected response from the associated BSS with the
+ * expected dialog token and TID. */
+uint16_t iwm_assoc_build_addba_request(struct iwm_assoc *as, uint8_t tid,
+                                       uint8_t dialog, uint16_t ssn,
+                                       uint16_t window, int amsdu,
                                        uint8_t *out, uint16_t cap);
+int iwm_assoc_parse_addba_response(const struct iwm_assoc *as,
+                                   const uint8_t *frame, uint16_t length,
+                                   uint8_t dialog, uint8_t tid,
+                                   uint16_t *status, uint16_t *window,
+                                   uint16_t *timeout);
+
+/* Build an ADDBA response after validating that req is an unprotected request
+ * from our associated BSS.  status 0 accepts; status 37 declines.  The dialog,
+ * BA parameter set and timeout are echoed exactly, as in the Linux capture.
+ * ba receives the decoded request.  Returns 33, or 0 when req is not ours.
+ * out is separate from as->frame because this runs from the RX callback. */
+#define IWM_80211_STATUS_REQUEST_DECLINED 37U
+uint16_t iwm_assoc_build_addba_response(struct iwm_assoc *as,
+                                        const uint8_t *req, uint16_t req_len,
+                                        uint16_t status, uint8_t *out,
+                                        uint16_t cap, struct iwm_addba *ba);
 
 /* Frame builders; return the frame length.  The frame is built into
  * as->frame (also returned through as->frame_len). */

@@ -123,6 +123,7 @@ struct iwm_scan_result {
     uint16_t ie_total;        /* IE bytes in the frame, after the fixed fields */
     uint8_t wmm;              /* WMM information or parameter element present */
     uint8_t ht;               /* HT capabilities element present (>= 26 bytes) */
+    uint8_t vht;              /* VHT capabilities element present (>= 12 bytes) */
     uint8_t ies[IWM_SCAN_MAX_IE];
     /* RSN and WPA elements that did not fit into ies[] (a 5 GHz AP's beacon
      * carries 330-370 bytes of elements, the copy 244): kept whole here, in the

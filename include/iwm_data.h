@@ -39,7 +39,6 @@
 #define IWM_DATA_ETH_MAX        1514U
 #define IWM_DATA_QOS_HDR        26U
 #define IWM_DATA_SNAP_LEN       8U
-#define IWM_DATA_HDR3           24U    /* non-QoS data header */
 #define IWM_CCMP_HDR_LEN        8U
 #define IWM_CCMP_MIC_LEN        8U
 #define IWM_DATA_FRAME_MAX      (IWM_DATA_QOS_HDR + IWM_CCMP_HDR_LEN + \
@@ -65,13 +64,13 @@
 #ifndef IWM_DATA_TID
 #define IWM_DATA_TID            0U    /* d81: best effort, as Linux queue 10 */
 #endif
-/* d65: aggregate flag of the data queue's SCD_QUEUE_CFG.  w34-w36: queue 4
- * enabled as an aggregation queue asserted the firmware on its second frame
- * (LMAC 0edc / UMAC 20000070, hcmd = FIFO, slot 1), with TID 0 or 7; queue 5,
- * a non-aggregation queue, never did.  0 = plain queue (test); build with
- * -dIWM_DATA_AGG=1 for the Linux setting. */
+/* Aggregation flag of the data queue's SCD_QUEUE_CFG.  The old queue-4 path
+ * asserted before the d81 move to Linux's queue 10 and the d82 MH_PAD fix.
+ * Linux configures queue 10 as aggregate from the start, then enables TID 0
+ * after the transmit ADDBA exchange.  d88 follows that sequence.  Build with
+ * -dIWM_DATA_AGG=0 for the d87 non-aggregation fallback. */
 #ifndef IWM_DATA_AGG
-#define IWM_DATA_AGG            0U
+#define IWM_DATA_AGG            1U
 #endif
 #define IWM_DATA_TX_FIFO        (IWM_DATA_TID >= 6U ? 3U : \
                                  (IWM_DATA_TID >= 4U ? 2U : \
@@ -79,6 +78,48 @@
 #define IWM_RX_MPDU_MFLG2_OFF   3U
 #define IWM_RX_MPDU_MFLG2_PAD   0x20U
 #define IWM_RX_MPDU_MFLG2_AMSDU 0x40U   /* hardware de-aggregated subframe */
+/* d98: iwl_rx_mpdu_desc amsdu_info (byte 4, after mpdu_len, mac_flags1 and
+ * mac_flags2): bits 0-6 subframe index, bit 7 last subframe (Linux
+ * IWL_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK / _LAST_SUBFRAME). */
+#define IWM_RX_MPDU_AMSDU_INFO_OFF  4U
+#define IWM_RX_MPDU_AMSDU_IDX_MASK  0x7fU
+
+/* d87 receive A-MPDU reorder storage.  The AP in d86 requests two 64-frame
+ * agreements (TID 5 and TID 0); two concurrent sessions cover them.  Frame
+ * bytes live in a separately allocated block so the OS/2 64 KB DGROUP does
+ * not grow by 194 KB. */
+#define IWM_DATA_BA_SESSIONS       2U
+#define IWM_DATA_BA_WINDOW_MAX     64U
+#define IWM_DATA_REORDER_TIMEOUT_US 100000UL
+#define IWM_DATA_REORDER_BYTES     ((IWM_DATA_BA_SESSIONS * \
+                                     IWM_DATA_BA_WINDOW_MAX + 1U) * \
+                                    IWM_DATA_ETH_MAX)
+#define IWM_REORDER_EMPTY          0U
+#define IWM_REORDER_BUFFERED       1U
+#define IWM_REORDER_READY          2U
+
+struct iwm_reorder_slot {
+    uint16_t seq;
+    uint16_t length;
+    uint32_t arrival;
+    uint32_t ready_order;
+    uint8_t state;
+};
+
+struct iwm_reorder_session {
+    uint8_t active;
+    uint8_t tid;
+    uint16_t head;
+    uint16_t window;
+    /* d98: the hardware splits an A-MSDU into one descriptor per subframe,
+     * all with the same SN.  The first one accepted opens the SN; later
+     * subframes of it (higher index, nothing else in between) follow it
+     * instead of being dropped as "old" behind the head it moved. */
+    uint8_t amsdu_open;
+    uint8_t amsdu_idx;
+    uint16_t amsdu_sn;
+    struct iwm_reorder_slot slot[IWM_DATA_BA_WINDOW_MAX];
+};
 
 struct iwm_data {
     struct iwm_tx_transport *tx;
@@ -124,7 +165,29 @@ struct iwm_data {
     /* d62: rate_n_flags for EAPOL frames (lowest basic rate with the antenna
      * bit), set by the OS layer at association; 0 = IWM_DATA_EAPOL_RATE_DEF. */
     uint32_t eapol_rate;
-    uint32_t tx_nonqos;       /* frames sent by iwm_data_tx_nonqos() */
+    uint8_t *reorder_mem;
+    uint32_t reorder_size;
+    struct iwm_reorder_session reorder[IWM_DATA_BA_SESSIONS];
+    uint32_t reorder_ready_order;
+    uint32_t reorder_queued;
+    uint32_t reorder_released;
+    uint32_t reorder_duplicate;
+    uint32_t reorder_old;
+    uint32_t reorder_timeout;
+    uint32_t reorder_jump;
+    /* d97: what the "old" drops are.  Retry set: the AP sent the MPDU again
+     * (a duplicate of one already received, or a hole filled after the head
+     * moved past it).  Retry clear: a first transmission the reorder head
+     * was already ahead of, i.e. a frame lost in this driver.  skipped: SNs
+     * the head passed with nothing buffered (timeout or jump). */
+    uint32_t rx_qos_retry;    /* unicast QoS data of a BA TID with Retry */
+    uint32_t reorder_old_retry;
+    uint32_t reorder_skipped;
+    uint8_t reorder_old_n;
+    uint16_t reorder_old_seq[8];
+    uint16_t reorder_old_head[8];
+    uint8_t reorder_old_flag[8];   /* bit 0 Retry, bit 1 A-MSDU present */
+    uint32_t rx_amsdu_sub;    /* d98: subframes 2..n delivered with their SN */
 };
 
 /* Class of an Ethernet frame for the EAPOL counters: 0 not EAPOL (ethertype
@@ -176,6 +239,15 @@ void iwm_data_set_secure(struct iwm_data *d, int secure);
  * number restarts.  Returns IWM_EINVAL for a key id above 3. */
 int iwm_data_set_ptk(struct iwm_data *d, const uint8_t key[16], uint8_t keyid);
 void iwm_data_clear_ptk(struct iwm_data *d);
+/* Bind externally allocated storage, then create/remove receive block-ack
+ * sessions.  The storage must remain valid until the next bind/init. */
+int iwm_data_reorder_bind(struct iwm_data *d, void *memory, uint32_t size);
+int iwm_data_ba_start(struct iwm_data *d, uint8_t tid, uint16_t ssn,
+                      uint16_t window);
+void iwm_data_ba_stop(struct iwm_data *d, uint8_t tid);
+/* Copy the oldest frame released by any reorder session. */
+int iwm_data_reorder_next(struct iwm_data *d, uint8_t *eth, uint16_t cap,
+                          uint16_t *eth_len);
 
 /* Ethernet II -> 802.11 QoS data into out (cap bytes); returns the frame
  * length or 0 when the frame cannot be converted. */
@@ -183,10 +255,6 @@ uint16_t iwm_data_eth_to_80211(struct iwm_data *d, const uint8_t *eth,
                                uint16_t len, uint8_t *out, uint16_t cap);
 /* Convert and queue on data queue 4. */
 int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len);
-/* d79: as non-QoS data on queue with txcmd as the base TX command (see
- * iwm_data.c); seqctl = 802.11 sequence-control field. */
-int iwm_data_tx_nonqos(struct iwm_data *d, const uint8_t *eth, uint16_t len,
-                       unsigned queue, const uint8_t *txcmd, uint16_t seqctl);
 /* iwm_data_dhcp_discover() with a chosen BOOTP flags field: 0x0000 asks the
  * server for a reply unicast to our MAC (what Linux dhcpcd sends), 0x8000
  * (IWM_DHCP_BROADCAST, what iwm_data_dhcp_discover() sends) for a reply
@@ -237,6 +305,7 @@ uint16_t iwm_data_arp_request(const uint8_t own[6], uint32_t sender_ip,
                               uint32_t target_ip, uint8_t *out, uint16_t cap);
 /* RX MPDU payload (descriptor + frame) -> Ethernet II.
  *   IWM_OK       converted, *eth_len set
+ *   IWM_EBUSY    valid frame buffered behind a sequence gap
  *   IWM_ENOTSUP  not a data frame for this station (counted)
  *   IWM_EIO / IWM_EFORMAT / IWM_EOVERFLOW  dropped (counted) */
 int iwm_data_rx(struct iwm_data *d, const uint8_t *payload, uint32_t len,

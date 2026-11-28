@@ -610,6 +610,26 @@ void iwm_tx_frame_done(struct iwm_tx_transport *tx, uint16_t seq)
     ++q->done;
 }
 
+unsigned iwm_tx_reclaim_to(struct iwm_tx_transport *tx, unsigned queue,
+                           uint16_t ssn)
+{
+    struct iwm_tx_fq *q = iwm_tx_fq_get(tx, queue);
+    uint16_t inflight, off;
+    if (!q)
+        return 0;
+    inflight = (uint16_t)((q->write - q->read) & (IWM_TX_HW_QUEUE_SIZE - 1U));
+    off = (uint16_t)(((ssn & 0xffU) - q->read) & (IWM_TX_HW_QUEUE_SIZE - 1U));
+    if (!off)
+        return 0;                         /* nothing new resolved */
+    if (off > inflight) {
+        ++q->stale;
+        return 0;
+    }
+    q->read = (uint16_t)(ssn & 0xffU);
+    ++q->done;
+    return off;
+}
+
 void iwm_tx_cmd_done(struct iwm_tx_transport *tx, uint16_t seq)
 {
     if (!tx)

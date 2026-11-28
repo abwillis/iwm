@@ -1,0 +1,252 @@
+script revision: cmp-8f
+notif probe: iwl_mvm_handle_rx_statistics
+ba probe:    iwl_mvm_rx_common
+iwlwifi debug mask: 0
+BA-related symbols in available_filter_functions:
+  iwl_mvm_rx_common: present
+  iwl_mvm_rx_ba_notif: present
+  iwl_mvm_rx_tx_cmd: present
+  iwl_mvm_tx_reclaim: present
+  iwl_mvm_rx_tx_cmd_agg: absent
+  iwl_mvm_rx_tx_cmd_agg_dbg: absent
+  iwl_mvm_rx_tx_cmd_single: absent
+  iwl_mvm_rs_tx_status: present
+  iwl_mvm_sta_tx_agg_oper: present
+  iwl_mvm_sta_tx_agg_start: present
+layout missing: iwl_mvm_add_sta_cmd (types used only as locals are not in BTF; DWARF needs kernel-default-debuginfo)
+armed: p:iwlcap/stat iwlmvm:iwl_mvm_handle_rx_statistics lnf=+0(%si):x32 cmd=+4(%si):x8 grp=+5(%si):x8 seq=+6(%si):x16 n0=+8(%si):x32[56] n1=+232(%si):x32[56] n2=+456(%si):x32[56] n3=+680(%si):x32[56] n4=+904(%si):x32[56]
+armed: p:iwlcap/notif iwlmvm:iwl_mvm_rx_common lnf=+0(%dx):x32 cmd=+4(%dx):x8 grp=+5(%dx):x8 seq=+6(%dx):x16 n0=+8(%dx):x32[32]
+ba probe: iwl_mvm_rx_common pkt in %dx (verified), filter 'cmd == 197 && grp == 0', 32 words
+armed: p:iwlcap/rxd iwlmvm:iwl_mvm_rx_fill_status q=%r9:s32 d0=+0(%si):x32[12] ph0=+0(%r8):x32[12] h0=+0(%dx):x32[56]
+armed: p:iwlcap/rxe iwlmvm:iwl_mvm_rx_mpdu_mq rxb=%dx:x64 off=+8(%dx):s32 queue=%cx:s32
+armed: p:iwlcap/rxpkt iwlmvm:iwl_mvm_rx_mq pg=+0(%dx):x64 off=+8(%dx):s32
+armed: p:iwlcap/rxpkr iwlmvm:iwl_mvm_rx_mq_rss pg=+0(%dx):x64 off=+8(%dx):s32 queue=%cx:s32
+rx probes: rxd iwl_mvm_rx_fill_status rxe iwl_mvm_rx_mpdu_mq rxpkt iwl_mvm_rx_mq rxpkr iwl_mvm_rx_mq_rss
+BA exercise wpa: signal -38 dBm
+nasdown: 785.8 Mbit/s  (2147483648 bytes in 21.9 s)
+BA decode: 7550 BA notification lines -> iwl-ba-notif.txt, iwl-ba-notif-summary.txt
+# BA notifications decoded from iwl-notif.txt (struct iwl_mvm_ba_notif, 28 bytes; see ba_decode in iwl-capture.sh)
+  ba_nasdown_wlp0s20f3                    7476     34537     34255   4.62 0.9918     15    133    361.2    1668.8
+=== ba-notif summary
+# BA notifications decoded from iwl-notif.txt (struct iwl_mvm_ba_notif, 28 bytes; see ba_decode in iwl-capture.sh)
+notifications decoded 7550; other lengths: none
+inconsistent: done>txed 0, popcount(bitmap)!=done 0, ssn!=sn+span 7109
+per mark: BAs, MPDUs sent (txed), acked (done), mean MPDUs per BA, ack ratio, all-lost BAs, partial BAs, BA/s, MPDU/s
+  ba_nasdown_wlp0s20f3                    7476     34537     34255   4.62 0.9918     15    133    361.2    1668.8
+  wpa_ping_wlp0s20f3                        74       201       200   2.72 0.9950      0      1      9.0      24.4
+txed (MPDUs per BA) histogram:
+    2: 2076
+    3: 1483
+    4: 1257
+    5: 981
+    6: 592
+    7: 390
+    8: 210
+    9: 122
+   10: 73
+   11: 52
+   12: 33
+   13: 27
+   14: 25
+   15: 16
+   16: 22
+   17: 99
+   19: 1
+   20: 1
+   23: 59
+   29: 16
+   35: 7
+   41: 3
+   42: 1
+   47: 3
+   59: 1
+TX queue (scd_flow) counts:
+  10: 7550
+TID counts:
+  0: 7550
+sta_id counts:
+  0: 7550
+=== ba-notif sample
+# ts mark sta tid sn bitmap txq ssn txed done span
+15649.848333 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=72 bitmap=0x0000000000000003 txq=10 ssn=74 txed=2 done=2 span=2
+15649.923514 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=77 bitmap=0x0000000000000003 txq=10 ssn=79 txed=2 done=2 span=2
+15649.971351 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=82 bitmap=0x0000000000000003 txq=10 ssn=84 txed=2 done=2 span=2
+15650.471256 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=94 bitmap=0x0000000000000003 txq=10 ssn=96 txed=2 done=2 span=2
+15650.542885 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=99 bitmap=0x0000000000000003 txq=10 ssn=101 txed=2 done=2 span=2
+15650.716066 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=106 bitmap=0x0000000000000003 txq=10 ssn=108 txed=2 done=2 span=2
+15650.716333 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=108 bitmap=0x0000000000000003 txq=10 ssn=110 txed=2 done=2 span=2
+15650.718835 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=111 bitmap=0x0000000000000003 txq=10 ssn=113 txed=2 done=2 span=2
+15650.719670 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=113 bitmap=0x0000000000000003 txq=10 ssn=115 txed=2 done=2 span=2
+15650.736992 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=115 bitmap=0x0000000000000003 txq=10 ssn=117 txed=2 done=2 span=2
+15650.737260 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=117 bitmap=0x0000000000000007 txq=10 ssn=120 txed=3 done=3 span=3
+15650.774883 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=129 bitmap=0x0000000000000003 txq=10 ssn=131 txed=2 done=2 span=2
+15650.788693 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=136 bitmap=0x0000000000000003 txq=10 ssn=138 txed=2 done=2 span=2
+15650.789096 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=138 bitmap=0x0000000000000007 txq=10 ssn=141 txed=3 done=3 span=3
+15650.793123 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=142 bitmap=0x0000000000000003 txq=10 ssn=144 txed=2 done=2 span=2
+15650.816181 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=152 bitmap=0x0000000000000003 txq=10 ssn=154 txed=2 done=2 span=2
+15650.960369 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=160 bitmap=0x0000000000000003 txq=10 ssn=162 txed=2 done=2 span=2
+15651.040192 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=170 bitmap=0x0000000000000003 txq=10 ssn=172 txed=2 done=2 span=2
+15651.083375 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=175 bitmap=0x0000000000000003 txq=10 ssn=177 txed=2 done=2 span=2
+15651.219610 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=179 bitmap=0x0000000000000007 txq=10 ssn=182 txed=3 done=3 span=3
+15651.219919 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=182 bitmap=0x0000000000000003 txq=10 ssn=184 txed=2 done=2 span=2
+15651.716279 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=198 bitmap=0x0000000000000fff txq=10 ssn=210 txed=12 done=12 span=12
+15651.921633 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=219 bitmap=0x0000000000000003 txq=10 ssn=221 txed=2 done=2 span=2
+15652.117536 wpa_ping_wlp0s20f3 sta=0 tid=0 sn=234 bitmap=0x0000000000000007 txq=10 ssn=237 txed=3 done=3 span=3
+=== 0xc5 raw
+notif 29 ts 15649.848333 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x80fe len 28 captured 128 bytes 80af9f80f18700000000800403000000000000000a004a0002020000
+notif 30 ts 15649.923514 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x8109 len 28 captured 128 bytes 80af9f80f18700000000d00403000000000000000a004f0002020000
+notif 31 ts 15649.971351 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x810e len 28 captured 128 bytes 80af9f80f18700000000200503000000000000000a00540002020000
+notif 32 ts 15650.471256 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x811e len 28 captured 128 bytes 80af9f80f18700000000e00503000000000000000a00600002020000
+notif 33 ts 15650.542885 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x8122 len 28 captured 128 bytes 80af9f80f18700000000300603000000000000000a00650002020000
+notif 34 ts 15650.716066 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x8129 len 28 captured 128 bytes 80af9f80f18700000000a00603000000000000000a006c0002020000
+notif 35 ts 15650.716333 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x812a len 28 captured 128 bytes 80af9f80f18700000000c00603000000000000000a006e0002020000
+notif 36 ts 15650.718835 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x812b len 28 captured 128 bytes 80af9f80f18700000000f00603000000000000000a00710002020000
+notif 37 ts 15650.719670 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x812c len 28 captured 128 bytes 80af9f80f18700000000100703000000000000000a00730002020000
+notif 38 ts 15650.736992 mark wpa_ping_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0x8132 len 28 captured 128 bytes 80af9f80f18700000000300703000000000000000a00750002020000
+=== ba struct source
+struct iwl_compressed_ba_notif {
+	__le32 flags;
+	u8 sta_id;
+	u8 reduced_txp;
+	u8 tlc_rate_info;
+	u8 retry_cnt;
+	__le32 query_byte_cnt;
+	__le16 query_frame_cnt;
+	__le16 txed;
+	__le16 done;
+	u8 rts_retry_cnt;
+	u8 reserved;
+	__le32 wireless_time;
+	__le32 tx_rate;
+	__le16 tfd_cnt;
+	__le16 ra_tid_cnt;
+	union {
+		DECLARE_FLEX_ARRAY(struct iwl_compressed_ba_ratid, ra_tid);
+		DECLARE_FLEX_ARRAY(struct iwl_compressed_ba_tfd, tfd);
+	};
+} __packed; /* COMPRESSED_BA_RES_API_S_VER_4,
+		struct iwl_compressed_ba_notif *ba_res =
+			(void *)pkt->data;
+		u8 lq_color = TX_RES_RATE_TABLE_COL_GET(ba_res->tlc_rate_info);
+		u16 tfd_cnt;
+		int i;
+
+		if (IWL_FW_CHECK(mvm, sizeof(*ba_res) > pkt_len,
+				 "short BA notification (%d)\n", pkt_len))
+			return;
+
+		sta_id = ba_res->sta_id;
+		ba_info.status.ampdu_ack_len = (u8)le16_to_cpu(ba_res->done);
+		ba_info.status.ampdu_len = (u8)le16_to_cpu(ba_res->txed);
+		ba_info.status.tx_time =
+			(u16)le32_to_cpu(ba_res->wireless_time);
+		ba_info.status.status_driver_data[0] =
+			(void *)(uintptr_t)ba_res->reduced_txp;
+
+		tfd_cnt = le16_to_cpu(ba_res->tfd_cnt);
+		if (!tfd_cnt)
+			return;
+
+		if (IWL_FW_CHECK(mvm,
+				 struct_size(ba_res, tfd, tfd_cnt) > pkt_len,
+				 "short BA notification (tfds:%d, size:%d)\n",
+				 tfd_cnt, pkt_len))
+			return;
+
+		IWL_DEBUG_TX_REPLY(mvm,
+				   "BA_NOTIFICATION Received from sta_id = %d, flags %x, sent:%d, acked:%d\n",
+				   sta_id, le32_to_cpu(ba_res->flags),
+				   le16_to_cpu(ba_res->txed),
+				   le16_to_cpu(ba_res->done));
+
+		rcu_read_lock();
+
+		mvmsta = iwl_mvm_sta_from_staid_rcu(mvm, sta_id);
+		/*
+		 * It's possible to get a BA response after invalidating the rcu
+		 * (rcu is invalidated in order to prevent new Tx from being
+		 * sent, but there may be some frames already in-flight).
+		 * In this case we just want to reclaim, and could skip all the
+		 * sta-dependent stuff since it's in the middle of being removed
+		 * anyways.
+		 */
+
+		/* Free per TID */
+		for (i = 0; i < tfd_cnt; i++) {
+			struct iwl_compressed_ba_tfd *ba_tfd = &ba_res->tfd[i];
+
+			tid = ba_tfd->tid;
+			if (tid == IWL_MGMT_TID)
+				tid = IWL_MAX_TID_COUNT;
+
+			if (IWL_FW_CHECK(mvm, tid >=
+					 ARRAY_SIZE(mvmsta->tid_data),
+					 "invalid TID %d in compressed BA\n",
+					 tid))
+				continue;
+
+			if (mvmsta)
+				mvmsta->tid_data[tid].lq_color = lq_color;
+
+			iwl_mvm_tx_reclaim(mvm, sta_id, tid,
+					   (int)(le16_to_cpu(ba_tfd->q_num)),
+					   le16_to_cpu(ba_tfd->tfd_index),
+					   &ba_info,
+					   ba_res->tx_rate, false);
+		}
+
+		if (mvmsta)
+			iwl_mvm_tx_airtime(mvm, mvmsta,
+					   le32_to_cpu(ba_res->wireless_time));
+
+		rcu_read_unlock();
+		return;
+	}
+
+	ba_notif = (void *)pkt->data;
+	sta_id = ba_notif->sta_id;
+	tid = ba_notif->tid;
+	if (IWL_FW_CHECK(mvm, tid >= ARRAY_SIZE(mvmsta->tid_data),
+			 "invalid TID %d in BA notif\n", tid))
+		return;
+	/* "flow" corresponds to Tx queue */
+	txq = le16_to_cpu(ba_notif->scd_flow);
+	/* "ssn" is start of block-ack Tx window, corresponds to index
+	 * (in Tx queue's circular buffer) of first TFD/frame in window */
+	index = le16_to_cpu(ba_notif->scd_ssn);
+
+	rcu_read_lock();
+	mvmsta = iwl_mvm_sta_from_staid_rcu(mvm, sta_id);
+	if (IWL_FW_CHECK(mvm, !mvmsta,
+			 "invalid STA ID %d in BA notif\n",
+			 sta_id)) {
+		rcu_read_unlock();
+		return;
+	}
+
+	tid_data = &mvmsta->tid_data[tid];
+
+	ba_info.status.ampdu_ack_len = ba_notif->txed_2_done;
+	ba_info.status.ampdu_len = ba_notif->txed;
+	ba_info.status.tx_time = tid_data->tx_time;
+	ba_info.status.status_driver_data[0] =
+		(void *)(uintptr_t)ba_notif->reduced_txp;
+
+	rcu_read_unlock();
+
+	IWL_DEBUG_TX_REPLY(mvm,
+			   "BA_NOTIFICATION Received from %pM, sta_id = %d\n",
+			   ba_notif->sta_addr, ba_notif->sta_id);
+
+	IWL_DEBUG_TX_REPLY(mvm,
+			   "TID = %d, SeqCtl = %d, bitmap = 0x%llx, scd_flow = %d, scd_ssn = %d sent:%d, acked:%d\n",
+			   ba_notif->tid, le16_to_cpu(ba_notif->seq_ctl),
+			   le64_to_cpu(ba_notif->bitmap), txq, index,
+			   ba_notif->txed, ba_notif->txed_2_done);
+
+	IWL_DEBUG_TX_REPLY(mvm, "reduced txp from ba notif %d\n",
+			   ba_notif->reduced_txp);
+
+	iwl_mvm_tx_reclaim(mvm, sta_id, tid, txq, index, &ba_info,
+			   tid_data->rate_n_flags, false);
+}

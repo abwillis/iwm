@@ -34,8 +34,22 @@
 
 #define IWM_STA_PHY_CHAN_OFF   16U
 #define IWM_STA_PHY_BAND_OFF   20U
+#define IWM_STA_PHY_WIDTH_OFF  21U
+#define IWM_STA_PHY_CTRL_OFF   22U
 #define IWM_STA_PHY_BAND_24    1U   /* capture value for 2412 MHz */
 #define IWM_STA_PHY_BAND_5     0U   /* Linux PHY_BAND_5; IWM_PHY_BAND_5 in the BSD header */
+#define IWM_STA_PHY_WIDTH_20   0U
+#define IWM_STA_PHY_WIDTH_40   1U
+#define IWM_STA_PHY_WIDTH_80   2U
+/* d96: 160 MHz.  The Linux 160 MHz capture (iwlcap-L1, channel 36, center
+ * 50) sent PHY_CONTEXT dword 5 = 0x00030300: band 0, width 3, position 3. */
+#define IWM_STA_PHY_WIDTH_160  3U
+/* Widest channel selected from HT/VHT operation elements: 20, 40, 80 or
+ * 160 (d96; 160 is opt-in with -dIWM_CHANNEL_WIDTH_MAX=160). */
+#define IWM_CHANNEL_WIDTH_MAX  160U
+#ifndef IWM_CHANNEL_WIDTH_MAX
+#define IWM_CHANNEL_WIDTH_MAX  80U
+#endif
 #define IWM_STA_MAC_CCK_OFF    32U  /* MAC context cck_rates (ACK/CTS response set) */
 #define IWM_STA_MAC_OFDM_OFF   36U  /* MAC context ofdm_rates */
 /* 5 GHz: the 2.4 GHz commands with the band-dependent items changed: PHY
@@ -44,8 +58,8 @@
  * rate (0x400d/0x800d), and the channel number from the 5 GHz grid.  d83:
  * checked against the Linux WPA2 capture, which is a 5 GHz association
  * (channel 161): PHY 000000a1 band 0, MAC cck 0x0f ofdm 0x15, LQ and EAPOL
- * 0x800d.  Linux uses 80 MHz (PHY width 2, control position 5); this driver
- * stays at 20 MHz.  0: 5 GHz is refused with IWM_ENOTSUP. */
+ * 0x800d.  d87 selects 40/80 MHz from HT/VHT operation elements (that capture:
+ * width 2, control position 5).  0: 5 GHz is refused with IWM_ENOTSUP. */
 #ifndef IWM_BAND_5GHZ
 #define IWM_BAND_5GHZ          1
 #endif
@@ -61,6 +75,16 @@
 #define IWM_STA_MAC_ARRIVE_OFF 0x8cU   /* le32: device time of the sync beacon */
 #define IWM_STA_TE_ID_OFF      8U
 #define IWM_STA_STAFLAGS_OFF   20U     /* ADD_STA: le32 station_flags */
+#define IWM_STA_FLG_FAT_POS    26U
+#define IWM_STA_FLG_FAT_MASK   (3UL << IWM_STA_FLG_FAT_POS)
+#define IWM_STA_FLG_FAT_20     0U
+#define IWM_STA_FLG_FAT_40     1U
+/* API 46 uses value 3 for 80 MHz.  The Linux capture's 5 GHz ADD_STA carried
+ * station_flags 0x1eb80000 (fat 3); d87 incorrectly retained fat 0. */
+#define IWM_STA_FLG_FAT_80     3U
+/* d96: 160 MHz uses the same value.  The Linux 160 MHz capture's ADD_STA
+ * carried station_flags 0x1c380000: fat 3, as at 80 MHz. */
+#define IWM_STA_FLG_FAT_160    3U
 #define IWM_STA_MC3_OFF        24U     /* MCAST_FILTER: third address */
 #define IWM_STA_LQ_RATE_OFF    20U     /* LQ command: 16 le32 rate_n_flags */
 #define IWM_STA_LQ_RATES       16U
@@ -144,6 +168,8 @@ struct iwm_sta {
     uint8_t mac[6];
     uint8_t bssid[6];
     uint8_t channel;
+    uint8_t channel_width;    /* firmware channel mode: 0=20, 1=40, 2=80, 3=160 */
+    uint8_t ctrl_pos;         /* firmware control-channel position */
     uint8_t te_active;        /* time event added and not yet removed */
     uint8_t te_started;       /* TIME_EVENT notification seen */
     uint16_t aid;
@@ -177,6 +203,42 @@ struct iwm_sta {
      * whose parameters byte is 0x03). */
     uint8_t ht_ampdu;
     uint8_t ht_ampdu_valid;
+    /* d99: maximum A-MPDU length exponent from the AP's VHT capabilities
+     * (bits 23-25), or -1 without a VHT capabilities element. */
+    int8_t vht_ampdu;
+    /* d86: rate table of the association (iwm_sta_rates_from_assoc()).  Used
+     * by every LQ command from iwm_sta_up() on; before that, and when no
+     * table was built, the LQ command carries rate_base as before. */
+    uint32_t lq[16];
+    uint8_t lq_valid;
+    uint8_t lq_mimo;          /* MIMO entries at the start (LQ mimo_delim) */
+    uint8_t lq_use;           /* set by iwm_sta_up(), cleared by teardown */
+    uint8_t lq_ht;            /* 0 legacy, 1 HT SISO, 2 HT MIMO2 */
+    uint8_t lq_vht;           /* VHT entries, with width from channel_width */
+    uint8_t lq_start;         /* host adaptation: first base-table entry used */
+    int8_t lq_pending;        /* +1 step down, -1 step up, 0 no LQ update */
+    /* d100: rate statistics per base-table entry (index into lq[]).  The
+     * open window counts attempts and successes; at IWM_LQ_WINDOW attempts
+     * the window closes into lq_sr (percent, -1 = no data), which ages out
+     * after IWM_LQ_STALE decisions so a better rate is probed again. */
+    uint16_t lq_att[16];
+    uint16_t lq_succ[16];
+    int8_t lq_sr[16];
+    uint16_t lq_age[16];
+    uint32_t lq_agg_rate;     /* initial rate of the last A-MPDU TX response */
+    uint32_t lq_decisions;
+    uint32_t lq_hold;         /* decisions that kept the rate */
+    uint32_t lq_attr_miss;    /* results whose rate is not in lq[] */
+    uint32_t ba_notifs;
+    uint32_t ba_mpdus;
+    uint32_t ba_acked;
+    uint32_t ba_reclaimed;
+    uint32_t ba_all_lost;     /* d99: BAs with txed > 0 and nothing acked */
+    uint32_t ba_partial;      /* d99: BAs with 0 < acked < txed */
+    uint32_t lq_updates;
+    uint32_t lq_down;
+    uint32_t lq_up;
+    uint32_t lq_last_rate;
     uint8_t sync_valid;
     uint8_t dtim_count;       /* DTIM count of the sync beacon */
     uint8_t dtim_period;      /* AP DTIM period; 0 = not known, used as 1 */
@@ -199,6 +261,25 @@ struct iwm_sta {
     uint16_t txresp_seq[IWM_STA_TXRESP_LOG];
     uint8_t txresp[IWM_STA_TXRESP_LOG][IWM_STA_TXRESP_BYTES];
     uint8_t txresp_n;
+    /* d87: asynchronous ADD_STA receive-BA update.  It is sent from the RX
+     * callback without waiting; iwm_sta_notif() reclaims it and records the
+     * firmware result before the OS layer transmits the ADDBA response. */
+    uint8_t ba_pending;
+    uint8_t ba_done;
+    uint8_t ba_tid;
+    uint16_t ba_seq;
+    uint16_t ba_ssn;
+    uint16_t ba_window;
+    uint32_t ba_status;
+    int32_t ba_rc;
+    /* Transmit BA ADD_STA update (STA_MODIFY_QUEUES | TID_DISABLE_TX). */
+    uint8_t tx_ba_pending;
+    uint8_t tx_ba_done;
+    uint8_t tx_ba_active;
+    uint8_t tx_ba_tid;
+    uint16_t tx_ba_seq;
+    uint32_t tx_ba_status;
+    int32_t tx_ba_rc;
     /* diagnostics hook; set after iwm_sta_init(), survives prepare/teardown */
     iwm_sta_cmd_fn cmd_hook;
     void *cmd_hook_ctx;
@@ -211,9 +292,107 @@ void iwm_sta_set_cmd_hook(struct iwm_sta *sta, iwm_sta_cmd_fn fn, void *ctx);
  * antenna (CCK flag + PLCP); 0 when the BSS lists no CCK rate.  ies[] is the
  * scan result block: 12 fixed beacon bytes, then the elements. */
 uint32_t iwm_sta_rate_from_ies(const uint8_t *ies, unsigned n);
+/* d86: rate_n_flags bits of this firmware (Linux fw/api/rs.h, v1 format)
+ * and the HT entries Linux put in its LQ tables on this card (captures
+ * out-frady-open, out-wpa2): HT MCS 3 SISO = 0x4802c103 (bit 30, LDPC,
+ * STBC, antennas A+B, HT, MCS 3), MIMO2 MCS 12 = 0x4800c10c (no STBC). */
+#define IWM_RATE_HT            0x00000100UL
+#define IWM_RATE_ANT_AB        0x0000c000UL
+#define IWM_RATE_STBC          0x00020000UL
+#define IWM_RATE_LDPC          0x08000000UL
+#define IWM_RATE_LINUX_B30     0x40000000UL   /* set on every Linux HT entry */
+#define IWM_RATE_VHT           0x04000000UL
+#define IWM_RATE_WIDTH_40      0x00000800UL
+#define IWM_RATE_WIDTH_80      0x00001000UL
+/* d96: bits 11-12 = 3.  Linux's 160 MHz LQ entries: 0x4c00f819 (VHT NSS2
+ * MCS 9, 160 MHz, short GI, LDPC, antennas A+B). */
+#define IWM_RATE_WIDTH_160     0x00001800UL
+#define IWM_RATE_VHT_NSS2      0x00000010UL
+/* d99: short guard interval (rate_n_flags bit 13).  Linux's 160 MHz LQ
+ * entries carry it (0x4c00f819); d98 sent 0x4c00d819. */
+#define IWM_RATE_SGI           0x00002000UL
+/* d99: 1 = short GI on VHT 80/160 entries when the AP's VHT capabilities
+ * announce it (bit 5 for 80 MHz, bit 6 for 160 MHz); 0 = long GI (d98). */
+#ifndef IWM_VHT_SGI
+#define IWM_VHT_SGI            1
+#endif
+#define IWM_STA_LQ_MIMO_OFF    5U             /* LQ mimo_delim */
+/* Highest HT MCS index a static table starts from (0-15; 8-15 are MIMO2).
+ * The firmware tries the 16 entries in order, one transmission each, so a
+ * frame that fails at the top falls back down the table by itself. */
+/* d93: 0 = no host rate adaptation (the table starts at its first entry and
+ * stays there; the firmware still falls back down it per frame).  For the
+ * block-ack captures (O4) so the rate is not moved during the measurement. */
+#ifndef IWM_LQ_ADAPT
+#define IWM_LQ_ADAPT           1
+#endif
+/* d100: throughput-based adaptation, after Linux rs_get_rate_action():
+ * a rate is left for the next lower one only when its success ratio is at
+ * or below IWM_LQ_SR_FORCE_DOWN, or when the lower rate's measured
+ * throughput (ratio x PHY rate) is higher - and never while the ratio is at
+ * or above IWM_LQ_SR_NO_DOWN or the current throughput exceeds the lower
+ * rate's PHY rate.  A higher rate is tried when it has no current data.
+ * d98/d99 stepped down on 15 % loss in a 256-MPDU window and up after three
+ * windows under 5 %: check1.log made 518 table changes in one session,
+ * 0 -> 1 -> 0 most of the time and down to NSS1 MCS 6, and its log lines
+ * filled the 64 KB buffer before the disconnect summary.
+ * IWM_LQ_WINDOW: attempts per decision; IWM_LQ_STALE: decisions after
+ * which another entry's ratio is forgotten. */
+#ifndef IWM_LQ_WINDOW
+#define IWM_LQ_WINDOW          128U
+#endif
+#ifndef IWM_LQ_SR_FORCE_DOWN
+#define IWM_LQ_SR_FORCE_DOWN   15
+#endif
+#ifndef IWM_LQ_SR_NO_DOWN
+#define IWM_LQ_SR_NO_DOWN      85
+#endif
+#ifndef IWM_LQ_STALE
+#define IWM_LQ_STALE           256U
+#endif
+/* d100: VHT two-stream entries at the top of the table (Linux: mimo_delim
+ * 6, MCS 9 9 8 8 7 7 in its 160 MHz LQ_CMD).  Only MCS faster than the
+ * one-stream top rate are used, so the table falls monotonically.  d99 had
+ * 2 (MCS 9, 8): one step below MCS 8 halved the PHY rate. */
+#ifndef IWM_LQ_MIMO_MAX
+#define IWM_LQ_MIMO_MAX        5U
+#endif
+#define IWM_STA_CMD_BA_NOTIF   0xc5U
+#ifndef IWM_LQ_HT_MAX
+#define IWM_LQ_HT_MAX          13U
+#endif
+/* Build the association's rate table from the association response elements
+ * (supported rates 1/50, HT capabilities 45): HT MIMO2 and SISO MCS from the
+ * top down when ht_allowed and the AP has HT, then the AP's OFDM/CCK rates
+ * from the top down, padded with rate_base.  Returns the number of entries
+ * before padding, or a negative IWM error. */
+int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
+                             unsigned n, int ht_allowed);
 /* Send the LQ command again with another initial rate (0: the replayed
  * table).  Associated stations only; the rate stays in rate_base. */
 int iwm_sta_set_lq_rate(struct iwm_sta *sta, uint32_t rate_base);
+/* Start the firmware half of an RX block-ack agreement without waiting for a
+ * response (safe from the RX callback).  The command is ADD_STA mode MODIFY,
+ * modify_mask ADD_BA_TID, with the TID, SSN and receive window Linux sent.
+ * iwm_sta_rx_ba_result() returns IWM_EBUSY until the response arrives, then
+ * consumes it and returns IWM_OK or the recorded error. */
+int iwm_sta_rx_ba_start(struct iwm_sta *sta, uint8_t tid, uint16_t ssn,
+                        uint16_t window);
+int iwm_sta_rx_ba_result(struct iwm_sta *sta, uint8_t *tid,
+                         uint32_t *status);
+/* Enable transmit aggregation for a negotiated TID.  The data queue is already
+ * configured as an aggregation queue; this ADD_STA modify clears that TID in
+ * tid_disable_tx and republishes the queue mask, matching the Linux capture. */
+int iwm_sta_tx_ba_start(struct iwm_sta *sta, uint8_t tid);
+int iwm_sta_tx_ba_result(struct iwm_sta *sta, uint8_t *tid,
+                          uint32_t *status);
+/* Apply a rate decision accumulated from TX responses.  Call outside the RX
+ * notification callback, before a later data transmit.  Returns IWM_OK when
+ * no change is pending or an LQ update was sent. */
+int iwm_sta_rate_adapt_poll(struct iwm_sta *sta);
+/* d100: nominal PHY rate of a rate_n_flags word in kbit/s (legacy, HT,
+ * VHT; width, NSS, short GI); 0 if it cannot be decoded. */
+uint32_t iwm_rate_kbps(uint32_t rate_n_flags);
 /* The management TX command for a frame whose first byte is fc0: the replayed
  * template with the PM timeout and, when rate_base is set, the rate. */
 void iwm_sta_mgmt_txcmd_build(const struct iwm_sta *sta, uint8_t fc0,

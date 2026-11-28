@@ -65,4 +65,32 @@ WPA_SSID="Link_to_Nowhere" WPA_PSK="Splish_Splash123##" ./iwl-capture.sh capture
 sudo CMD_OFFSETS="40 36 44" \
 OPEN_SSID="LWGuest" OPEN_FREQ=5180 ./iwl-capture.sh capture out-open5
 
-systemctl start NetworkManager.service
+export NAS=192.168.4.82
+export SSHO="-i /home/abwillis/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+NAS_UP_CMD='cat "$NAS_SRC" | ssh '"$SSHO"' abwillis@'"$NAS"' "cat > /volume1/test/ba-test.bin"'
+NAS_DOWN_CMD='ssh '"$SSHO"' abwillis@'"$NAS"' "cat /volume1/test/ba-test.bin"'
+
+printf 'username=abwillis\npassword=New4you2!\n' > ~/.smbcred; chmod 600 ~/.smbcred
+NAS_UP_CMD='smbclient //'"$NAS"'/abwillis -A /home/abwillis/.smbcred -c "put $NAS_SRC ba-test.bin"'
+NAS_DOWN_CMD='smbclient //'"$NAS"'/abwillis -A /home/abwillis/.smbcred -c "get ba-test.bin -"'
+
+export NAS=192.168.4.82
+NAS_UP_CMD='curl -k -sS -T "$NAS_SRC" -u abwillis:New4you2! https://'"$NAS"':474/ba-test.bin'
+NAS_DOWN_CMD='curl -k -sS -u abwillis:New4you2! https://'"$NAS"':474/ba-test.bin'
+
+sudo CMD_OFFSETS="40 36 44" \
+  WPA_SSID="fradypondfarms" WPA_PSK="Red_Rover_Red_Rover_Grover_Right_Over1!" WPA_BSSID=80:af:9f:80:f1:87 \
+  NAS_HOST=$NAS NAS_UP_CMD="$NAS_UP_CMD" NAS_DOWN_CMD="$NAS_DOWN_CMD" \
+  IPERF_MODES=nasup NAS_FILE_MB=3072 PCAP=0 \
+  BUF_KB=1048576 RXD=0 RXFRAME=0 TX_FRAME_CHUNKS=1 \
+  ./iwl-capture.sh capture ./iwlcap-L1
+
+sudo CMD_OFFSETS="40 36 44" \
+  WPA_SSID="fradypondfarms" WPA_PSK="Red_Rover_Red_Rover_Grover_Right_Over1!" WPA_BSSID=80:af:9f:80:f1:87 \
+  NAS_HOST=$NAS NAS_UP_CMD="$NAS_UP_CMD" NAS_DOWN_CMD="$NAS_DOWN_CMD" \
+  IPERF_MODES=nasdown PCAP=0 \
+  BUF_KB=1048576 RXD=1 RXFRAME=0 TX_FRAME_CHUNKS=1 \
+  ./iwl-capture.sh capture ./iwlcap-L3
+
+
+sudo systemctl start NetworkManager.service

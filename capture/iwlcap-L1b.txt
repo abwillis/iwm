@@ -1,0 +1,267 @@
+D=./iwlcap-L1b
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> sed -n '/^offset (ssn/,$p' $D/iwl-ba-notif-summary.txt
+offset (ssn - sn - span and ssn - sn - txed, mod 256): value counts per mark
+  ba_nasup_wlp0s20f3 ssn-sn-span=0: 16437
+  ba_nasup_wlp0s20f3 ssn-sn-span=1: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=10: 2
+  ba_nasup_wlp0s20f3 ssn-sn-span=11: 1
+  ba_nasup_wlp0s20f3 ssn-sn-span=14: 2
+  ba_nasup_wlp0s20f3 ssn-sn-span=16: 1
+  ba_nasup_wlp0s20f3 ssn-sn-span=192: 9
+  ba_nasup_wlp0s20f3 ssn-sn-span=193: 8
+  ba_nasup_wlp0s20f3 ssn-sn-span=194: 3
+  ba_nasup_wlp0s20f3 ssn-sn-span=195: 7
+  ba_nasup_wlp0s20f3 ssn-sn-span=196: 4
+  ba_nasup_wlp0s20f3 ssn-sn-span=197: 5
+  ba_nasup_wlp0s20f3 ssn-sn-span=198: 10
+  ba_nasup_wlp0s20f3 ssn-sn-span=199: 6
+  ba_nasup_wlp0s20f3 ssn-sn-span=2: 7
+  ba_nasup_wlp0s20f3 ssn-sn-span=200: 2
+  ba_nasup_wlp0s20f3 ssn-sn-span=201: 2
+  ba_nasup_wlp0s20f3 ssn-sn-span=202: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=203: 7
+  ba_nasup_wlp0s20f3 ssn-sn-span=204: 5
+  ba_nasup_wlp0s20f3 ssn-sn-span=205: 2
+  ba_nasup_wlp0s20f3 ssn-sn-span=206: 9
+  ba_nasup_wlp0s20f3 ssn-sn-span=207: 7
+  ba_nasup_wlp0s20f3 ssn-sn-span=208: 9
+  ba_nasup_wlp0s20f3 ssn-sn-span=209: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=210: 6
+  ba_nasup_wlp0s20f3 ssn-sn-span=211: 3
+  ba_nasup_wlp0s20f3 ssn-sn-span=212: 5
+  ba_nasup_wlp0s20f3 ssn-sn-span=213: 6
+  ba_nasup_wlp0s20f3 ssn-sn-span=214: 7
+  ba_nasup_wlp0s20f3 ssn-sn-span=215: 14
+  ba_nasup_wlp0s20f3 ssn-sn-span=216: 7
+  ba_nasup_wlp0s20f3 ssn-sn-span=217: 6
+  ba_nasup_wlp0s20f3 ssn-sn-span=218: 9
+  ba_nasup_wlp0s20f3 ssn-sn-span=219: 9
+  ba_nasup_wlp0s20f3 ssn-sn-span=220: 8
+  ba_nasup_wlp0s20f3 ssn-sn-span=221: 10
+  ba_nasup_wlp0s20f3 ssn-sn-span=222: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=223: 16
+  ba_nasup_wlp0s20f3 ssn-sn-span=224: 8
+  ba_nasup_wlp0s20f3 ssn-sn-span=225: 9
+  ba_nasup_wlp0s20f3 ssn-sn-span=226: 13
+  ba_nasup_wlp0s20f3 ssn-sn-span=227: 14
+  ba_nasup_wlp0s20f3 ssn-sn-span=228: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=229: 18
+  ba_nasup_wlp0s20f3 ssn-sn-span=230: 10
+  ba_nasup_wlp0s20f3 ssn-sn-span=231: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=232: 8
+  ba_nasup_wlp0s20f3 ssn-sn-span=233: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=234: 15
+  ba_nasup_wlp0s20f3 ssn-sn-span=235: 13
+  ba_nasup_wlp0s20f3 ssn-sn-span=236: 10
+  ba_nasup_wlp0s20f3 ssn-sn-span=237: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=238: 8
+  ba_nasup_wlp0s20f3 ssn-sn-span=239: 23
+  ba_nasup_wlp0s20f3 ssn-sn-span=240: 14
+  ba_nasup_wlp0s20f3 ssn-sn-span=241: 11
+  ba_nasup_wlp0s20f3 ssn-sn-span=242: 16
+  ba_nasup_wlp0s20f3 ssn-sn-span=243: 22
+  ba_nasup_wlp0s20f3 ssn-sn-span=244: 13
+  ba_nasup_wlp0s20f3 ssn-sn-span=245: 28
+  ba_nasup_wlp0s20f3 ssn-sn-span=246: 15
+  ba_nasup_wlp0s20f3 ssn-sn-span=247: 17
+  ba_nasup_wlp0s20f3 ssn-sn-span=248: 21
+  ba_nasup_wlp0s20f3 ssn-sn-span=249: 13
+  ba_nasup_wlp0s20f3 ssn-sn-span=250: 25
+  ba_nasup_wlp0s20f3 ssn-sn-span=251: 22
+  ba_nasup_wlp0s20f3 ssn-sn-span=252: 27
+  ba_nasup_wlp0s20f3 ssn-sn-span=253: 26
+  ba_nasup_wlp0s20f3 ssn-sn-span=254: 21
+  ba_nasup_wlp0s20f3 ssn-sn-span=27: 1
+  ba_nasup_wlp0s20f3 ssn-sn-span=28: 1
+  ba_nasup_wlp0s20f3 ssn-sn-span=3: 3
+  ba_nasup_wlp0s20f3 ssn-sn-span=36: 1
+  ba_nasup_wlp0s20f3 ssn-sn-span=4: 3
+  ba_nasup_wlp0s20f3 ssn-sn-span=5: 3
+  ba_nasup_wlp0s20f3 ssn-sn-span=6: 2
+  ba_nasup_wlp0s20f3 ssn-sn-span=7: 3
+  ba_nasup_wlp0s20f3 ssn-sn-span=8: 1
+  ba_nasup_wlp0s20f3 ssn-sn-span=9: 2
+  ba_nasup_wlp0s20f3 ssn-sn-txed=0: 16051
+  ba_nasup_wlp0s20f3 ssn-sn-txed=1: 24
+  ba_nasup_wlp0s20f3 ssn-sn-txed=10: 13
+  ba_nasup_wlp0s20f3 ssn-sn-txed=11: 9
+  ba_nasup_wlp0s20f3 ssn-sn-txed=12: 13
+  ba_nasup_wlp0s20f3 ssn-sn-txed=13: 15
+  ba_nasup_wlp0s20f3 ssn-sn-txed=14: 12
+  ba_nasup_wlp0s20f3 ssn-sn-txed=15: 13
+  ba_nasup_wlp0s20f3 ssn-sn-txed=16: 11
+  ba_nasup_wlp0s20f3 ssn-sn-txed=17: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=18: 13
+  ba_nasup_wlp0s20f3 ssn-sn-txed=189: 1
+  ba_nasup_wlp0s20f3 ssn-sn-txed=19: 9
+  ba_nasup_wlp0s20f3 ssn-sn-txed=190: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=191: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=192: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=193: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=194: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=195: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=196: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=197: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=198: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=2: 21
+  ba_nasup_wlp0s20f3 ssn-sn-txed=20: 14
+  ba_nasup_wlp0s20f3 ssn-sn-txed=200: 2
+  ba_nasup_wlp0s20f3 ssn-sn-txed=201: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=202: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=203: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=204: 9
+  ba_nasup_wlp0s20f3 ssn-sn-txed=205: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=206: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=207: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=208: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=209: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=21: 9
+  ba_nasup_wlp0s20f3 ssn-sn-txed=210: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=211: 2
+  ba_nasup_wlp0s20f3 ssn-sn-txed=212: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=213: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=214: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=215: 9
+  ba_nasup_wlp0s20f3 ssn-sn-txed=216: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=217: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=218: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=219: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=22: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=220: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=221: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=222: 11
+  ba_nasup_wlp0s20f3 ssn-sn-txed=223: 12
+  ba_nasup_wlp0s20f3 ssn-sn-txed=224: 11
+  ba_nasup_wlp0s20f3 ssn-sn-txed=225: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=226: 12
+  ba_nasup_wlp0s20f3 ssn-sn-txed=227: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=228: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=229: 12
+  ba_nasup_wlp0s20f3 ssn-sn-txed=23: 9
+  ba_nasup_wlp0s20f3 ssn-sn-txed=230: 15
+  ba_nasup_wlp0s20f3 ssn-sn-txed=231: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=232: 10
+  ba_nasup_wlp0s20f3 ssn-sn-txed=233: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=234: 13
+  ba_nasup_wlp0s20f3 ssn-sn-txed=235: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=236: 16
+  ba_nasup_wlp0s20f3 ssn-sn-txed=237: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=238: 15
+  ba_nasup_wlp0s20f3 ssn-sn-txed=239: 11
+  ba_nasup_wlp0s20f3 ssn-sn-txed=24: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=240: 13
+  ba_nasup_wlp0s20f3 ssn-sn-txed=241: 13
+  ba_nasup_wlp0s20f3 ssn-sn-txed=242: 14
+  ba_nasup_wlp0s20f3 ssn-sn-txed=243: 20
+  ba_nasup_wlp0s20f3 ssn-sn-txed=244: 19
+  ba_nasup_wlp0s20f3 ssn-sn-txed=245: 19
+  ba_nasup_wlp0s20f3 ssn-sn-txed=246: 14
+  ba_nasup_wlp0s20f3 ssn-sn-txed=247: 15
+  ba_nasup_wlp0s20f3 ssn-sn-txed=248: 17
+  ba_nasup_wlp0s20f3 ssn-sn-txed=249: 14
+  ba_nasup_wlp0s20f3 ssn-sn-txed=25: 9
+  ba_nasup_wlp0s20f3 ssn-sn-txed=250: 21
+  ba_nasup_wlp0s20f3 ssn-sn-txed=251: 17
+  ba_nasup_wlp0s20f3 ssn-sn-txed=252: 20
+  ba_nasup_wlp0s20f3 ssn-sn-txed=253: 22
+  ba_nasup_wlp0s20f3 ssn-sn-txed=254: 19
+  ba_nasup_wlp0s20f3 ssn-sn-txed=255: 21
+  ba_nasup_wlp0s20f3 ssn-sn-txed=26: 10
+  ba_nasup_wlp0s20f3 ssn-sn-txed=27: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=28: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=29: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=3: 14
+  ba_nasup_wlp0s20f3 ssn-sn-txed=30: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=31: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=32: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=33: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=34: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=35: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=36: 5
+  ba_nasup_wlp0s20f3 ssn-sn-txed=37: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=38: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=39: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=4: 24
+  ba_nasup_wlp0s20f3 ssn-sn-txed=40: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=41: 2
+  ba_nasup_wlp0s20f3 ssn-sn-txed=42: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=43: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=44: 6
+  ba_nasup_wlp0s20f3 ssn-sn-txed=45: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=46: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=47: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=48: 7
+  ba_nasup_wlp0s20f3 ssn-sn-txed=49: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=5: 16
+  ba_nasup_wlp0s20f3 ssn-sn-txed=51: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=52: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=53: 1
+  ba_nasup_wlp0s20f3 ssn-sn-txed=54: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=55: 2
+  ba_nasup_wlp0s20f3 ssn-sn-txed=56: 4
+  ba_nasup_wlp0s20f3 ssn-sn-txed=57: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=58: 2
+  ba_nasup_wlp0s20f3 ssn-sn-txed=59: 1
+  ba_nasup_wlp0s20f3 ssn-sn-txed=6: 18
+  ba_nasup_wlp0s20f3 ssn-sn-txed=60: 3
+  ba_nasup_wlp0s20f3 ssn-sn-txed=61: 2
+  ba_nasup_wlp0s20f3 ssn-sn-txed=7: 26
+  ba_nasup_wlp0s20f3 ssn-sn-txed=8: 8
+  ba_nasup_wlp0s20f3 ssn-sn-txed=9: 24
+  wpa_ping_wlp0s20f3 ssn-sn-span=0: 35
+  wpa_ping_wlp0s20f3 ssn-sn-txed=0: 34
+  wpa_ping_wlp0s20f3 ssn-sn-txed=253: 1
+first changes of each offset, up to 8 per mark (line = row in iwl-ba-notif.txt, notif = record in iwl-notif.txt)
+  ba_nasup_wlp0s20f3: line 37 notif 90 ts 17831.405205: ssn-sn-span start -> 0 (sn 393 ssn 395 txed 2 done 2 span 2)
+  ba_nasup_wlp0s20f3: line 46 notif 99 ts 17831.414240: ssn-sn-span 0 -> 251 (sn 426 ssn 423 txed 2 done 2 span 2)
+  ba_nasup_wlp0s20f3: line 47 notif 100 ts 17831.415048: ssn-sn-span 251 -> 0 (sn 423 ssn 430 txed 5 done 5 span 7)
+  ba_nasup_wlp0s20f3: line 136 notif 189 ts 17831.505320: ssn-sn-span 0 -> 233 (sn 1166 ssn 1165 txed 23 done 21 span 22)
+  ba_nasup_wlp0s20f3: line 137 notif 190 ts 17831.505688: ssn-sn-span 233 -> 10 (sn 1165 ssn 1188 txed 2 done 2 span 13)
+  ba_nasup_wlp0s20f3: line 138 notif 191 ts 17831.506916: ssn-sn-span 10 -> 0 (sn 1188 ssn 1193 txed 5 done 5 span 5)
+  ba_nasup_wlp0s20f3: line 144 notif 197 ts 17831.513853: ssn-sn-span 0 -> 253 (sn 1268 ssn 1269 txed 4 done 2 span 4)
+  ba_nasup_wlp0s20f3: line 145 notif 198 ts 17831.514746: ssn-sn-span 253 -> 0 (sn 1269 ssn 1291 txed 21 done 21 span 22)
+  ba_nasup_wlp0s20f3: line 37 notif 90 ts 17831.405205: ssn-sn-txed start -> 0 (sn 393 ssn 395 txed 2 done 2 span 2)
+  ba_nasup_wlp0s20f3: line 43 notif 96 ts 17831.411662: ssn-sn-txed 0 -> 254 (sn 415 ssn 415 txed 2 done 0 span 0)
+  ba_nasup_wlp0s20f3: line 44 notif 97 ts 17831.412162: ssn-sn-txed 254 -> 0 (sn 415 ssn 417 txed 2 done 2 span 2)
+  ba_nasup_wlp0s20f3: line 45 notif 98 ts 17831.413601: ssn-sn-txed 0 -> 253 (sn 417 ssn 423 txed 9 done 6 span 6)
+  ba_nasup_wlp0s20f3: line 46 notif 99 ts 17831.414240: ssn-sn-txed 253 -> 251 (sn 426 ssn 423 txed 2 done 2 span 2)
+  ba_nasup_wlp0s20f3: line 47 notif 100 ts 17831.415048: ssn-sn-txed 251 -> 2 (sn 423 ssn 430 txed 5 done 5 span 7)
+  ba_nasup_wlp0s20f3: line 48 notif 101 ts 17831.415086: ssn-sn-txed 2 -> 0 (sn 430 ssn 433 txed 3 done 3 span 3)
+  ba_nasup_wlp0s20f3: line 131 notif 184 ts 17831.501690: ssn-sn-txed 0 -> 253 (sn 1122 ssn 1142 txed 23 done 20 span 20)
+  wpa_ping_wlp0s20f3: line 2 notif 30 ts 17813.256054: ssn-sn-span start -> 0 (sn 71 ssn 73 txed 2 done 2 span 2)
+  wpa_ping_wlp0s20f3: line 2 notif 30 ts 17813.256054: ssn-sn-txed start -> 0 (sn 71 ssn 73 txed 2 done 2 span 2)
+  wpa_ping_wlp0s20f3: line 19 notif 49 ts 17815.346266: ssn-sn-txed 0 -> 253 (sn 221 ssn 221 txed 3 done 0 span 0)
+  wpa_ping_wlp0s20f3: line 20 notif 50 ts 17815.346583: ssn-sn-txed 253 -> 0 (sn 221 ssn 228 txed 7 done 7 span 7)
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> N=12345; R=2345; T=15210.123456
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> sed -n "$((N-3)),$((N+12))p" $D/iwl-ba-notif.txt
+17856.044288 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3080 bitmap=0x00000000000007ff txq=10 ssn=3091 txed=11 done=11 span=11
+17856.047603 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3091 bitmap=0x0fffffffffffffff txq=10 ssn=3151 txed=60 done=60 span=60
+17856.049753 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3151 bitmap=0x007fffffffffffff txq=10 ssn=3206 txed=55 done=55 span=55
+17856.052498 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3206 bitmap=0x000000000001ffff txq=10 ssn=3223 txed=17 done=17 span=17
+17856.054350 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3223 bitmap=0x00ffffffffffffff txq=10 ssn=3279 txed=56 done=56 span=56
+17856.056546 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3279 bitmap=0x00001fffffffffff txq=10 ssn=3324 txed=45 done=45 span=45
+17856.057625 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3324 bitmap=0x0000000000000007 txq=10 ssn=3327 txed=3 done=3 span=3
+17856.058610 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3327 bitmap=0x000000000001ffff txq=10 ssn=3344 txed=17 done=17 span=17
+17856.058739 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3344 bitmap=0x000000000000001f txq=10 ssn=3349 txed=5 done=5 span=5
+17856.061133 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3349 bitmap=0x000000000001ffff txq=10 ssn=3366 txed=17 done=17 span=17
+17856.063362 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3366 bitmap=0x00001fffffffffff txq=10 ssn=3411 txed=45 done=45 span=45
+17856.066276 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3411 bitmap=0x7fffffffffffffff txq=10 ssn=3474 txed=63 done=63 span=63
+17856.066456 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3474 bitmap=0x000000000000001f txq=10 ssn=3479 txed=5 done=5 span=5
+17856.067992 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3480 bitmap=0x00000000000001ff txq=10 ssn=3489 txed=9 done=9 span=9
+17856.070749 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3489 bitmap=0x000000000000000f txq=10 ssn=3493 txed=4 done=4 span=4
+17856.070773 ba_nasup_wlp0s20f3 sta=0 tid=0 sn=3493 bitmap=0x0000000000007fff txq=10 ssn=3508 txed=15 done=15 span=15
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> grep -m1 "^notif $R " $D/iwl-notif.txt
+notif 2345 ts 17835.438837 mark ba_nasup_wlp0s20f3 cmd 0xc5 grp 0x00 seq 0xa100 len 28 captured 128 bytes 80af9f80f187000000000099ffffffffffffff7f0a00cf093f3f0000
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> awk -v t=$T '$1=="tx" && $4>t-0.05 && $4<t+0.05' $D/iwl-tx.txt | head -40
+abwillis@localhost:/mnt/JFS-Shared/code/iwm/capture> grep ' mark=ba_nasup' $D/iwl-tx.txt | grep -o 'skblen=[0-9]*' | sort | uniq -c | sort -rn | head
+ 399252 skblen=7334
+ 182321 skblen=1542
+   3689 skblen=2990
+   3519 skblen=4438
+   3497 skblen=5886
+    286 skblen=4398
+    154 skblen=1582
+    132 skblen=6742
+    130 skblen=134
+    115 skblen=1974
+

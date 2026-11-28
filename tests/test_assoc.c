@@ -11,6 +11,11 @@ static const uint8_t AP1[6]  = { 0xf0, 0x1d, 0x2d, 0x92, 0x32, 0xe5 };
 static const uint8_t AP2[6]  = { 0x1c, 0xd1, 0xe0, 0x7a, 0x35, 0x4a };
 static const uint8_t OTHER[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 
+static uint16_t get16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
 struct mock {
     int prepare_rc;
     int tx_rc;
@@ -340,6 +345,32 @@ int main(void)
          * 7935 (bit 11) and DSSS/CCK in 40 MHz (bit 12) are all clear */
         assert((iwm_get_le16(as.frame + plain + 2) & 0x1842U) == 0);
 #endif
+        /* A 5 GHz VHT BSS gets the exact 9560 VHT capabilities element after
+         * HT/extended capabilities and before WMM. */
+        {
+            static const uint8_t vht[IWM_ASSOC_VHT_BLOCK] = {
+                191, 12, 0xf6, 0x71, 0x90, 0x03, 0xfa, 0xff, 0x00, 0x00,
+                0xfa, 0xff, 0x00, 0x20
+            };
+            uint16_t vp;
+            hb.network_type = IWM_NETWORK_TYPE_OFDM5;
+            hb.vht = 1;
+            setup(&a, &as, &m);
+            assert(iwm_assoc_start(&as, &hb, (const uint8_t *)"lab", 3, 0) ==
+                   IWM_OK);
+            vp = iwm_assoc_build_assoc_req(&as);
+            setup(&a, &as, &m);
+            as.ht = 1;
+            assert(iwm_assoc_start(&as, &hb, (const uint8_t *)"lab", 3, 0) ==
+                   IWM_OK);
+            l = iwm_assoc_build_assoc_req(&as);
+            assert(l == vp + IWM_ASSOC_HT_BLOCK + IWM_ASSOC_VHT_BLOCK &&
+                   memcmp(as.frame + vp - 9U, ht20, IWM_ASSOC_HT_BLOCK) == 0 &&
+                   memcmp(as.frame + vp - 9U + IWM_ASSOC_HT_BLOCK, vht,
+                          IWM_ASSOC_VHT_BLOCK) == 0);
+            hb.network_type = IWM_NETWORK_TYPE_OFDM24;
+            hb.vht = 0;
+        }
         /* the AP has no HT element, or a short one: not announced */
         hb.ies[12] = 61;
         setup(&a, &as, &m);
@@ -387,11 +418,11 @@ int main(void)
         assert(iwm_assoc_build_assoc_req(&as) == plain + 9U);
     }
 
-    /* ---- ADDBA Request from the AP is declined with a Block Ack action frame
-     * (the d26 Linux capture shows the accepting response 24 ms after the
-     * association request: 03 01 <dialog> 00 00 <params> <timeout>). */
+    /* ---- ADDBA Request: decode it and build the accepting response Linux
+     * sent before the OS layer enables the firmware and host reorder state. */
     {
         static uint8_t req[40], rsp[48];
+        struct iwm_addba ba;
         uint16_t l, fl;
         uint8_t f0;
         setup(&a, &as, &m);
@@ -406,7 +437,8 @@ int main(void)
         req[27] = 0x03; req[28] = 0x10;               /* TID 0, 64 buffers */
         req[29] = 0x34; req[30] = 0x12;               /* timeout */
         req[31] = 0xc0; req[32] = 0x04;               /* starting sequence */
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
         len = mk(f, IWM_FC0_AUTH, OWN, AP1, 0, 2, 0);
         iwm_assoc_rx(&as, f, (uint16_t)len, 1);
         len = mk(f, IWM_FC0_ASSOC_RESP, OWN, AP1, 1, 0, 0xc001);
@@ -414,35 +446,98 @@ int main(void)
         assert(as.state == IWM_AS_UP);
         fl = as.frame_len;
         f0 = as.frame[0];
-        l = iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp));
+        l = iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                           sizeof(rsp), &ba);
         assert(as.frame_len == fl && as.frame[0] == f0);   /* as->frame untouched */
         assert(l == 33);
         assert(rsp[0] == 0xd0 && rsp[1] == 0 && rsp[2] == 0 && rsp[3] == 0);
         assert(memcmp(rsp + 4, AP1, 6) == 0 && memcmp(rsp + 10, OWN, 6) == 0 &&
                memcmp(rsp + 16, AP1, 6) == 0);
         assert(rsp[24] == 3 && rsp[25] == 1 && rsp[26] == 0xaa);
-        assert(rsp[27] == 37 && rsp[28] == 0);        /* request declined */
+        assert(rsp[27] == 0 && rsp[28] == 0);         /* request accepted */
         assert(rsp[29] == 0x03 && rsp[30] == 0x10 && rsp[31] == 0x34 &&
                rsp[32] == 0x12);
+        assert(ba.dialog == 0xaa && ba.amsdu && ba.immediate && ba.tid == 0 &&
+               ba.window == 64 && ba.timeout == 0x1234 && ba.ssn == 0x4c);
+        assert(iwm_assoc_build_addba_response(&as, req, 33,
+                   IWM_80211_STATUS_REQUEST_DECLINED, rsp, sizeof(rsp), &ba) ==
+               33 && rsp[27] == IWM_80211_STATUS_REQUEST_DECLINED);
+        /* d88 transmit BA: request TID 0, immediate BA, A-MSDU and a 64-frame
+         * window, then validate the AP's response. */
+        l = iwm_assoc_build_addba_request(&as, 0, 7, 0x321, 64, 1, rsp,
+                                          sizeof(rsp));
+        assert(l == 33 && rsp[0] == IWM_FC0_ACTION && rsp[24] == 3 &&
+               rsp[25] == IWM_80211_BA_ADDBA_REQ && rsp[26] == 7 &&
+               (get16(rsp + 27) & 3U) == 3U &&
+               ((get16(rsp + 27) >> 6) & 0x3ffU) == 64U &&
+               get16(rsp + 31) == 0x3210U);
+        memset(req, 0, sizeof(req));
+        req[0] = IWM_FC0_ACTION;
+        memcpy(req + 4, OWN, 6);
+        memcpy(req + 10, AP1, 6);
+        memcpy(req + 16, AP1, 6);
+        req[24] = IWM_80211_CAT_BLOCK_ACK;
+        req[25] = IWM_80211_BA_ADDBA_RESP;
+        req[26] = 7;
+        req[27] = 0; req[28] = 0;
+        req[29] = 0x03; req[30] = 0x10;
+        req[31] = 0x34; req[32] = 0x12;
+        {
+            uint16_t status = 99, window = 0, timeout = 0;
+            assert(iwm_assoc_parse_addba_response(&as, req, 33, 7, 0,
+                       &status, &window, &timeout) == IWM_OK && status == 0 &&
+                   window == 64 && timeout == 0x1234);
+            req[26] = 8;
+            assert(iwm_assoc_parse_addba_response(&as, req, 33, 7, 0,
+                       &status, &window, &timeout) == IWM_ENODEV);
+            req[26] = 7; req[29] = 0x07;             /* wrong TID */
+            assert(iwm_assoc_parse_addba_response(&as, req, 33, 7, 0,
+                       &status, &window, &timeout) == IWM_EFORMAT);
+            req[27] = IWM_80211_STATUS_REQUEST_DECLINED;
+            req[28] = 0; req[29] = 0; req[30] = 0;    /* rejection may omit params */
+            assert(iwm_assoc_parse_addba_response(&as, req, 33, 7, 0,
+                       &status, &window, &timeout) == IWM_OK &&
+                   status == IWM_80211_STATUS_REQUEST_DECLINED);
+        }
+        /* Restore the receive-side request for the negative cases below. */
+        memset(req, 0, sizeof(req));
+        req[0] = 0xd0;
+        memcpy(req + 4, OWN, 6);
+        memcpy(req + 10, AP1, 6);
+        memcpy(req + 16, AP1, 6);
+        req[24] = 3; req[25] = 0; req[26] = 0xaa;
+        req[27] = 0x03; req[28] = 0x10;
+        req[29] = 0x34; req[30] = 0x12;
+        req[31] = 0xc0; req[32] = 0x04;
         /* Not an ADDBA request from our BSS to this station. */
         req[25] = 1;                                  /* ADDBA Response */
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
         req[25] = 0; req[24] = 4;                     /* other category */
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
         req[24] = 3; req[0] = 0xe0;                   /* action no ack */
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
         req[0] = 0xd0; req[1] = IWM_FC1_PROTECTED;
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
         req[1] = 0; req[4] ^= 1;                      /* not addressed to us */
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
         req[4] ^= 1; req[10] ^= 1;                    /* not from our BSS */
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
         req[10] ^= 1;
-        assert(iwm_assoc_build_addba_decline(&as, req, 32, rsp, sizeof(rsp)) == 0);
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, 32) == 0);
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 33);
+        assert(iwm_assoc_build_addba_response(&as, req, 32, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp, 32,
+                                              &ba) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 33);
         iwm_assoc_stop(&as);                          /* no longer UP */
-        assert(iwm_assoc_build_addba_decline(&as, req, 33, rsp, sizeof(rsp)) == 0);
+        assert(iwm_assoc_build_addba_response(&as, req, 33, 0, rsp,
+                                              sizeof(rsp), &ba) == 0);
     }
 
     /* ---- Full exchange. */

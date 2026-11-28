@@ -253,6 +253,17 @@ static int g_task_time;
 static ULONG g_wait_us;          /* delay accumulated since the last yield */
 static ULONG g_ioctl_wait_us;    /* delay within the current IOCTL */
 static ULONG g_yields;
+/* d100: IOCTLs run one at a time (iwm_d32_ioctl()).  An IOCTL that waits
+ * yields (above), and the request it is serving lives in a static block, so
+ * a second process's IOCTL entering during the yield overwrote it, and on
+ * leaving cleared g_task_time under the first.  All eight d98/d99 logs
+ * show it: "oidtr get oid 00010114 len 4 ... v0 0000000e" right after the
+ * association - the media-status GET's OID and length with the first dword
+ * of the SET OID_802_11_SSID buffer (SSID length 14) that ran the
+ * association. */
+static int g_ioctl_busy;
+static ULONG g_ioctl_queued;     /* IOCTLs that had to wait for another */
+static ULONG g_ioctl_queue_yields;
 
 static void d_delay(void *c, uint32_t us)
 {
@@ -351,6 +362,42 @@ static struct iwm_ndis_context g_ndis;
  * allocated at the start of iwm_d32_fw_attach().  Nothing in this block may
  * be passed to FlatToFar16().  The old names stay as macros, so the rest of
  * the file is unchanged.  The block is zeroed when allocated, like BSS. */
+/* d93: block-ack capture (O1-O4 of the BA test plan).  From association to
+ * disconnect: a count of every firmware packet by group and command, and the
+ * raw payload of the first IWM_BA_KEEP BA notifications (0xc5) and of the
+ * first IWM_BA_KEEP TX responses on the data queue with frame_count > 1,
+ * each with the data queue's write/read index and the last QoS sequence at
+ * that moment.  Printed at disconnect ("iwm: ba ...").  Kept in the
+ * allocated block, not in DGROUP.  -dIWM_BADIAG=0 removes it. */
+#ifndef IWM_BADIAG
+#define IWM_BADIAG 1
+#endif
+#define IWM_BA_KEEP   16U
+#define IWM_BA_BYTES  80U
+#define IWM_BA_GROUPS 4U
+#define IWM_BA_CMD_NOTIF 0xc5U
+struct iwm_ba_rec {
+    uint8_t cmd;
+    uint8_t group;
+    uint16_t seq;
+    uint16_t len;
+    uint16_t qwr;             /* data queue write index when received */
+    uint16_t qrd;             /* data queue read index when received */
+    uint16_t qos_seq;         /* last 802.11 sequence number used on data */
+    uint8_t b[IWM_BA_BYTES];
+};
+struct iwm_badiag {
+    uint16_t hist[IWM_BA_GROUPS][256];
+    ULONG other_groups;
+    uint16_t n_ba;
+    uint16_t n_agg;
+    ULONG ba_total;
+    ULONG agg_total;
+    struct iwm_ba_rec ba[IWM_BA_KEEP];
+    struct iwm_ba_rec agg[IWM_BA_KEEP];
+    uint8_t on;
+};
+
 struct iwm_fwbig {
     struct iwm_scan_cache scan;
     struct iwm_tx_transport tx;
@@ -358,6 +405,10 @@ struct iwm_fwbig {
     struct iwm_rt_fw rt;
     struct iwm_assoc assoc;
     struct iwm_sta sta;
+    struct iwm_data data;
+#if IWM_BADIAG
+    struct iwm_badiag bad;
+#endif
 };
 static struct iwm_fwbig *g_big;
 #define g_scan (g_big->scan)
@@ -366,6 +417,8 @@ static struct iwm_fwbig *g_big;
 #define g_rt   (g_big->rt)
 #define g_as   (g_big->assoc)
 #define g_sta  (g_big->sta)
+#define g_data (g_big->data)
+#define g_bdg  (g_big->bad)
 static int g_attached;
 
 int iwm_d32_fw_attach(void)
@@ -510,8 +563,8 @@ void iwm_d32_irq_notify(unsigned long cause)
  * while it waits), converted to Ethernet II and handed to iwm_ndis_receive().
  * The Drv32 NDIS MAC registered during attach indicates them to the bound
  * protocol; iwm_d32_data_tx() is its transmit entry point. */
-static struct iwm_data g_data;
 static uint8_t g_rx_eth[IWM_DATA_ETH_MAX];
+static struct iwm_dma_block g_reorder_pool;
 static int g_in_isr;
 static ULONG g_isr_drains;
 static int g_deauth_pending;
@@ -528,14 +581,6 @@ struct iwm_rxlog {
 static struct iwm_rxlog g_rxlog[IWM_RXLOG];
 static unsigned g_rxlog_n;
 static ULONG g_dhcp_replies;    /* UDP to port 68 */
-/* d24 probe: two DHCPDISCOVERs with different xid, one asking for a unicast
- * reply (BOOTP flags 0, as Linux dhcpcd does) and one for a broadcast reply.
- * Replies are matched to a probe by xid and by L2 destination. */
-#define IWM_DHCP_PROBES 2U
-static uint32_t g_probe_xid[IWM_DHCP_PROBES];
-static ULONG g_probe_rep[IWM_DHCP_PROBES];      /* replies per probe */
-static ULONG g_probe_rep_bc[IWM_DHCP_PROBES];   /* of those, sent to ff:..:ff */
-static ULONG g_dhcp_stray;                      /* port 68, unknown xid */
 /* Data-queue (4) TX responses.  The d17 log showed only queue-5 responses
  * because the four-entry station log was already full.  Layout read from
  * the logged queue-5 responses (byte_cnt 30/66 at +30, frame control at
@@ -551,8 +596,28 @@ static ULONG g_dq_ok;
 static uint8_t g_dq_last[IWM_DQ_RESP_KEEP];
 static uint32_t g_dq_last_len;
 static ULONG g_addba_req;         /* ADDBA requests from the BSS */
-static ULONG g_addba_ok;          /* declined and queued */
+static ULONG g_addba_ok;          /* accepted and queued */
+static ULONG g_addba_declined;
+static ULONG g_delba;
 static int g_addba_rc;
+static uint8_t g_addba_frame[48];
+static uint16_t g_addba_len;
+static struct iwm_addba g_addba;
+static int g_addba_pending;
+/* d88 transmit block ack: request TID 0 after initial traffic, then enable the
+ * already-aggregate queue only after the AP accepts the agreement. */
+#define IWM_TX_BA_TRIGGER_FRAMES 8UL
+#define IWM_TX_BA_RETRY_FRAMES   64UL
+#define IWM_TX_BA_MAX_TRIES      3U
+static uint8_t g_txba_frame[40];
+static uint8_t g_txba_dialog;
+static uint8_t g_txba_tries;
+static int g_txba_wait;
+static int g_txba_fw_pending;
+static ULONG g_txba_next;
+static ULONG g_txba_req;
+static ULONG g_txba_ok;
+static ULONG g_txba_reject;
 
 /* d27 log: after association the only receive evidence was "rx ok 2" (two
  * IGMP queries) and "notdata 33".  Nothing said whether the AP answered the
@@ -646,6 +711,10 @@ static struct iwm_ownrx g_ownrx[IWM_OWNLOG];
 static unsigned g_ownrx_n;
 static ULONG g_ownrx_more;
 
+#ifndef IWM_DIAG
+#define IWM_DIAG 0
+#endif
+#if IWM_DIAG
 static void rxraw_note(uint8_t cmd, uint8_t group, uint16_t seq,
                        const uint8_t *payload, uint32_t len)
 {
@@ -718,6 +787,7 @@ static void rxraw_note(uint8_t cmd, uint8_t group, uint16_t seq,
         }
     }
 }
+#endif
 
 static void rxdiag_reset(void)
 {
@@ -939,7 +1009,9 @@ static uint16_t g_eapolq_len[IWM_EAPOLQ_N];
 static unsigned g_eapolq_head, g_eapolq_count;
 static uint8_t g_eapol_on;
 #define IWM_DQ_TXLOG 24U
+#if IWM_DIAG
 static unsigned g_dq_txlog;     /* d59: data TX responses logged */
+#endif
 static ULONG g_eapol_q_in, g_eapol_q_out, g_eapol_q_drop, g_eapol_tx_ok,
              g_eapol_tx_err;
 static ULONG g_pkt_filter;      /* OID_GEN_CURRENT_PACKET_FILTER, stored */
@@ -958,35 +1030,11 @@ static void eapolq_put(const uint8_t *eth, uint16_t n)
     ++g_eapol_q_in;
 }
 
-static void data_rx(const uint8_t *payload, uint32_t len)
+static void data_deliver(uint16_t n)
 {
-    uint16_t n = 0;
-    int drc;
-    g_data.rx_pkt_flags = g_rxq.last_flags;
-    drc = iwm_data_rx(&g_data, payload, len, g_rx_eth, sizeof(g_rx_eth), &n);
-    if (drc != IWM_OK) {
-        rxdiag_reject(payload, len, drc);
-        return;
-    }
     if (n >= 50U && g_rx_eth[12] == 0x08 && g_rx_eth[13] == 0x00 &&
-        g_rx_eth[23] == 17 && g_rx_eth[36] == 0 && g_rx_eth[37] == 68) {
-        /* BOOTP xid: Ethernet 14 + IP 20 + UDP 8 + op/htype/hlen/hops 4. */
-        uint32_t xid = ((uint32_t)g_rx_eth[46] << 24) |
-                       ((uint32_t)g_rx_eth[47] << 16) |
-                       ((uint32_t)g_rx_eth[48] << 8) | g_rx_eth[49];
-        unsigned k;
-        ++g_dhcp_replies;
-        for (k = 0; k < IWM_DHCP_PROBES && xid != g_probe_xid[k]; ++k)
-            ;
-        if (k < IWM_DHCP_PROBES) {
-            ++g_probe_rep[k];
-            if ((g_rx_eth[0] & g_rx_eth[1] & g_rx_eth[2] & g_rx_eth[3] &
-                 g_rx_eth[4] & g_rx_eth[5]) == 0xffU)
-                ++g_probe_rep_bc[k];
-        } else {
-            ++g_dhcp_stray;
-        }
-    }
+        g_rx_eth[23] == 17 && g_rx_eth[36] == 0 && g_rx_eth[37] == 68)
+        ++g_dhcp_replies;                 /* UDP to port 68 */
     if (g_rxlog_n < IWM_RXLOG) {
         struct iwm_rxlog *l = &g_rxlog[g_rxlog_n++];
         l->len = n;
@@ -1001,12 +1049,23 @@ static void data_rx(const uint8_t *payload, uint32_t len)
     iwm_ndis_receive(&g_ndis, g_rx_eth, n);
 }
 
+static void data_rx(const uint8_t *payload, uint32_t len)
+{
+    uint16_t n = 0;
+    int drc;
+    g_data.rx_pkt_flags = g_rxq.last_flags;
+    drc = iwm_data_rx(&g_data, payload, len, g_rx_eth, sizeof(g_rx_eth), &n);
+    if (drc == IWM_OK)
+        data_deliver(n);
+    else if (drc != IWM_EBUSY)
+        rxdiag_reject(payload, len, drc);
+    while (iwm_data_reorder_next(&g_data, g_rx_eth, sizeof(g_rx_eth), &n) ==
+           IWM_OK)
+        data_deliver(n);
+}
+
 #ifndef IWM_DIAG
-#define IWM_DIAG 1
-#endif
-#if IWM_DIAG
-static void rxdesc_note(const uint8_t *p, uint32_t len);
-static void dirrate_note(const uint8_t *p, uint32_t len);
+#define IWM_DIAG 0
 #endif
 
 /* Notification hook: station layer (time event, TX responses) and data. */
@@ -1022,6 +1081,7 @@ static void dirrate_note(const uint8_t *p, uint32_t len);
 #ifndef IWM_RXAFTER_N
 #define IWM_RXAFTER_N 60U
 #endif
+#if IWM_DIAG
 static unsigned g_rxafter_n;
 static ULONG g_rxafter_more;
 
@@ -1120,12 +1180,158 @@ static void rxafter_note(const uint8_t *payload, uint32_t len)
             body[6], body[7], body[8], body[9], body[10], body[11], body[12],
             body[13], body[14], body[15], (ULONG)g_dq_seen);
 }
+#endif
+
+#if IWM_BADIAG
+static char *put_dec(char *o, long v);
+static char *put_hex(char *o, unsigned long v, unsigned digits);
+
+static void ba_keep(struct iwm_ba_rec *r, uint8_t cmd, uint8_t group,
+                    uint16_t seq, const uint8_t *payload, uint32_t len)
+{
+    const struct iwm_tx_fq *dq = iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE);
+    r->cmd = cmd;
+    r->group = group;
+    r->seq = seq;
+    r->len = (uint16_t)(len > 0xffffUL ? 0xffffUL : len);
+    r->qwr = dq ? dq->write : 0;
+    r->qrd = dq ? dq->read : 0;
+    r->qos_seq = g_data.seq;
+    memset(r->b, 0, sizeof(r->b));
+    memcpy(r->b, payload, len < IWM_BA_BYTES ? len : IWM_BA_BYTES);
+}
+
+static void ba_note(uint8_t cmd, uint8_t group, uint16_t seq,
+                    const uint8_t *payload, uint32_t len)
+{
+    if (!g_bdg.on)
+        return;
+    if (group < IWM_BA_GROUPS) {
+        if (g_bdg.hist[group][cmd] != 0xffffU)
+            ++g_bdg.hist[group][cmd];
+    } else {
+        ++g_bdg.other_groups;
+    }
+    if (group == 0 && cmd == IWM_BA_CMD_NOTIF) {
+        ++g_bdg.ba_total;
+        if (g_bdg.n_ba < IWM_BA_KEEP)
+            ba_keep(&g_bdg.ba[g_bdg.n_ba++], cmd, group, seq, payload, len);
+    } else if (group == 0 && cmd == IWM_TX_CMD_TX && len >= 1U &&
+               payload[0] > 1U &&
+               ((seq >> 8) & 0x1fU) == IWM_TX_DATA_QUEUE) {
+        ++g_bdg.agg_total;
+        if (g_bdg.n_agg < IWM_BA_KEEP)
+            ba_keep(&g_bdg.agg[g_bdg.n_agg++], cmd, group, seq, payload, len);
+    }
+}
+
+static void ba_start(void)
+{
+    memset(&g_bdg, 0, sizeof(g_bdg));
+    g_bdg.on = 1;
+}
+
+static void ba_dump_rec(const char *tag, unsigned i, const struct iwm_ba_rec *r)
+{
+    unsigned off, n = r->len < IWM_BA_BYTES ? r->len : IWM_BA_BYTES;
+    dprintf(0, "iwm: ba %s %u cmd %02x grp %u seq %04x len %u q wr %u rd %u qos %u\n",
+            tag, i, (unsigned)r->cmd, (unsigned)r->group, (unsigned)r->seq,
+            (unsigned)r->len, (unsigned)r->qwr, (unsigned)r->qrd,
+            (unsigned)r->qos_seq);
+    for (off = 0; off < n; off += 16U)
+        dprintf(0, "iwm: ba %s %u +%02x %08lx %08lx %08lx %08lx\n", tag, i, off,
+                (ULONG)iwm_get_le32(r->b + off), (ULONG)iwm_get_le32(r->b + off + 4U),
+                (ULONG)iwm_get_le32(r->b + off + 8U),
+                (ULONG)iwm_get_le32(r->b + off + 12U));
+}
+
+/* At disconnect: the histogram (non-zero entries, eight per line) and the
+ * kept payloads.  Little-endian dwords, like the Linux iwl-notif.txt. */
+static void ba_dump(const char *why)
+{
+    static char line[120];   /* static: see W112 note */
+    unsigned g, c, k = 0;
+    char *o = line;
+    if (!g_bdg.on)
+        return;
+    line[0] = 0;
+    dprintf(0, "iwm: ba %s summary ba-notif %lu kept %u agg-txresp %lu kept %u other-groups %lu adapt %u agg %u\n",
+            why, g_bdg.ba_total, (unsigned)g_bdg.n_ba, g_bdg.agg_total,
+            (unsigned)g_bdg.n_agg, g_bdg.other_groups, (unsigned)IWM_LQ_ADAPT,
+            (unsigned)IWM_DATA_AGG);
+    for (g = 0; g < IWM_BA_GROUPS; ++g)
+        for (c = 0; c < 256U; ++c) {
+            if (!g_bdg.hist[g][c])
+                continue;
+            *o++ = ' ';
+            o = put_dec(o, (long)g);
+            *o++ = ':';
+            o = put_hex(o, (unsigned long)c, 2U);
+            *o++ = '=';
+            o = put_dec(o, (long)g_bdg.hist[g][c]);
+            *o = 0;
+            if (++k == 8U) {
+                dprintf(0, "iwm: ba hist%s\n", line);
+                o = line;
+                k = 0;
+            }
+        }
+    if (k)
+        dprintf(0, "iwm: ba hist%s\n", line);
+    for (c = 0; c < g_bdg.n_ba; ++c)
+        ba_dump_rec("notif", c, &g_bdg.ba[c]);
+    for (c = 0; c < g_bdg.n_agg; ++c)
+        ba_dump_rec("aggresp", c, &g_bdg.agg[c]);
+    g_bdg.on = 0;
+}
+#else
+#define ba_note(c, g, s, p, l) ((void)0)
+#define ba_start()             ((void)0)
+#define ba_dump(w)             ((void)0)
+#endif
 
 static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
                       const uint8_t *payload, uint32_t len)
 {
+    ba_note(cmd, group, seq, payload, len);
+#if IWM_DIAG
     rxraw_note(cmd, group, seq, payload, len);
+#endif
     iwm_sta_notif(ctx, cmd, group, seq, payload, len);
+    if (g_addba_pending && g_sta.ba_done) {
+        uint8_t tid = 0;
+        uint32_t status = 0;
+        int brc = iwm_sta_rx_ba_result(&g_sta, &tid, &status);
+        if (brc != IWM_OK) {
+            iwm_data_ba_stop(&g_data, g_addba.tid);
+            g_addba_frame[27] = (uint8_t)IWM_80211_STATUS_REQUEST_DECLINED;
+            g_addba_frame[28] = 0;
+            ++g_addba_declined;
+        }
+        g_addba_rc = iwm_sta_tx_mgmt(&g_sta, g_addba_frame, g_addba_len);
+        if (brc == IWM_OK && g_addba_rc == IWM_OK)
+            ++g_addba_ok;
+        else if (brc == IWM_OK && g_addba_rc != IWM_OK)
+            iwm_data_ba_stop(&g_data, tid);
+        dprintf(0,
+            "iwm: addba fw tid %u ssn %u win %u status %08lx rc %d tx %d\n",
+            (unsigned)g_addba.tid, (unsigned)g_addba.ssn,
+            (unsigned)g_addba.window, (ULONG)status, brc, g_addba_rc);
+        g_addba_pending = 0;
+    }
+    if (g_txba_fw_pending && g_sta.tx_ba_done) {
+        uint8_t tid = 0xff;
+        uint32_t status = 0;
+        int trc = iwm_sta_tx_ba_result(&g_sta, &tid, &status);
+        g_txba_fw_pending = 0;
+        if (trc == IWM_OK)
+            ++g_txba_ok;
+        else
+            ++g_txba_reject;
+        dprintf(0, "iwm: txba fw tid %u status %08lx rc %d active %u\n",
+                (unsigned)tid, (ULONG)status, trc,
+                (unsigned)g_sta.tx_ba_active);
+    }
     /* Beacons of the BSS seen while the association runs: the MAC context needs
      * their timestamp, device clock and DTIM count (struct iwm_sta). */
     if (group <= 1U && cmd == IWM_CMD_RX_MPDU)
@@ -1145,6 +1351,7 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
          * rejected the MIC.  One line per data TX response while 802.1X is
          * on: status 0001 = acknowledged by the AP; 0x82/0x83 = retry limit
          * (no ACK); retries = failure_frame, rate = initial rate. */
+#if IWM_DIAG
         if (g_eapol_on && g_dq_txlog < IWM_DQ_TXLOG && len >= 38U) {
             ++g_dq_txlog;
             dprintf(0, "iwm: dqtx %lu seq %04x status %04x retries %u rts %u rate %08lx fc %04x seqctl %04x bytes %u ssn %lu\n",
@@ -1162,7 +1369,9 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
             log_frame("dqtxraw", g_dq_last,
                       len < IWM_DQ_RESP_KEEP ? (unsigned)len : IWM_DQ_RESP_KEEP);
         }
+#endif
     }
+#if IWM_DIAG
     if (group == 0 && cmd == IWM_TX_CMD_TX && g_eapol_on && len >= 38U &&
         ((seq >> 8) & 0x1fU) == IWM_TX_MGMT_QUEUE && g_dq_txlog < IWM_DQ_TXLOG) {
         ++g_dq_txlog;                             /* d70: EAPOL on queue 5 */
@@ -1174,14 +1383,11 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
                 (unsigned)iwm_get_le16(payload + 30),
                 len >= 44U ? (ULONG)(iwm_get_le32(payload + 40) & 0xfffUL) : 0UL);
     }
-#if IWM_DIAG
-    if (group <= 1U && cmd == IWM_CMD_RX_MPDU && g_data.up) {
-        rxdesc_note(payload, len);
-        dirrate_note(payload, len);
-    }
 #endif
     if (group <= 1U && cmd == IWM_CMD_RX_MPDU && g_data.up) {
+#if IWM_DIAG
         rxafter_note(payload, len);
+#endif
         data_rx(payload, len);
     }
 }
@@ -1198,14 +1404,6 @@ static int sta_is_up(void);
  * EAPOL on queue 4 again. */
 #ifndef IWM_EAPOL_MGMTQ
 #define IWM_EAPOL_MGMTQ 1
-#endif
-/* d79: 1 = all data (open and WPA2, any size) as non-QoS frames on queue 5;
- * 0 = QoS TID 7 data on queue 4 (d77 and earlier). */
-/* d81: 0 by default again - data goes as QoS TID 0 on the best-effort queue
- * (IWM_TX_DATA_QUEUE 10).  1 = the d79 non-QoS queue-5 path (fpfww: working
- * WPA2 traffic at 1 Mb/s). */
-#ifndef IWM_DATA_NONQOS
-#define IWM_DATA_NONQOS 0
 #endif
 #if IWM_EAPOL_MGMTQ
 #define IWM_EAPOL_MQ_MAX 512U  /* EAPOL body; M2 is 121 bytes (DGROUP: keep small) */
@@ -1254,49 +1452,79 @@ static int eapol_tx_mgmtq(const uint8_t *eth, unsigned short len)
 
 static void log_txdump(const char *why);
 
+static void txba_maybe_start(void)
+{
+#if IWM_DATA_AGG
+    uint16_t n;
+    int rc;
+    if (g_txba_wait && g_data.tx_ok >= g_txba_next) {
+        g_txba_wait = 0;                 /* response lost: permit bounded retry */
+        ++g_txba_reject;
+    }
+    if (g_as.state != IWM_AS_UP || !sta_is_up() || !g_data.up ||
+        g_sta.tx_ba_active || g_txba_wait || g_txba_fw_pending ||
+        g_txba_tries >= IWM_TX_BA_MAX_TRIES || g_data.tx_ok < g_txba_next ||
+        (g_data.secure && !g_data.ptk_valid))
+        return;
+    ++g_txba_dialog;
+    if (!g_txba_dialog)
+        ++g_txba_dialog;
+    n = iwm_assoc_build_addba_request(&g_as, IWM_DATA_TID, g_txba_dialog,
+                                      g_data.seq, 64U, 1, g_txba_frame,
+                                      sizeof(g_txba_frame));
+    if (!n)
+        return;
+    rc = iwm_sta_tx_mgmt(&g_sta, g_txba_frame, n);
+    ++g_txba_tries;
+    ++g_txba_req;
+    g_txba_next = g_data.tx_ok + IWM_TX_BA_RETRY_FRAMES;
+    if (rc == IWM_OK)
+        g_txba_wait = 1;
+    dprintf(0, "iwm: txba request tid %u dialog %u ssn %u try %u rc %d\n",
+            (unsigned)IWM_DATA_TID, (unsigned)g_txba_dialog,
+            (unsigned)g_data.seq, (unsigned)g_txba_tries, rc);
+#endif
+}
+
 int iwm_d32_data_tx(const void *eth, unsigned short len)
 {
     /* d74: the first two encrypted data frames, TX command and 802.11
      * header exactly as queued (offload_assist must read 3100 after d73;
      * w45 could not show it: log_txdump ran only on the EAPOL path). */
     static unsigned enc_dumped;
+    ULONG lq_updates;
     int rc;
     /* The link is set early (see as_up); the TX queue is ready with the station */
     if (!sta_is_up())
         return IWM_ESTATE;
-#if IWM_DATA_NONQOS
-    /* d79: fpfg (d78) - on the open BSS, DHCP and ARP sent as non-QoS data on
-     * management queue 5 were answered (OFFER, ACK, ARP reply; 192.168.10.20
-     * leased) while the same frames as QoS TID 7 data on queue 4 never were.
-     * All data now goes this way, encrypted with the pairwise key once it is
-     * installed.  Rate and retries are the management TX command's. */
-    {
-        static uint8_t txc[IWM_TX_TXCMD_SIZE];
-        static unsigned nq_logged;
-        unsigned sq = ((unsigned)g_as.seq & 0x0fffU) << 4;
-        g_as.seq = (uint16_t)((g_as.seq + 1U) & 0x0fffU);
-        iwm_sta_mgmt_txcmd_build(&g_sta, 0x08U, txc);
-        rc = iwm_data_tx_nonqos(&g_data, (const uint8_t *)eth, (uint16_t)len,
-                                IWM_TX_MGMT_QUEUE, txc, (uint16_t)sq);
-        if (nq_logged < 6U && !g_in_isr) {
-            ++nq_logged;
-            dprintf(0, "iwm: nonqos tx len %u type %02x%02x enc %u seq %u rc %d\n",
-                    (unsigned)len, ((const uint8_t *)eth)[12],
-                    ((const uint8_t *)eth)[13], (unsigned)g_data.ptk_valid,
-                    sq >> 4, rc);
-        }
-        (void)enc_dumped;
-        return rc;
-    }
-#else
+    lq_updates = g_sta.lq_updates;
+    rc = iwm_sta_rate_adapt_poll(&g_sta);
+    if (rc != IWM_OK)
+        dprintf(0, "iwm: lq adapt rc %d start %u updates %lu\n", rc,
+                (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_updates);
+    /* d100: the first 16 changes, then every 256th (check.log and check1.log
+     * filled all 64 KB with these lines; the disconnect summary was lost).
+     * "lq summary" at disconnect has the totals. */
+    else if (g_sta.lq_updates != lq_updates &&
+             (g_sta.lq_updates <= 16UL || !(g_sta.lq_updates & 255UL)))
+        dprintf(0,
+            "iwm: lq adapt start %u updates %lu down %lu up %lu last %08lx\n",
+            (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_updates,
+            (ULONG)g_sta.lq_down, (ULONG)g_sta.lq_up,
+            (ULONG)g_sta.lq_last_rate);
     rc = iwm_data_tx(&g_data, (const uint8_t *)eth, (uint16_t)len);
+    if (rc == IWM_OK)
+        txba_maybe_start();
+#if IWM_DIAG
     if (rc == IWM_OK && g_data.ptk_valid && enc_dumped < 2U) {
         ++enc_dumped;
         if (!g_in_isr)
             log_txdump("encdata");
     }
-    return rc;
+#else
+    (void)enc_dumped;
 #endif
+    return rc;
 }
 
 /* From the interrupt handler: drain RX when the runtime firmware is up and
@@ -1323,6 +1551,7 @@ static void isr_drain(void)
  * probe point. */
 static void log_txdump(const char *why)
 {
+#if IWM_DIAG
     unsigned i, j;
 
     for (i = 0; i < g_tx.dump_n; ++i) {
@@ -1344,12 +1573,17 @@ static void log_txdump(const char *why)
                     (ULONG)iwm_get_le32(t->frame + j + 8U),
                     (ULONG)iwm_get_le32(t->frame + j + 12U));
     }
+#else
+    (void)why;
+#endif
     g_tx.dump_n = 0;
 }
 
 static void log_data(const char *why)
 {
+#if IWM_DIAG
     unsigned i;
+#endif
     dprintf(0,
         "iwm: data %s up %u tx ok %lu err %lu rc %ld rx ok %lu (ucast %lu bcast %lu mcast %lu) dhcp %lu notdata %lu otherbss %lu echo %lu prot %lu amsdu %lu null %lu bad %lu isr drains %lu\n",
         why, (unsigned)g_data.up, (ULONG)g_data.tx_ok, (ULONG)g_data.tx_err,
@@ -1364,8 +1598,29 @@ static void log_data(const char *why)
         g_dq_resp, g_dq_ok, (ULONG)g_dq_last_len, (unsigned)g_dq_last[3],
         (ULONG)iwm_get_le32(g_dq_last + 4), (unsigned)iwm_get_le16(g_dq_last + 30),
         (unsigned)iwm_get_le16(g_dq_last + 34), (unsigned)iwm_get_le16(g_dq_last + 36));
-    dprintf(0, "iwm: addba req %lu declined %lu rc %d\n", g_addba_req,
-            g_addba_ok, g_addba_rc);
+    dprintf(0,
+        "iwm: addba req %lu accepted %lu declined %lu delba %lu pending %u rc %d | reorder queued %lu released %lu dup %lu old %lu timeout %lu jump %lu\n",
+        g_addba_req, g_addba_ok, g_addba_declined, g_delba,
+        (unsigned)g_addba_pending, g_addba_rc,
+        (ULONG)g_data.reorder_queued, (ULONG)g_data.reorder_released,
+        (ULONG)g_data.reorder_duplicate, (ULONG)g_data.reorder_old,
+        (ULONG)g_data.reorder_timeout, (ULONG)g_data.reorder_jump);
+    /* d97: old drops with Retry set are AP retransmissions; without it they
+     * are first transmissions the head had passed (lost here). */
+    dprintf(0,
+        "iwm: reorder old retry %lu noretry %lu skipped %lu qos-retry %lu amsdu-sub %lu | first %u: %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u (seq/head/flag)\n",
+        (ULONG)g_data.reorder_old_retry,
+        (ULONG)(g_data.reorder_old - g_data.reorder_old_retry),
+        (ULONG)g_data.reorder_skipped, (ULONG)g_data.rx_qos_retry,
+        (ULONG)g_data.rx_amsdu_sub, (unsigned)g_data.reorder_old_n,
+        (unsigned)g_data.reorder_old_seq[0], (unsigned)g_data.reorder_old_head[0],
+        (unsigned)g_data.reorder_old_flag[0],
+        (unsigned)g_data.reorder_old_seq[1], (unsigned)g_data.reorder_old_head[1],
+        (unsigned)g_data.reorder_old_flag[1],
+        (unsigned)g_data.reorder_old_seq[2], (unsigned)g_data.reorder_old_head[2],
+        (unsigned)g_data.reorder_old_flag[2],
+        (unsigned)g_data.reorder_old_seq[3], (unsigned)g_data.reorder_old_head[3],
+        (unsigned)g_data.reorder_old_flag[3]);
     /* EAPOL: messages 1-4 of the 4-way handshake, group messages 1-2, other
      * (EAP).  A secured network sends message 1 right after association. */
     dprintf(0,
@@ -1387,6 +1642,7 @@ static void log_data(const char *why)
     iwm_d32_ndis_log(why);
     iwm_d32_ndis_log_rx(why);
     log_txdump(why);
+#if IWM_DIAG
     for (i = 0; i < g_rxlog_n; ++i) {
         const struct iwm_rxlog *l = &g_rxlog[i];
         dprintf(0,
@@ -1397,6 +1653,7 @@ static void log_data(const char *why)
             l->b[5], l->b[6], l->b[7], l->b[8], l->b[9], l->b[10], l->b[11],
             l->b[12], l->b[13], l->b[14], l->b[15]);
     }
+#endif
     g_rxlog_n = 0;
 }
 
@@ -1682,10 +1939,9 @@ static void run_xwlan_scan(void)
 
 /* Build-time policy, set on the command line:
  *   wmake -f makefile.wat driver IWM_DEFS=-dIWM_HT=1
- * IWM_HT=1 announces HT (20 MHz, no aggregation) in the association request
- * when the AP has an HT element.  Off by default: it changes what the AP
- * sends, so enable it only after the legacy data path works.  A-MPDU
- * aggregation is declined (see as_mgmt_rx), so no reorder buffer is needed. */
+ * IWM_HT=1 announces HT and, on 5 GHz, VHT; d87 selects 40/80 MHz from the
+ * AP's operation elements and accepts up to two 64-frame receive BA sessions.
+ * 0 keeps a legacy association for comparison. */
 #define IWM_HT 1
 #ifndef IWM_HT
 #define IWM_HT 0
@@ -1757,28 +2013,6 @@ static char *put_hex(char *o, unsigned long v, unsigned digits)
     for (i = digits; i; --i)
         *o++ = hex[(unsigned)((v >> (4U * (i - 1U))) & 15UL)];
     return o;
-}
-
-/* log_frame() without the rows that are all zero (the offset is on every row,
- * so a gap is unambiguous). */
-static void log_frame_nz(const char *tag, const uint8_t *f, unsigned n)
-{
-    static char line[33];   /* static: see W112 note */
-    static const char hex[] = "0123456789abcdef";
-    unsigned off, k, w, nz;
-    for (off = 0; off < n; off += 16U) {
-        w = n - off < 16U ? n - off : 16U;
-        for (nz = 0, k = 0; k < w; ++k)
-            nz |= f[off + k];
-        if (!nz)
-            continue;
-        for (k = 0; k < w; ++k) {
-            line[2U * k] = hex[f[off + k] >> 4];
-            line[2U * k + 1U] = hex[f[off + k] & 15U];
-        }
-        line[2U * w] = 0;
-        dprintf(0, "iwm: %s +%02x %s\n", tag, off, line);
-    }
 }
 
 /* Every firmware command the station layer sent since index first, four per
@@ -2092,217 +2326,6 @@ static void cmdx_hook(void *ctx, uint16_t id, const uint8_t *b, uint16_t len,
         log_frame("cmdx", b, len < 48U ? len : 48U);
 }
 
-/* ---- firmware statistics */
-#define IWM_FWSTAT_MAX 640U
-static uint8_t g_fwstat[2][IWM_FWSTAT_MAX];
-static uint16_t g_fwstat_len[2];
-static int g_fwstat_rc[2];
-
-static void fwstat_take(unsigned k)
-{
-    static const uint8_t flags[4] = { 0, 0, 0, 0 };   /* no clear */
-    g_fwstat_len[k] = 0;
-    g_fwstat_rc[k] = iwm_rt_fw_send_large(&g_rt, 0x09cU, flags, sizeof(flags),
-                                          g_fwstat[k], IWM_FWSTAT_MAX,
-                                          &g_fwstat_len[k]);
-}
-
-static ULONG fwstat_w(unsigned k, unsigned off)
-{
-    if (off + 4U > g_fwstat_len[k] || off + 4U > IWM_FWSTAT_MAX)
-        return 0;
-    return (ULONG)iwm_get_le32(&g_fwstat[k][off]);
-}
-
-/* STATISTICS_NTFY_API_S_VER_14 on this firmware (564 bytes), layout from the
- * Linux fw/api/stats.h structures and checked against two Linux captures and
- * both w13 logs (beacon RSSI 24/27 dBm = energy 24/27, interference flag 1,
- * beacon_counter = channel_beacons, beacon_filter average energy 25):
- *   0    flag
- *   4    rx.ofdm  5 words: unresponded_rts, rxe_frame_lmt_overrun,
- *                          sent_ba_rsp_cnt, dsp_self_kill, reserved
- *   24   rx.cck   the same
- *   44   rx.general, 20 words: bogus_cts, bogus_ack, non_channel_beacons,
- *        channel_beacons, num_missed_bcon, adc_rx_saturation_time,
- *        ina_detection_search_time, beacon_silence_rssi_a/b/c,
- *        interference_data_flag, channel_load, beacon_rssi_a/b/c,
- *        beacon_energy_a/b/c, num_bt_kills, mac_id
- *   124  rx.ofdm_ht: mh_format_err, agg_mpdu_cnt, agg_cnt, unsupport_mcs
- *   140  tx (180 bytes, not decoded)
- *   320  general: radio_temperature +0, dbg +4, sleep_time +28, slots_out +32,
- *        slots_idle +36, ttl_timestamp +40, slow_div +44, rx_enable_counter
- *        +68, num_of_sos_states +72, beacon_filtered +76, missed_beacons +80,
- *        beacon_filter_average_energy/reason/current_energy +84.., bt_activity
- *        +92, rx_time +124, on_time_rf +132, on_time_scan +140, tx_time +148
- *        (each le64), beacon_counter[4] +156, beacon_average_energy[4] +172
- *   500  load_stats (64 bytes, not decoded)
- * The old decode used the BSD layout (VER_3): its "sent_ack" at offset 56 is
- * channel_beacons and its "mh_format_err" at 72 is beacon_silence_rssi_a. */
-#define IWM_FWS_RXGEN   44U
-#define IWM_FWS_RXHT    124U
-#define IWM_FWS_GEN     320U
-#define FWS(off)  fwstat_w(1, (off))
-#define FWD(off)  (fwstat_w(1, (off)) - fwstat_w(0, (off)))
-
-static void fwstat_log(void)
-{
-    unsigned g = IWM_FWS_GEN;
-    dprintf(0, "iwm: fwstat before rc %d len %u after rc %d len %u flag %08lx\n",
-            g_fwstat_rc[0], (unsigned)g_fwstat_len[0], g_fwstat_rc[1],
-            (unsigned)g_fwstat_len[1], fwstat_w(1, 0));
-    if (g_fwstat_rc[1] != IWM_OK || g_fwstat_len[1] < 500U)
-        return;
-    dprintf(0,
-        "iwm: fwstat beacons channel %lu (+%lu) other-channel %lu missed %lu | rssi a/b %lu/%lu energy a/b %lu/%lu | bogus cts/ack %lu/%lu\n",
-        FWS(IWM_FWS_RXGEN + 12U), FWD(IWM_FWS_RXGEN + 12U),
-        FWS(IWM_FWS_RXGEN + 8U), FWS(IWM_FWS_RXGEN + 16U),
-        FWS(IWM_FWS_RXGEN + 48U), FWS(IWM_FWS_RXGEN + 52U),
-        FWS(IWM_FWS_RXGEN + 60U), FWS(IWM_FWS_RXGEN + 64U),
-        FWS(IWM_FWS_RXGEN), FWS(IWM_FWS_RXGEN + 4U));
-    dprintf(0,
-        "iwm: fwstat ht agg-mpdu %lu (+%lu) agg %lu (+%lu) mh-err %lu unsupported-mcs %lu | ofdm unresp-rts %lu lmt-overrun %lu ba-rsp %lu | cck %lu %lu %lu\n",
-        FWS(IWM_FWS_RXHT + 4U), FWD(IWM_FWS_RXHT + 4U),
-        FWS(IWM_FWS_RXHT + 8U), FWD(IWM_FWS_RXHT + 8U),
-        FWS(IWM_FWS_RXHT), FWS(IWM_FWS_RXHT + 12U),
-        FWS(4U), FWS(8U), FWS(12U), FWS(24U), FWS(28U), FWS(32U));
-    dprintf(0,
-        "iwm: fwstat radio rx-time %lu (+%lu) tx-time %lu (+%lu) on-rf %lu (+%lu) on-scan %lu | sleep %lu (+%lu) slots out/idle %lu/%lu | bf filtered %lu missed %lu avg/reason/cur %u/%u/%u | beacon-counter %lu avg-energy %u\n",
-        FWS(g + 124U), FWD(g + 124U), FWS(g + 148U), FWD(g + 148U),
-        FWS(g + 132U), FWD(g + 132U), FWS(g + 140U),
-        FWS(g + 28U), FWD(g + 28U), FWS(g + 32U), FWS(g + 36U),
-        FWS(g + 76U), FWS(g + 80U),
-        (unsigned)g_fwstat[1][g + 84U], (unsigned)g_fwstat[1][g + 85U],
-        (unsigned)g_fwstat[1][g + 86U], FWS(g + 156U),
-        (unsigned)g_fwstat[1][g + 172U]);
-    log_frame_nz("fwstatraw", g_fwstat[1],
-                 g_fwstat_len[1] < IWM_FWSTAT_MAX ? g_fwstat_len[1]
-                                                  : IWM_FWSTAT_MAX);
-}
-
-/* ---- RX MPDU descriptors of our BSS after association */
-#define IWM_RXDESC 8U
-#define IWM_RXDESC_BYTES 72U        /* 48 descriptor + 24 header */
-static uint8_t g_rxdesc[IWM_RXDESC][IWM_RXDESC_BYTES];
-static uint16_t g_rxdesc_len[IWM_RXDESC];
-static unsigned g_rxdesc_n;
-static ULONG g_rxdesc_more;
-
-/* w19, promiscuous window: 1781 data frames of other stations were seen in
- * 1.5 s and none for this station or from its BSS.  Which way they travel and at
- * what rate decides whether this receiver can hear the AP's data frames at all:
- * the 12 samples logged so far (datarej, badmpdu) were all station-to-AP.
- * Frames are counted by direction (0 AP-to-station, 1 station-to-AP, 2 other)
- * and by rate class from the descriptor's rate_n_flags (offset 28): CCK
- * (bit 9), OFDM, HT (bit 8), VHT (bit 26), other (the remaining high flag bits).
- * Data frames that carry a payload only (Data and QoS Data).  Counting runs only
- * while g_dr_on is set. */
-#define IWM_DR_DIRS    3U
-#define IWM_DR_CLASSES 5U
-static ULONG g_dr[IWM_DR_DIRS][IWM_DR_CLASSES];
-static ULONG g_dr_tous, g_dr_group, g_dr_bss;
-static unsigned g_dr_on;
-
-static void dirrate_note(const uint8_t *p, uint32_t len)
-{
-    const uint8_t *f;
-    uint32_t fl;
-    ULONG rate;
-    unsigned dir, cls;
-    if (!g_dr_on || iwm_rx_mpdu_frame(p, len, &f, &fl) != IWM_OK || fl < 24U)
-        return;
-    if ((f[0] & 0x0cU) != 0x08U || (f[0] & 0x40U))
-        return;
-    rate = (ULONG)iwm_get_le32(p + 28U);
-    if (rate & 0x200UL)
-        cls = 0;                                  /* CCK */
-    else if (rate & 0x100UL)
-        cls = 2;                                  /* HT */
-    else if (rate & (1UL << 26))
-        cls = 3;                                  /* VHT */
-    else if (rate & 0x0b000000UL)
-        cls = 4;                                  /* HE or newer */
-    else
-        cls = 1;                                  /* OFDM */
-    dir = (f[1] & 3U) == 2U ? 0U : ((f[1] & 3U) == 1U ? 1U : 2U);
-    ++g_dr[dir][cls];
-    if (dir == 0U) {
-        if (memcmp(f + 4, g_ad.mac, 6) == 0)
-            ++g_dr_tous;
-        else if (f[4] & 1U)
-            ++g_dr_group;
-    }
-    if ((dir == 0U && memcmp(f + 10, g_as_bss.bssid, 6) == 0) ||
-        (dir == 1U && memcmp(f + 4, g_as_bss.bssid, 6) == 0))
-        ++g_dr_bss;
-}
-
-static void dirrate_reset(void)
-{
-    memset(g_dr, 0, sizeof(g_dr));
-    g_dr_tous = g_dr_group = g_dr_bss = 0;
-}
-
-static void dirrate_log(void)
-{
-    dprintf(0,
-        "iwm: xtest dirrate from-ap cck %lu ofdm %lu ht %lu vht %lu he %lu | to-ap cck %lu ofdm %lu ht %lu vht %lu he %lu | other %lu | from-ap to-us %lu group %lu | our-bss %lu\n",
-        g_dr[0][0], g_dr[0][1], g_dr[0][2], g_dr[0][3], g_dr[0][4],
-        g_dr[1][0], g_dr[1][1], g_dr[1][2], g_dr[1][3], g_dr[1][4],
-        g_dr[2][0] + g_dr[2][1] + g_dr[2][2] + g_dr[2][3] + g_dr[2][4],
-        g_dr_tous, g_dr_group, g_dr_bss);
-}
-
-static void rxdesc_note(const uint8_t *p, uint32_t len)
-{
-    const uint8_t *f = p + IWM_RX_MPDU_DESC_SIZE;
-    unsigned st;
-    if (!g_data.up || len < IWM_RX_MPDU_DESC_SIZE + 24U)
-        return;
-    st = (f[0] >> 4) & 15U;
-    /* our BSS (addr2 or addr3 = BSSID) or addressed to us; not beacons */
-    if (!(memcmp(f + 10, g_as_bss.bssid, 6) == 0 ||
-          memcmp(f + 16, g_as_bss.bssid, 6) == 0 ||
-          memcmp(f + 4, g_ad.mac, 6) == 0) ||
-        ((f[0] & 0x0cU) == 0 && st == 8U))
-        return;
-    if (g_rxdesc_n >= IWM_RXDESC) {
-        ++g_rxdesc_more;
-        return;
-    }
-    g_rxdesc_len[g_rxdesc_n] = (uint16_t)(len > 0xffffUL ? 0xffffUL : len);
-    memset(g_rxdesc[g_rxdesc_n], 0, IWM_RXDESC_BYTES);
-    memcpy(g_rxdesc[g_rxdesc_n], p,
-           len < IWM_RXDESC_BYTES ? (unsigned)len : IWM_RXDESC_BYTES);
-    ++g_rxdesc_n;
-}
-
-static void rxdesc_log(void)
-{
-    static char m1[18], m2[18];   /* static: see W112 note */
-    unsigned i;
-    for (i = 0; i < g_rxdesc_n; ++i) {
-        const uint8_t *d = g_rxdesc[i], *f = d + IWM_RX_MPDU_DESC_SIZE;
-        mac_str(m1, f + 4);
-        mac_str(m2, f + 10);
-        /* Linux iwl_rx_mpdu_desc v1 (9000): len 0, mac_flags1 2, mac_flags2 3,
-         * amsdu 4, phy_info 5, status 12, hash_filter 14, sta_id_flags 15,
-         * reorder 16, rss_hash 20, filter_match 24, rate_n_flags 28,
-         * energy a/b 32/33, channel 34, mac_context 35. */
-        dprintf(0,
-            "iwm: rxdesc %u len %u mpdu %u mf1 %02x mf2 %02x amsdu %02x phy %04x status %04x hash %02x sta %u staflg %u reorder %08lx filter %08lx rate %08lx energy %u/%u ch %u macctx %u fc %02x%02x a1 %s a2 %s\n",
-            i, (unsigned)g_rxdesc_len[i], (unsigned)iwm_get_le16(d),
-            (unsigned)d[2], (unsigned)d[3], (unsigned)d[4],
-            (unsigned)iwm_get_le16(d + 5), (unsigned)iwm_get_le16(d + 12),
-            (unsigned)d[14], (unsigned)(d[15] & 0x1fU), (unsigned)(d[15] >> 5),
-            (ULONG)iwm_get_le32(d + 16), (ULONG)iwm_get_le32(d + 24),
-            (ULONG)iwm_get_le32(d + 28), (unsigned)d[32], (unsigned)d[33],
-            (unsigned)d[34], (unsigned)d[35], (unsigned)f[0], (unsigned)f[1],
-            m1, m2);
-    }
-    if (g_rxdesc_more)
-        dprintf(0, "iwm: rxdesc more %lu\n", g_rxdesc_more);
-}
-
 /* ---- information elements */
 /* One id/len list for the whole block, then the decoded elements; the raw
  * bytes of every element only the first time a block of this kind is logged
@@ -2416,18 +2439,6 @@ static void bssie_log(void)
             (unsigned)g_as_bss.ie_total);
     ie_log("bss", g_as_bss.ies + IWM_80211_FIXED_LEN,
            g_as_bss.ie_length - IWM_80211_FIXED_LEN);
-}
-
-static void rxregs_log(const char *why)
-{
-    uint32_t r[5];
-    iwm_rx_debug(&g_rxq, r);
-    dprintf(0,
-        "iwm: rxregs %s dmacfg %08lx active %08lx widx %lu ridx %lu closed %lu finished %lu pkts %lu notif %lu malformed %lu nested %lu\n",
-        why, (ULONG)r[0], (ULONG)r[1], (ULONG)r[2], (ULONG)r[3],
-        (ULONG)(r[4] & 0xffffUL), (ULONG)(r[4] >> 16), (ULONG)g_rxq.packets,
-        (ULONG)g_rxq.notifications, (ULONG)g_rxq.malformed,
-        (ULONG)g_rxq.nested_drains);
 }
 
 #else
@@ -2564,13 +2575,40 @@ static void as_up(void *c, uint16_t aid)
      * afterwards (about 20 commands later) it was dropped and had to be
      * retransmitted a second later. */
     g_phase = PH_ASSOC_UP;
+    ba_start();
+    g_txba_dialog = 0;
+    g_txba_tries = 0;
+    g_txba_wait = 0;
+    g_txba_fw_pending = 0;
+    g_txba_req = 0;
+    g_txba_ok = 0;
+    g_txba_reject = 0;
     iwm_data_link(&g_data, g_ad.mac, g_as_bss.bssid);
+    g_txba_next = g_data.tx_ok + IWM_TX_BA_TRIGGER_FRAMES;
     iwm_data_set_secure(&g_data, g_as.sec_len != 0U);
     /* EAPOL at the lowest basic rate on antenna B, as Linux sends it before
      * the port is authorized (CCK 1M on 2.4 GHz APs with CCK basic rates). */
     g_data.eapol_rate = g_sta.rate_base ?
                         (g_sta.rate_base | IWM_RATE_ANT_B) :
                         IWM_DATA_EAPOL_RATE_DEF;
+    /* d86: the data rate table, from the rates and HT capabilities in the
+     * association response; sent once the association commands are done. */
+    if (g_as_resp_len > 30U) {
+        int n = iwm_sta_rates_from_assoc(&g_sta, g_as_resp + 30,
+                                         g_as_resp_len - 30U, g_as.ht);
+        dprintf(0,
+            "iwm: lq table n %d ht %u vht %u width %u mimo %u rs %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n",
+            n, (unsigned)g_sta.lq_ht, (unsigned)g_sta.lq_vht,
+            (unsigned)g_sta.channel_width, (unsigned)g_sta.lq_mimo,
+            (ULONG)g_sta.lq[0], (ULONG)g_sta.lq[1], (ULONG)g_sta.lq[2],
+            (ULONG)g_sta.lq[3], (ULONG)g_sta.lq[4], (ULONG)g_sta.lq[5],
+            (ULONG)g_sta.lq[6], (ULONG)g_sta.lq[7]);
+        dprintf(0,
+            "iwm: lq table rs+8 %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n",
+            (ULONG)g_sta.lq[8], (ULONG)g_sta.lq[9], (ULONG)g_sta.lq[10],
+            (ULONG)g_sta.lq[11], (ULONG)g_sta.lq[12], (ULONG)g_sta.lq[13],
+            (ULONG)g_sta.lq[14], (ULONG)g_sta.lq[15]);
+    }
     rc = iwm_sta_up(&g_sta, aid);
     log_sta_cmds(first);
     dprintf(0, "iwm: assoc up aid %u sta rc %d phase %u\n", (unsigned)aid, rc,
@@ -2609,6 +2647,36 @@ static void as_down(void *c)
     /* d77: data path and NDIS indications of the whole association (home,
      * l2n: 60+ frames decrypted, nothing showed what TCP/IP did with them) */
     log_data("down");
+    ba_dump("down");
+    dprintf(0,
+        "iwm: txba req %lu ok %lu reject %lu active %u lq start %u updates %lu down %lu up %lu last %08lx\n",
+        (ULONG)g_txba_req, (ULONG)g_txba_ok, (ULONG)g_txba_reject,
+        (unsigned)g_sta.tx_ba_active, (unsigned)g_sta.lq_start,
+        (ULONG)g_sta.lq_updates, (ULONG)g_sta.lq_down, (ULONG)g_sta.lq_up,
+        (ULONG)g_sta.lq_last_rate);
+    /* d98: BA notifications as the station layer took them */
+    dprintf(0,
+        "iwm: ba agg notifs %lu mpdus %lu acked %lu reclaimed %lu all-lost %lu partial %lu ampdu-exp %d | txq data sent %lu done %lu stale %lu window %u\n",
+        (ULONG)g_sta.ba_notifs, (ULONG)g_sta.ba_mpdus, (ULONG)g_sta.ba_acked,
+        (ULONG)g_sta.ba_reclaimed, (ULONG)g_sta.ba_all_lost,
+        (ULONG)g_sta.ba_partial, (int)g_sta.vht_ampdu,
+        (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->sent,
+        (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->done,
+        (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->stale,
+        (unsigned)IWM_TX_FRAME_WINDOW);
+    /* d100: rate adaptation totals and the last success ratio (percent,
+     * -1 = none) of the first eight table entries; queued IOCTLs. */
+    dprintf(0,
+        "iwm: lq summary start %u decisions %lu updates %lu down %lu up %lu hold %lu miss %lu | sr %d %d %d %d %d %d %d %d | ioctl queued %lu yields %lu\n",
+        (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_decisions,
+        (ULONG)g_sta.lq_updates, (ULONG)g_sta.lq_down, (ULONG)g_sta.lq_up,
+        (ULONG)g_sta.lq_hold, (ULONG)g_sta.lq_attr_miss,
+        (int)g_sta.lq_sr[0], (int)g_sta.lq_sr[1], (int)g_sta.lq_sr[2],
+        (int)g_sta.lq_sr[3], (int)g_sta.lq_sr[4], (int)g_sta.lq_sr[5],
+        (int)g_sta.lq_sr[6], (int)g_sta.lq_sr[7],
+        g_ioctl_queued, g_ioctl_queue_yields);
+    g_txba_wait = 0;
+    g_txba_fw_pending = 0;
     iwm_data_unlink(&g_data);
     g_phase = PH_TEARDOWN;
     iwm_sta_teardown(&g_sta);
@@ -2728,20 +2796,80 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
                      (uint32_t)g_as_ms);
         return;
     }
-    /* ADDBA request from the AP: decline it.  Only a frame is queued on
-     * management queue 5 (no firmware command, nothing to wait for), so this
-     * is safe from the RX callback, including inside an inner drain. */
+    /* d88 transmit BA: an accepted ADDBA response is followed by Linux's
+     * ADD_STA QUEUES|TID_DISABLE_TX update.  The command is asynchronous; its
+     * notification marks the session active in os2_notif(). */
+    if (g_as.state == IWM_AS_UP && g_txba_wait && n >= 33U &&
+        f[0] == IWM_FC0_ACTION) {
+        uint16_t status = 0, window = 0, timeout = 0;
+        int trc = iwm_assoc_parse_addba_response(&g_as, f,
+                  (uint16_t)(n > 0xffffUL ? 0xffffUL : n), g_txba_dialog,
+                  IWM_DATA_TID, &status, &window, &timeout);
+        if (trc == IWM_OK) {
+            g_txba_wait = 0;
+            if (status == IWM_80211_STATUS_SUCCESS && window) {
+                trc = iwm_sta_tx_ba_start(&g_sta, IWM_DATA_TID);
+                if (trc == IWM_OK)
+                    g_txba_fw_pending = 1;
+                else
+                    ++g_txba_reject;
+            } else {
+                ++g_txba_reject;
+            }
+            dprintf(0,
+                "iwm: txba response tid %u dialog %u status %u win %u timeout %u rc %d\n",
+                (unsigned)IWM_DATA_TID, (unsigned)g_txba_dialog,
+                (unsigned)status, (unsigned)window, (unsigned)timeout, trc);
+        }
+    }
+    /* d87: reserve a host reorder session, then queue Linux's ADD_STA receive-
+     * BA update without waiting inside the RX callback.  Its notification
+     * above sends the success response only after firmware accepted the
+     * session.  Unsupported or resource-exhausted requests are declined. */
     if (g_as.state == IWM_AS_UP && n >= 33U && f[0] == IWM_FC0_ACTION) {
         static uint8_t addba[48];   /* static: see W112 note */
-        uint16_t l = iwm_assoc_build_addba_decline(&g_as, f,
-                         (uint16_t)(n > 0xffffUL ? 0xffffUL : n), addba,
-                         sizeof(addba));
+        static struct iwm_addba ba;
+        uint16_t l = iwm_assoc_build_addba_response(&g_as, f,
+                         (uint16_t)(n > 0xffffUL ? 0xffffUL : n),
+                         IWM_80211_STATUS_SUCCESS, addba, sizeof(addba), &ba);
         if (l) {
+            int brc;
             ++g_addba_req;
-            g_addba_rc = iwm_sta_tx_mgmt(&g_sta, addba, l);
-            if (g_addba_rc == IWM_OK)
-                ++g_addba_ok;
+            brc = (!ba.immediate || ba.tid >= 8U || !ba.window ||
+                   ba.window > IWM_DATA_BA_WINDOW_MAX || g_addba_pending) ?
+                  IWM_ENOTSUP :
+                  iwm_data_ba_start(&g_data, ba.tid, ba.ssn, ba.window);
+            if (brc == IWM_OK) {
+                memcpy(g_addba_frame, addba, l);
+                g_addba_len = l;
+                g_addba = ba;
+                brc = iwm_sta_rx_ba_start(&g_sta, ba.tid, ba.ssn, ba.window);
+                if (brc == IWM_OK) {
+                    g_addba_pending = 1;
+                } else {
+                    iwm_data_ba_stop(&g_data, ba.tid);
+                }
+            }
+            if (brc != IWM_OK) {
+                addba[27] = (uint8_t)IWM_80211_STATUS_REQUEST_DECLINED;
+                addba[28] = 0;
+                g_addba_rc = iwm_sta_tx_mgmt(&g_sta, addba, l);
+                ++g_addba_declined;
+            }
         }
+    }
+    /* DELBA has no response.  Stop host reordering immediately; station
+     * teardown (or a later ADDBA) replaces the corresponding firmware state. */
+    if (g_as.state == IWM_AS_UP && n >= 30U && f[0] == IWM_FC0_ACTION &&
+        !(f[1] & IWM_FC1_PROTECTED) && f[24] == IWM_80211_CAT_BLOCK_ACK &&
+        f[25] == IWM_80211_BA_DELBA && memcmp(f + 4, g_ad.mac, 6) == 0 &&
+        memcmp(f + 10, g_as_bss.bssid, 6) == 0 &&
+        memcmp(f + 16, g_as_bss.bssid, 6) == 0) {
+        uint8_t tid = (uint8_t)((iwm_get_le16(f + 26) >> 12) & 0x0fU);
+        iwm_data_ba_stop(&g_data, tid);
+        ++g_delba;
+        dprintf(0, "iwm: delba tid %u reason %u\n", (unsigned)tid,
+                (unsigned)iwm_get_le16(f + 28));
     }
     /* While associated, a deauthentication or disassociation from the AP is
      * only recorded here: the teardown sends firmware commands and waits,
@@ -2770,6 +2898,13 @@ static void handle_deauth(void)
             (unsigned)g_deauth_reason);
     if (g_data.secure)
         log_wpa("lost");
+    dprintf(0,
+        "iwm: txba lost req %lu ok %lu reject %lu active %u lq start %u updates %lu\n",
+        (ULONG)g_txba_req, (ULONG)g_txba_ok, (ULONG)g_txba_reject,
+        (unsigned)g_sta.tx_ba_active, (unsigned)g_sta.lq_start,
+        (ULONG)g_sta.lq_updates);
+    g_txba_wait = 0;
+    g_txba_fw_pending = 0;
     g_as.state = IWM_AS_FAILED;
     g_as.fail = IWM_AF_DEAUTH;
     g_as.status = g_deauth_reason;
@@ -2778,504 +2913,11 @@ static void handle_deauth(void)
     log_sta_cmds(first);
     iwm_genmac_link_down(&g_ad);
     log_data("lost");
+    ba_dump("lost");
 }
 
-/* Link test after association: one broadcast DHCPDISCOVER on queue 4, then
- * up to 3 s of RX.  A DHCPOFFER (UDP to port 68) proves both directions. */
-/* One DHCPDISCOVER and up to 3 s of RX.  Probe 0 asks for a unicast reply,
- * probe 1 for a broadcast reply (the d24 build sent only the second kind). */
-static void dhcp_probe_one(unsigned k, uint16_t flags)
-{
-    static uint8_t frame[IWM_DATA_DHCP_LEN];
-    ULONG us;
-    uint16_t n;
-    int rc;
-    g_probe_xid[k] = 0x49570000UL | ((ULONG)k << 8) | (g_as.aid & 0xffU);
-    g_probe_rep[k] = 0;
-    g_probe_rep_bc[k] = 0;
-    n = iwm_data_dhcp_discover_full(g_ad.mac, g_probe_xid[k], flags, frame,
-                                    sizeof(frame));
-    rc = iwm_data_tx(&g_data, frame, n);
-    dprintf(0, "iwm: dhcp probe %u flags %04x xid %08lx tx rc %d len %u\n", k,
-            (unsigned)flags, (ULONG)g_probe_xid[k], rc, (unsigned)n);
-    for (us = 0; rc == IWM_OK && !g_probe_rep[k] && us < 3000000UL;
-         us += 100UL) {
-        (void)iwm_rx_drain(&g_rxq);
-        d_delay(0, 100U);
-    }
-    dprintf(0, "iwm: dhcp probe %u waited %lu ms replies %lu (to broadcast %lu)\n",
-            k, us / 1000UL, g_probe_rep[k], g_probe_rep_bc[k]);
-}
-
-#if IWM_DIAG
-/* Experiments for the missing data RX (cmp-8 run: Linux receives the AP's
- * ADDBA request and DHCP offer, OS/2 receives nothing after association).
- * E1, IWM_PROBE_DELAY_MS: wait before the first DHCPDISCOVER.  Linux idled
- * about 9.6 s between association and DHCP; OS/2 transmits at once.  The wait
- * counts drain passes of 100 us (as dhcp_probe_one() does), so the real time
- * is longer than the nominal one.  Build with -dIWM_PROBE_DELAY_MS=10000. */
-#ifndef IWM_PROBE_DELAY_MS
-#define IWM_PROBE_DELAY_MS 0UL
-#endif
-static void probe_delay(void)
-{
-#if IWM_PROBE_DELAY_MS > 0
-    ULONG us;
-    for (us = 0; us < IWM_PROBE_DELAY_MS * 1000UL; us += 100UL) {
-        (void)iwm_rx_drain(&g_rxq);
-        d_delay(0, 100U);
-    }
-    dprintf(0, "iwm: probedelay %lu ms nominal\n", (ULONG)IWM_PROBE_DELAY_MS);
-#endif
-}
-/* E2: one directed Probe Request to the BSSID right after association.  The
- * AP answers it with a unicast Probe Response whatever its upper layers do,
- * so "rxtype probe mgmt frame subtype 5 all N to-us M" afterwards shows
- * whether a unicast frame reaches the host in the associated state (M above
- * 0: it does, and the problem is specific to data frames or to the AP not
- * accepting the DHCPDISCOVER).  M of 0 is not conclusive on its own: an AP
- * may ignore probe requests from associated stations. */
-static void probereq_test(void)
-{
-    static uint8_t f[48];   /* static: see W112 note */
-    static const uint8_t ies[18] = {
-        0x00, 0x00,                                   /* SSID: wildcard */
-        0x01, 0x08, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
-        0x32, 0x04, 0x30, 0x48, 0x60, 0x6c            /* extended rates */
-    };
-    int rc;
-    memset(f, 0, sizeof(f));
-    f[0] = 0x40;                                      /* probe request */
-    memcpy(f + 4, g_as_bss.bssid, 6);
-    memcpy(f + 10, g_ad.mac, 6);
-    memcpy(f + 16, g_as_bss.bssid, 6);
-    f[22] = 0x00;
-    f[23] = 0x02;                                     /* sequence number 32 */
-    memcpy(f + 24, ies, sizeof(ies));
-    rc = iwm_sta_tx_mgmt(&g_sta, f, (uint16_t)(24U + sizeof(ies)));
-    dprintf(0, "iwm: probereq tx rc %d len %u\n", rc,
-            (unsigned)(24U + sizeof(ies)));
-}
-
-/* E3: data frames Linux sent on this AP, to see whether ANY data frame gets an
- * answer (w13, both runs: none ever did, and the 10 s wait changed nothing).
- * The Linux capture (fradypondfarms Guest) shows no DISCOVER at all: dhcpcd
- * sent a DHCPREQUEST for its old address 192.168.10.21 (INIT-REBOOT) and the
- * AP's server ACKed it 10 ms later, then Linux asked the AP for its MAC.  The
- * frames are built with the same bytes as that capture (tests/test_data.c).
- *   dhcp-reboot-linux   the Linux DHCPREQUEST, byte for byte
- *   arp-gateway         ARP who-has 192.168.10.1 tell 192.168.10.21
- *   dhcp-discover-cid   a DISCOVER with the same options and Linux's client id
- * Each line reports the data frames addressed to this station that arrived
- * within IWM_XT_MS.  A frame of any kind back means the path works and the
- * DISCOVER was the problem; silence on all three means the AP does not accept
- * or answer data frames from this station.  Build with -dIWM_XTEST=0 to drop
- * them, -dIWM_XT_IP= and -dIWM_XT_GW= (host order words) for another network. */
-#ifndef IWM_XTEST
-#define IWM_XTEST 0
-#endif
-#ifndef IWM_XT_IP
-#define IWM_XT_IP 0xC0A80A15UL
-#endif
-#ifndef IWM_XT_GW
-#define IWM_XT_GW 0xC0A80A01UL
-#endif
-#ifndef IWM_XT_MS
-#define IWM_XT_MS 1500UL
-#endif
-
-#if IWM_XTEST
-/* w18: "answered 1" was a QoS Null (subtype 12) from the AP, which this count
- * included, and it stopped the suite before the promiscuous and tail stages ran.
- * Only data frames that carry a payload count as an answer: Data (0) and QoS
- * Data (8).  Null and QoS Null (subtypes with bit 2 set) are counted apart. */
-static ULONG xt_data_to_us(void)
-{
-    return g_own_us[2][0] + g_own_us[2][8];
-}
-
-static ULONG xt_null_to_us(void)
-{
-    unsigned s;
-    ULONG n = 0;
-    for (s = 4; s < 16U; ++s)
-        if (s & 4U)
-            n += g_own_us[2][s];
-    return n;
-}
-
-/* Data frames of any BSS and station seen by the host (promiscuous window). */
-static ULONG xt_data_all(void)
-{
-    return g_rxt_all[2][0] + g_rxt_all[2][8];
-}
-
-/* Management frames addressed to this station, by kind. */
-static ULONG xt_mgmt_us(unsigned subtype)
-{
-    return g_rxt_us[0][subtype & 15U];
-}
-
-/* Returns the number of data frames to this station that arrived.  txrate is
- * the rate the firmware reports for the last data frame it sent (initial_rate
- * of the TX response, offset 4); it shows which rate the LQ table gave it. */
-static ULONG xt_run(const char *name, const uint8_t *eth, uint16_t n)
-{
-    ULONG d0 = xt_data_to_us(), ok0 = g_data.rx_ok, pk0 = g_rxq.packets;
-    ULONG rep0 = g_dhcp_replies, all0 = xt_data_all(), nul0 = xt_null_to_us();
-    ULONG us = 0, got;
-    int rc = iwm_data_tx(&g_data, eth, n);
-    for (; rc == IWM_OK && us < IWM_XT_MS * 1000UL &&
-           xt_data_to_us() == d0 && g_data.rx_ok == ok0; us += 100UL) {
-        (void)iwm_rx_drain(&g_rxq);
-        d_delay(0, 100U);
-    }
-    got = (xt_data_to_us() - d0) + (ULONG)(g_data.rx_ok - ok0);
-    dprintf(0,
-        "iwm: xtest %s tx rc %d len %u waited %lu ms data-to-us +%lu rx-ok +%lu data-all +%lu null-to-us +%lu dhcp-replies +%lu rxq-pkts +%lu txrate %08lx\n",
-        name, rc, (unsigned)n, us / 1000UL, xt_data_to_us() - d0,
-        (ULONG)(g_data.rx_ok - ok0), xt_data_all() - all0,
-        xt_null_to_us() - nul0, (ULONG)(g_dhcp_replies - rep0),
-        (ULONG)(g_rxq.packets - pk0), (ULONG)iwm_get_le32(g_dq_last + 4));
-    return got;
-}
-
-/* w17: every OS/2 data frame is acknowledged by the AP and none is answered,
- * at CCK 1M (what Linux uses on this AP), OFDM 6M and OFDM 9M alike, so the
- * rate is not the cause.  The AP answers management frames (probe request,
- * authentication, association) and never starts the ADDBA exchange that
- * followed the first data frame in the Linux capture.  The suite below runs
- * in stages and stops at the first that gets an answer:
- *   addba   an ADDBA Request (a class 3 action frame) to the AP: any answer,
- *           including a refusal or a deauthentication, shows how the AP sees
- *           this station on the management plane;
- *   base    the three frames of the earlier runs;
- *   sweep   (off by default) the same at other rates;
- *   promisc the receive filter passes every data frame of the channel for the
- *           length of two frames: a data frame to this station that shows up
- *           only now is dropped by the firmware filter, none at all means the
- *           AP does not send;
- *   tail    the Linux commands #96-#99 (power management on, multicast list)
- *           the replay never sent, then ARP and the Linux DHCPREQUEST again. */
-#ifndef IWM_XT_SWEEP
-#define IWM_XT_SWEEP 0
-#endif
-#ifndef IWM_XT_ADDBA
-#define IWM_XT_ADDBA 1
-#endif
-/* 1: the ADDBA Request goes before the first data frame (w18); 0: after the
- * base frames, so that the base frames run in the state the Linux DHCPREQUEST
- * had (no client-initiated agreement) and the ADDBA stage is separate. */
-#ifndef IWM_XT_ADDBA_FIRST
-#define IWM_XT_ADDBA_FIRST 0
-#endif
-#ifndef IWM_XT_PROMISC
-#define IWM_XT_PROMISC 1
-#endif
-#ifndef IWM_XT_TAIL
-#define IWM_XT_TAIL 1
-#endif
-
-/* option 61 of the Linux request: type 255, IAID and DUID-LLT */
-static const uint8_t g_xt_cid[19] = {
-    0xff, 0x04, 0xc3, 0x04, 0x74, 0x00, 0x01, 0x00, 0x01, 0x32,
-    0x91, 0xe1, 0x1c, 0xd4, 0x3b, 0x04, 0xc3, 0x04, 0x74
-};
-
-/* One frame buffer for xt_frames(), xt_burst() and xtest_suite(): iwm_data_tx()
- * copies the frame, so none of them holds it across a call into another.  It
- * replaces three separate 342-byte buffers (data segment: see IWM_TR_ROWS). */
-static uint8_t g_xt_fr[IWM_DATA_DHCP_LEN];
-
-/* ARP who-has the gateway and the Linux DHCPREQUEST. */
-static ULONG xt_frames(void)
-{
-    uint8_t *const fr = g_xt_fr;
-    ULONG got = 0;
-    uint16_t n;
-    n = iwm_data_arp_request(g_ad.mac, IWM_XT_IP, IWM_XT_GW, fr,
-                             sizeof(g_xt_fr));
-    if (n)
-        got += xt_run("arp-gateway", fr, n);
-    n = iwm_data_dhcp_request_reboot(g_ad.mac, 0x698c0ee6UL, 0x9ea9U,
-                                     IWM_XT_IP, g_xt_cid, sizeof(g_xt_cid), fr,
-                                     sizeof(g_xt_fr));
-    if (n)
-        got += xt_run("dhcp-reboot-linux", fr, n);
-    return got;
-}
-
-#if IWM_XT_ADDBA
-/* An ADDBA Request for TID 0 (the Block Ack action frame Linux answers).  The
- * AP's Response, or a Deauthentication (reason 7: class 3 frame from a station
- * that is not associated) or a Disassociation, tells how it sees this station;
- * the frame itself is logged with mgmtrx at the end of the run. */
-static void addba_probe(void)
-{
-    static uint8_t f[33];   /* static: see W112 note */
-    ULONG a0 = xt_mgmt_us(13), d0 = xt_mgmt_us(12), o0 = xt_mgmt_us(10);
-    ULONG us = 0;
-    unsigned ssc = ((unsigned)g_data.seq & 0x0fffU) << 4;
-    unsigned sq = ((unsigned)g_as.seq & 0x0fffU) << 4;
-    int rc;
-    memset(f, 0, sizeof(f));
-    f[0] = 0xd0;                                       /* action */
-    memcpy(f + 4, g_as_bss.bssid, 6);
-    memcpy(f + 10, g_ad.mac, 6);
-    memcpy(f + 16, g_as_bss.bssid, 6);
-    f[22] = (uint8_t)sq;
-    f[23] = (uint8_t)(sq >> 8);
-    g_as.seq = (uint16_t)((g_as.seq + 1U) & 0x0fffU);
-    f[24] = 3;                                         /* Block Ack */
-    f[25] = 0;                                         /* ADDBA Request */
-    f[26] = 0x31;                                      /* dialog token */
-    f[27] = 0x02;                                      /* immediate policy, TID 0 */
-    f[28] = 0x10;                                      /* 64 buffers */
-    f[29] = 0;
-    f[30] = 0;                                         /* no timeout */
-    f[31] = (uint8_t)ssc;
-    f[32] = (uint8_t)(ssc >> 8);
-    rc = iwm_sta_tx_mgmt(&g_sta, f, sizeof(f));
-    for (; rc == IWM_OK && us < 500000UL &&
-           xt_mgmt_us(13) == a0 && xt_mgmt_us(12) == d0 &&
-           xt_mgmt_us(10) == o0; us += 100UL) {
-        (void)iwm_rx_drain(&g_rxq);
-        d_delay(0, 100U);
-    }
-    dprintf(0,
-        "iwm: xtest addba-req tx rc %d ssn %u waited %lu ms action-to-us +%lu deauth +%lu disassoc +%lu\n",
-        rc, ssc >> 4, us / 1000UL, xt_mgmt_us(13) - a0, xt_mgmt_us(12) - d0,
-        xt_mgmt_us(10) - o0);
-    /* The newest Block Ack action frame from the AP: category 3, action 1 is
-     * the ADDBA Response (token, status le16, parameter set le16: A-MSDU bit 0,
-     * policy bit 1, TID bits 2-5, buffer size bits 6-15).  w18: token 31,
-     * status 0, parameter set 1003 = accepted, TID 0, 64 buffers. */
-    {
-        unsigned i, found = 0;
-        for (i = g_mgmtrx_n; i; --i) {
-            const struct iwm_mgmtrx *m = &g_mgmtrx[i - 1U];
-            if (m->fc0 == 0xd0U && m->body[0] == 3U) {
-                unsigned ps = (unsigned)m->body[5] | ((unsigned)m->body[6] << 8);
-                dprintf(0,
-                    "iwm: xtest addba-resp action %u token %02x status %u params %04x amsdu %u policy %u tid %u buf %u\n",
-                    (unsigned)m->body[1], (unsigned)m->body[2],
-                    (unsigned)m->body[3] | ((unsigned)m->body[4] << 8), ps,
-                    ps & 1U, (ps >> 1) & 1U, (ps >> 2) & 15U, ps >> 6);
-                found = 1;
-                break;
-            }
-        }
-        if (!found)
-            dprintf(0, "iwm: xtest addba-resp none received\n");
-    }
-}
-#endif
-
-/* w22: the AP lists this station as connected and shows no traffic from it, and
- * every frame sent so far is acknowledged at the radio level, yet nothing comes
- * back.  The 11 data frames of a run are too few for an access point's byte
- * counters to show (many display kilobytes).  The burst sends IWM_XT_BURST
- * frames, alternating the gateway ARP request and the Linux DHCPREQUEST, one
- * every IWM_XT_BURST_GAP_US, about 25 KB of 802.11 data at the default.  While
- * the station is still connected, the AP's client entry then shows whether its
- * receive counter moves: a counter that stays at 0 means the AP drops the frames
- * in software, a counter that moves means it accepts them and the missing
- * replies are the network's.  IWM_XT_BURST=0 drops the stage.  It runs only
- * when no earlier stage was answered. */
-#ifndef IWM_XT_BURST
-#define IWM_XT_BURST 120U
-#endif
-#ifndef IWM_XT_BURST_GAP_US
-#define IWM_XT_BURST_GAP_US 20000UL
-#endif
-#if IWM_XT_BURST
-static void xt_burst(void)
-{
-    uint8_t *const fr = g_xt_fr;
-    ULONG d0 = xt_data_to_us(), ok0 = g_data.rx_ok, rep0 = g_dhcp_replies;
-    ULONG pk0 = g_rxq.packets, acked0 = g_dq_ok, sent = 0, failed = 0, us;
-    uint16_t n;
-    unsigned i;
-    for (i = 0; i < IWM_XT_BURST; ++i) {
-        int rc;
-        n = (i & 1U) ?
-            iwm_data_dhcp_request_reboot(g_ad.mac, 0x698c0ee6UL, 0x9ea9U,
-                                         IWM_XT_IP, g_xt_cid, sizeof(g_xt_cid),
-                                         fr, sizeof(g_xt_fr)) :
-            iwm_data_arp_request(g_ad.mac, IWM_XT_IP, IWM_XT_GW, fr,
-                                 sizeof(g_xt_fr));
-        rc = n ? iwm_data_tx(&g_data, fr, n) : IWM_EINVAL;
-        if (rc == IWM_OK)
-            ++sent;
-        else
-            ++failed;
-        for (us = 0; us < IWM_XT_BURST_GAP_US; us += 100UL) {
-            (void)iwm_rx_drain(&g_rxq);
-            d_delay(0, 100U);
-        }
-    }
-    for (us = 0; us < 500000UL; us += 100UL) {         /* let the last ones end */
-        (void)iwm_rx_drain(&g_rxq);
-        d_delay(0, 100U);
-    }
-    dprintf(0,
-        "iwm: xtest burst queued %lu failed %lu (arp %u dhcp %u, %lu bytes of data frames) acked-by-ap +%lu | data-to-us +%lu rx-ok +%lu dhcp-replies +%lu rxq-pkts +%lu\n",
-        sent, failed, (IWM_XT_BURST + 1U) / 2U, IWM_XT_BURST / 2U,
-        (ULONG)(((IWM_XT_BURST + 1U) / 2U) * (26U + 8U + 28U) +
-                (IWM_XT_BURST / 2U) * (26U + 8U + 342U - 14U)),
-        (ULONG)(g_dq_ok - acked0), xt_data_to_us() - d0,
-        (ULONG)(g_data.rx_ok - ok0), (ULONG)(g_dhcp_replies - rep0),
-        (ULONG)(g_rxq.packets - pk0));
-}
-#endif
-
-static void xtest_suite(void)
-{
-    uint8_t *const fr = g_xt_fr;
-    ULONG start = g_sta.rate_base, got = 0, g1 = 0, ga = 0, g2 = 0, g3 = 0;
-    ULONG nul0 = xt_null_to_us();
-    uint16_t n;
-#if IWM_XT_SWEEP || IWM_XT_PROMISC || IWM_XT_TAIL
-    int rc;
-#endif
-#if IWM_XT_SWEEP
-    static const ULONG sweep[3] = {
-        IWM_RATE_CCK | IWM_RATE_PLCP_CCK_1M,     /* 1 Mbit/s CCK  */
-        IWM_RATE_PLCP_6M,                        /* 6 Mbit/s OFDM */
-        IWM_RATE_PLCP_9M                         /* 9 Mbit/s OFDM */
-    };
-    unsigned i;
-#endif
-    dprintf(0, "iwm: xtest start rate base %08lx mac %02x:%02x:%02x:%02x:%02x:%02x\n",
-            start, g_ad.mac[0], g_ad.mac[1], g_ad.mac[2], g_ad.mac[3],
-            g_ad.mac[4], g_ad.mac[5]);
-#if IWM_XT_ADDBA && IWM_XT_ADDBA_FIRST
-    addba_probe();
-#endif
-    n = iwm_data_dhcp_request_reboot(g_ad.mac, 0x698c0ee6UL, 0x9ea9U,
-                                     IWM_XT_IP, g_xt_cid, sizeof(g_xt_cid), fr,
-                                     sizeof(g_xt_fr));
-    if (n)
-        got += xt_run("dhcp-reboot-linux", fr, n);
-    n = iwm_data_arp_request(g_ad.mac, IWM_XT_IP, IWM_XT_GW, fr, sizeof(g_xt_fr));
-    if (n)
-        got += xt_run("arp-gateway", fr, n);
-    n = iwm_data_dhcp_discover_cid(g_ad.mac, 0x49570201UL, 0x0201U, 0, g_xt_cid,
-                                   sizeof(g_xt_cid), fr, sizeof(g_xt_fr));
-    if (n)
-        got += xt_run("dhcp-discover-cid", fr, n);
-    g1 = got;
-#if IWM_XT_ADDBA && !IWM_XT_ADDBA_FIRST
-    if (got == 0) {
-        addba_probe();
-        ga = xt_frames();
-        got += ga;
-    }
-#endif
-#if IWM_XT_SWEEP
-    for (i = 0; got == 0 && i < 3U; ++i) {
-        if (sweep[i] == start)
-            continue;
-        rc = iwm_sta_set_lq_rate(&g_sta, sweep[i]);
-        dprintf(0, "iwm: xtest sweep rate base %08lx lq rc %d\n", sweep[i], rc);
-        if (rc != IWM_OK)
-            continue;
-        got += xt_frames();
-    }
-    if (got == 0 && g_sta.rate_base != start) {
-        rc = iwm_sta_set_lq_rate(&g_sta, start);
-        dprintf(0, "iwm: xtest sweep over, rate base %08lx restored rc %d\n",
-                start, rc);
-    }
-#endif
-#if IWM_XT_PROMISC
-    if (got == 0) {
-        ULONG all0, us0, f0 = g_sta.filter_or;
-        rc = iwm_sta_set_filter(&g_sta, f0 | IWM_MAC_FILTER_IN_PROMISC);
-        dprintf(0, "iwm: xtest promisc on rc %d\n", rc);
-        all0 = xt_data_all();
-        us0 = xt_data_to_us();
-        dirrate_reset();
-        g_dr_on = 1;
-        if (rc == IWM_OK)
-            g2 = xt_frames();
-        g_dr_on = 0;
-        got += g2;
-        dirrate_log();
-        rc = iwm_sta_set_filter(&g_sta, f0);
-        dprintf(0,
-            "iwm: xtest promisc off rc %d data frames seen +%lu of them own-bss to-us +%lu\n",
-            rc, xt_data_all() - all0, xt_data_to_us() - us0);
-    }
-#endif
-#if IWM_XT_BURST
-    /* w23: the burst ran after the tail stage, with power management on and no
-     * PM bit in the frames (the firmware reported 4.47 s of sleep), and four QoS
-     * Nulls from the AP arrived during it, the first time more than one did.  It
-     * now runs before the tail stage, in the state of every earlier run. */
-    if (got == 0)
-        xt_burst();
-#endif
-#if IWM_XT_TAIL
-    if (got == 0) {
-        rc = iwm_sta_send_tail(&g_sta);
-        dprintf(0, "iwm: xtest tail (Linux #96-#99: power mgmt on, mcast x3) rc %d\n",
-                rc);
-        if (rc == IWM_OK)
-            g3 = xt_frames();
-        got += g3;
-        /* power management stays on after the tail commands; the DHCP probes
-         * that follow the suite ran with it on since d39.  Put it back. */
-        rc = iwm_sta_power_off(&g_sta);
-        dprintf(0, "iwm: xtest power management off again rc %d\n", rc);
-    }
-#endif
-    dprintf(0,
-        "iwm: xtest summary answered %lu (base %lu addba %lu promisc %lu tail %lu) null frames to us +%lu\n",
-        got, g1, ga, g2, g3, xt_null_to_us() - nul0);
-}
-#endif
-#endif
-
-/* d83: the driver's own DHCP/data probe after every association.  It was a
- * diagnostic for the data path (d24-d77); since d82 the OS/2 stack's DHCP
- * works, and the probe only delays the association IOCTL, sends DISCOVERs
- * with a fixed client id on open networks and fails (rc -7, port closed) on
- * WPA2.  -dIWM_DHCP_PROBE=1 brings it back. */
-#ifndef IWM_DHCP_PROBE
-#define IWM_DHCP_PROBE 0
-#endif
-
-static void run_dhcp_probe(void)
-{
-    g_rxlog_n = 0;
-    g_dhcp_replies = 0;
-    g_dhcp_stray = 0;
-    g_sta.txresp_n = 0;     /* the four slots were full of auth/assoc */
-#if IWM_DIAG
-    rxregs_log("pre-probe");
-    fwstat_take(0);
-    probe_delay();
-    probereq_test();
-#if IWM_XTEST
-    xtest_suite();
-#endif
-#endif
-    dhcp_probe_one(0, 0);
-    dhcp_probe_one(1, IWM_DHCP_BROADCAST);
-#if IWM_DIAG
-    fwstat_take(1);
-#endif
-    dprintf(0, "iwm: dhcp probe result unicast-reply %lu broadcast-reply %lu stray %lu\n",
-            g_probe_rep[0], g_probe_rep[1], g_dhcp_stray);
-    log_txresp();
-    log_data("probe");
-#if IWM_DIAG
-    fwstat_log();
-    rxdesc_log();
-    rxregs_log("probe");
-#endif
-}
+/* d86: the driver's own DHCP/data probe and the xtest suite (d24-d83)
+ * were removed; the OS/2 stack's DHCP has worked since d82. */
 
 /* w14: three of four association attempts ended in an authentication
  * timeout (fail 6, three requests, the firmware acknowledged every one) while
@@ -3400,10 +3042,6 @@ static void run_associate(void)
         g_as_resp_len = 0;
         cmdx_epoch();
         rxdiag_reset();
-#if IWM_DIAG
-        g_rxdesc_n = 0;
-        g_rxdesc_more = 0;
-#endif
         rc = iwm_assoc_start(&g_as, &g_as_bss, g_ad.ssid, g_ad.ssid_length, 0);
         for (us = 0; (g_as.state == IWM_AS_AUTH || g_as.state == IWM_AS_ASSOC) &&
                      us < IWM_AS_MAX_WAIT_US; us += 100UL) {
@@ -3447,9 +3085,6 @@ static void run_associate(void)
         dprintf(0, "iwm: assoc retry %u of %u after fail %u\n", attempt + 1U,
                 (unsigned)IWM_ASSOC_RETRIES, (unsigned)g_as.fail);
     }
-#if IWM_DHCP_PROBE
-    run_dhcp_probe();
-#endif
 }
 
 static int run_scan_probe(void)
@@ -3503,6 +3138,15 @@ static void start_runtime_firmware(void)
     iwm_sta_set_cmd_hook(&g_sta, cmdx_hook, 0);
 #endif
     iwm_data_init(&g_data, &g_tx);
+    if (!g_reorder_pool.vaddr) {
+        rc = d_dma_alloc(0, IWM_DATA_REORDER_BYTES, 4U, &g_reorder_pool);
+        dprintf(0, "iwm: reorder pool rc %d bytes %lu at %08lx\n", rc,
+                (ULONG)IWM_DATA_REORDER_BYTES,
+                (ULONG)(rc == IWM_OK ? g_reorder_pool.vaddr : 0));
+    }
+    if (g_reorder_pool.vaddr)
+        (void)iwm_data_reorder_bind(&g_data, g_reorder_pool.vaddr,
+                                    g_reorder_pool.size);
     iwm_d32_ndis_bind(&g_ndis, &g_ad);
     iwm_rt_fw_set_notif_hook(&g_rt, os2_notif, &g_sta);
     rc = iwm_rt_fw_prepare_paging(&g_rt);
@@ -3975,7 +3619,36 @@ static void oid_trace(ULONG fn, ULONG oid, ULONG len, int rc, ULONG st,
             v0, t->n);
 }
 
+static void ioctl_body(REQPACKET *prp);
+
+/* d100: serialize IOCTLs (see g_ioctl_busy).  A second caller yields until
+ * the first has finished; the flag is taken under the driver spinlock, so
+ * two processors cannot both take it. */
 void iwm_d32_ioctl(REQPACKET *prp)
+{
+    int queued = 0;
+    for (;;) {
+        iwm_d32_lock();
+        if (!g_ioctl_busy) {
+            g_ioctl_busy = 1;
+            iwm_d32_unlock();
+            break;
+        }
+        iwm_d32_unlock();
+        if (!queued) {
+            queued = 1;
+            ++g_ioctl_queued;
+        }
+        ++g_ioctl_queue_yields;
+        Dev32Help_Yield();
+    }
+    ioctl_body(prp);
+    iwm_d32_lock();
+    g_ioctl_busy = 0;
+    iwm_d32_unlock();
+}
+
+static void ioctl_body(REQPACKET *prp)
 {
     static struct iwm_os2_ioctl req;   /* static: see W112 note */
     void *data = 0;

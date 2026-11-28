@@ -152,6 +152,106 @@ static int ht_ampdu_from_ies(const uint8_t *ies, unsigned n)
     return -1;
 }
 
+/* d99: maximum A-MPDU length exponent from the AP's VHT capabilities
+ * element (191): capability bits 23-25.  -1 without the element.  Linux
+ * (iwl_mvm_sta_send_to_fw) takes it in place of the HT factor for a VHT
+ * peer; its 160 MHz capture sent station_flags 0x1c380000 (size 7) to this
+ * AP, d98 sent the HT factor 3 (64 KB): O1d's largest aggregates were 40-42
+ * MPDUs of about 1.5 KB. */
+static int vht_ampdu_from_ies(const uint8_t *ies, unsigned n)
+{
+    unsigned pos = IWM_80211_FIXED_LEN;
+    while (ies && pos + 2U <= n) {
+        unsigned l = ies[pos + 1U];
+        if (pos + 2U + l > n)
+            break;
+        if (ies[pos] == 191U && l >= 4U)
+            return (int)((ies[pos + 2U + 2U] >> 7) |
+                          ((ies[pos + 2U + 3U] & 3U) << 1));
+        pos += 2U + l;
+    }
+    return -1;
+}
+
+/* Select the widest usable channel from the AP's operation elements.  The
+ * firmware control-position encoding is distance from the center in 20 MHz
+ * steps, plus bit 2 when the control channel is above the center.  Thus the
+ * d87 AP's channel 149 in the 80 MHz block centered on 155 is position 1;
+ * the Linux capture's channel 161 in that same block is position 5. */
+static void channel_width_from_ies(struct iwm_sta *sta, const uint8_t *ies,
+                                   unsigned n)
+{
+    unsigned pos = IWM_80211_FIXED_LEN;
+    uint8_t ht_primary = 0, ht_info = 0, vht_width = 0, vht_center = 0;
+    uint8_t vht_center1 = 0;
+    sta->channel_width = IWM_STA_PHY_WIDTH_20;
+    sta->ctrl_pos = 0;
+#if defined(IWM_HT) && !IWM_HT
+    (void)ies;
+    (void)n;
+    return;
+#endif
+    while (ies && pos + 2U <= n) {
+        unsigned l = ies[pos + 1U];
+        const uint8_t *v = ies + pos + 2U;
+        if (pos + 2U + l > n)
+            break;
+        if (ies[pos] == 61U && l >= 2U) {
+            ht_primary = v[0];
+            ht_info = v[1];
+        } else if (ies[pos] == 192U && l >= 3U) {
+            vht_width = v[0];
+            vht_center = v[1];
+            vht_center1 = v[2];
+        }
+        pos += 2U + l;
+    }
+    if (IWM_CHANNEL_WIDTH_MAX >= 40U && ht_primary == sta->channel &&
+        (ht_info & 0x04U) &&
+        ((ht_info & 3U) == 1U || (ht_info & 3U) == 3U)) {
+        sta->channel_width = IWM_STA_PHY_WIDTH_40;
+        sta->ctrl_pos = (uint8_t)((ht_info & 3U) == 3U ? 4U : 0U);
+    }
+    if (IWM_CHANNEL_WIDTH_MAX >= 80U && sta->band5 &&
+        sta->channel_width == IWM_STA_PHY_WIDTH_40 &&
+        vht_width == 1U && vht_center) {
+        int d = (int)sta->channel - (int)vht_center;
+        unsigned ad = (unsigned)(d < 0 ? -d : d);
+        if (ad == 2U || ad == 6U) {
+            sta->channel_width = IWM_STA_PHY_WIDTH_80;
+            sta->ctrl_pos = (uint8_t)(((ad - 2U) / 4U) |
+                                      (d > 0 ? 4U : 0U));
+        }
+    }
+    /* d96: 160 MHz from the VHT operation element: channel width 1 with
+     * CCFS1 8 channels from CCFS0 (CCFS1 is the 160 MHz center), or the
+     * deprecated width 2 with CCFS0 as the center (that form skips the 80
+     * MHz step above, so 40 is accepted as its starting point).  80+80
+     * (CCFS1 more than 8 away) stays at 80.  Position: 20 MHz steps from
+     * the center, 0-3, plus 4 above it, as at 80 MHz.  The fradypondfarms
+     * AP: channel 36, CCFS0 42, CCFS1 50 -> position 3 (Linux sent 3). */
+    if (IWM_CHANNEL_WIDTH_MAX >= 160U && sta->band5 &&
+        sta->channel_width >= IWM_STA_PHY_WIDTH_40) {
+        uint8_t c160 = 0;
+        if (vht_width == 1U && vht_center1 &&
+            sta->channel_width == IWM_STA_PHY_WIDTH_80 &&
+            (vht_center1 == (uint8_t)(vht_center + 8U) ||
+             vht_center == (uint8_t)(vht_center1 + 8U)))
+            c160 = vht_center1;
+        else if (vht_width == 2U && vht_center)
+            c160 = vht_center;
+        if (c160) {
+            int d = (int)sta->channel - (int)c160;
+            unsigned ad = (unsigned)(d < 0 ? -d : d);
+            if (ad == 2U || ad == 6U || ad == 10U || ad == 14U) {
+                sta->channel_width = IWM_STA_PHY_WIDTH_160;
+                sta->ctrl_pos = (uint8_t)(((ad - 2U) / 4U) |
+                                          (d > 0 ? 4U : 0U));
+            }
+        }
+    }
+}
+
 /* AP timestamp + dtim_offs, 64 bit, from the little-endian field. */
 static void tsf_add(uint8_t *out, const uint8_t *tsf, uint32_t offs)
 {
@@ -240,11 +340,13 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
         memcpy(out + c->bssid_off, sta->bssid, 6);
     }
     if (c->flags & IWM_SS_PHY_CHAN) {
-        if (c->len < IWM_STA_PHY_BAND_OFF + 1U)
+        if (c->len < IWM_STA_PHY_CTRL_OFF + 1U)
             return IWM_EFORMAT;
         put_le32(out + IWM_STA_PHY_CHAN_OFF, sta->channel);
         out[IWM_STA_PHY_BAND_OFF] = sta->band5 ? IWM_STA_PHY_BAND_5
                                                 : IWM_STA_PHY_BAND_24;
+        out[IWM_STA_PHY_WIDTH_OFF] = sta->channel_width;
+        out[IWM_STA_PHY_CTRL_OFF] = sta->ctrl_pos;
     }
     if (c->flags & IWM_SS_MACCTX) {
         if (c->len < IWM_STA_MAC_AID_OFF + 4U)
@@ -287,9 +389,18 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
     if ((c->flags & IWM_SS_STAHT) && sta->ht_ampdu_valid &&
         c->len >= IWM_STA_STAFLAGS_OFF + 4U) {
         uint32_t f = iwm_get_le32(out + IWM_STA_STAFLAGS_OFF);
-        f &= ~((7UL << 19) | (7UL << 23));
-        f |= ((uint32_t)(sta->ht_ampdu & 3U) << 19) |
-             ((uint32_t)((sta->ht_ampdu >> 2) & 7U) << 23);
+        unsigned fat = sta->channel_width == IWM_STA_PHY_WIDTH_160 ?
+                       IWM_STA_FLG_FAT_160 :
+                       sta->channel_width == IWM_STA_PHY_WIDTH_80 ?
+                       IWM_STA_FLG_FAT_80 :
+                       (sta->channel_width == IWM_STA_PHY_WIDTH_40 ?
+                        IWM_STA_FLG_FAT_40 : IWM_STA_FLG_FAT_20);
+        unsigned size = sta->vht_ampdu >= 0 ? (unsigned)sta->vht_ampdu & 7U
+                                             : (unsigned)(sta->ht_ampdu & 3U);
+        f &= ~((7UL << 19) | (7UL << 23) | IWM_STA_FLG_FAT_MASK);
+        f |= ((uint32_t)size << 19) |
+             ((uint32_t)((sta->ht_ampdu >> 2) & 7U) << 23) |
+             ((uint32_t)fat << IWM_STA_FLG_FAT_POS);
         put_le32(out + IWM_STA_STAFLAGS_OFF, f);
     }
     /* Multicast filter: the third address is the solicited-node multicast
@@ -302,8 +413,20 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
         out[IWM_STA_MC3_OFF + 4U] = sta->mac[4];
         out[IWM_STA_MC3_OFF + 5U] = sta->mac[5];
     }
-    /* Initial rates: Linux's table alternates antenna A and B. */
-    if ((c->flags & IWM_SS_LQ) && sta->rate_base &&
+    /* Initial rates: Linux's table alternates antenna A and B.  d86: after
+     * association, the table built from the AP's rates. */
+    if ((c->flags & IWM_SS_LQ) && sta->lq_use && sta->lq_valid &&
+        c->len >= IWM_STA_LQ_RATE_OFF + 4U * IWM_STA_LQ_RATES) {
+        unsigned k;
+        for (k = 0; k < IWM_STA_LQ_RATES; ++k) {
+            unsigned p = (unsigned)sta->lq_start + k;
+            if (p >= IWM_STA_LQ_RATES)
+                p = IWM_STA_LQ_RATES - 1U;
+            put_le32(out + IWM_STA_LQ_RATE_OFF + 4U * k, sta->lq[p]);
+        }
+        out[IWM_STA_LQ_MIMO_OFF] = sta->lq_start < sta->lq_mimo ?
+                                   (uint8_t)(sta->lq_mimo - sta->lq_start) : 0;
+    } else if ((c->flags & IWM_SS_LQ) && sta->rate_base &&
         c->len >= IWM_STA_LQ_RATE_OFF + 4U * IWM_STA_LQ_RATES) {
         unsigned k;
         for (k = 0; k < IWM_STA_LQ_RATES; ++k)
@@ -394,11 +517,189 @@ static int run_set(struct iwm_sta *sta, const struct iwm_sta_seq_cmd *t,
     return IWM_OK;
 }
 
+/* d100: VHT/HT data bits per subcarrier and symbol x 6, MCS 0-9, and data
+ * subcarriers per width (20/40/80/160 MHz). */
+static const uint8_t g_mcs_b6[10] = { 3, 6, 9, 12, 18, 24, 27, 30, 36, 40 };
+static const uint16_t g_nsd[4] = { 52, 108, 234, 468 };
+
+uint32_t iwm_rate_kbps(uint32_t r)
+{
+    unsigned mcs, nss;
+    if (r & IWM_RATE_VHT) {
+        mcs = (unsigned)(r & 0x0fU);
+        nss = (unsigned)((r >> 4) & 3U) + 1U;
+    } else if (r & IWM_RATE_HT) {
+        mcs = (unsigned)(r & 0x1fU);
+        nss = (mcs >> 3) + 1U;
+        mcs &= 7U;
+    } else if (r & IWM_RATE_CCK) {
+        switch (r & 0xffU) {
+        case 10U:  return 1000UL;
+        case 20U:  return 2000UL;
+        case 55U:  return 5500UL;
+        case 110U: return 11000UL;
+        default:   return 0;
+        }
+    } else {
+        switch (r & 0x0fU) {
+        case 0x0dU: return 6000UL;
+        case 0x0fU: return 9000UL;
+        case 0x05U: return 12000UL;
+        case 0x07U: return 18000UL;
+        case 0x09U: return 24000UL;
+        case 0x0bU: return 36000UL;
+        case 0x01U: return 48000UL;
+        case 0x03U: return 54000UL;
+        default:    return 0;
+        }
+    }
+    if (mcs > 9U)
+        return 0;
+    /* symbol 4.0 us, 3.6 us with short GI (units of 100 ns) */
+    return (uint32_t)g_nsd[(r >> 11) & 3U] * g_mcs_b6[mcs] * nss * 10000UL /
+           (6UL * ((r & IWM_RATE_SGI) ? 36UL : 40UL));
+}
+
+/* Base-table entry that carries rate r, or IWM_STA_LQ_RATES. */
+static unsigned lq_index(const struct iwm_sta *sta, uint32_t r)
+{
+    unsigned k;
+    for (k = 0; k < IWM_STA_LQ_RATES; ++k)
+        if (sta->lq[k] == r)
+            return k;
+    return IWM_STA_LQ_RATES;
+}
+
+/* Close entry k's window into lq_sr[k]; returns the ratio (percent). */
+static int lq_close(struct iwm_sta *sta, unsigned k)
+{
+    int sr = sta->lq_att[k] ?
+             (int)((uint32_t)sta->lq_succ[k] * 100UL / sta->lq_att[k]) : 0;
+    sta->lq_sr[k] = (int8_t)sr;
+    sta->lq_age[k] = 0;
+    sta->lq_att[k] = 0;
+    sta->lq_succ[k] = 0;
+    return sr;
+}
+
+/* One decision for the entry in use, after Linux rs_get_rate_action().
+ * low = the next entry down the table (slower), high = the next one up. */
+static void lq_eval(struct iwm_sta *sta)
+{
+    unsigned cur = sta->lq_start, k;
+    int sr = lq_close(sta, cur), action = 0;   /* +1 down, -1 up */
+    int has_low = cur + 1U < IWM_STA_LQ_RATES - 1U &&
+                  iwm_rate_kbps(sta->lq[cur + 1U]) != 0;
+    int has_high = cur > 0U;
+    uint32_t cur_tpt = (uint32_t)sr * iwm_rate_kbps(sta->lq[cur]);
+    uint32_t low_tpt = 0, high_tpt = 0;
+    int low_ok = 0, high_ok = 0, forced = 0;
+    ++sta->lq_decisions;
+    for (k = 0; k < IWM_STA_LQ_RATES; ++k)
+        if (k != cur && sta->lq_sr[k] >= 0 && ++sta->lq_age[k] > IWM_LQ_STALE)
+            sta->lq_sr[k] = -1;
+    if (!IWM_LQ_ADAPT || sta->lq_pending)
+        return;
+    if (has_low && sta->lq_sr[cur + 1U] >= 0) {
+        low_ok = 1;
+        low_tpt = (uint32_t)sta->lq_sr[cur + 1U] *
+                  iwm_rate_kbps(sta->lq[cur + 1U]);
+    }
+    if (has_high && sta->lq_sr[cur - 1U] >= 0) {
+        high_ok = 1;
+        high_tpt = (uint32_t)sta->lq_sr[cur - 1U] *
+                   iwm_rate_kbps(sta->lq[cur - 1U]);
+    }
+    if (sr <= IWM_LQ_SR_FORCE_DOWN) {
+        action = has_low ? 1 : 0;
+        forced = 1;
+    } else if (has_high && !high_ok && (!low_ok || low_tpt < cur_tpt)) {
+        action = -1;                  /* no data above: try it */
+    } else if (high_ok && high_tpt > cur_tpt) {
+        action = -1;
+    } else if (low_ok && high_ok && low_tpt < cur_tpt && high_tpt < cur_tpt) {
+        action = 0;
+    } else if (low_ok && low_tpt > cur_tpt) {
+        action = 1;
+    } else if (!low_ok && has_low) {
+        action = 1;
+    }
+    if (action > 0 && !forced &&
+        (sr >= IWM_LQ_SR_NO_DOWN ||
+         cur_tpt > 100UL * iwm_rate_kbps(sta->lq[cur + 1U])))
+        action = 0;
+    if (action)
+        sta->lq_pending = (int8_t)action;
+    else
+        ++sta->lq_hold;
+}
+
+/* Count a result against the entry that carried rate r; r = 0 (no A-MPDU
+ * TX response seen yet): the entry in use.  A rate that is not in the table
+ * (an EAPOL frame at its fixed rate, for one) is only counted as a miss. */
+static void lq_account(struct iwm_sta *sta, uint32_t r, unsigned att,
+                       unsigned succ)
+{
+    unsigned k = r ? lq_index(sta, r) : sta->lq_start;
+    if (!sta->lq_valid || !sta->lq_use)
+        return;
+    if (k >= IWM_STA_LQ_RATES) {
+        ++sta->lq_attr_miss;
+        return;
+    }
+    sta->lq_att[k] = (uint16_t)IWM_MIN((uint32_t)sta->lq_att[k] + att, 0xffffUL);
+    sta->lq_succ[k] = (uint16_t)IWM_MIN((uint32_t)sta->lq_succ[k] + succ,
+                                        0xffffUL);
+    if (sta->lq_att[k] < IWM_LQ_WINDOW)
+        return;
+    if (k == sta->lq_start)
+        lq_eval(sta);
+    else
+        (void)lq_close(sta, k);
+}
+
+/* d98: BA notification, old TX API (struct iwl_mvm_ba_notif, 28 bytes):
+ * +20 le16 scd_flow (queue), +22 le16 scd_ssn (first unresolved frame,
+ * a queue index), +24 u8 txed, +25 u8 txed_2_done.  Linux reclaims to
+ * scd_ssn here and feeds txed/txed_2_done to rate scaling; the L1b capture
+ * showed the next BA starting at the previous scd_ssn in 97.7 % of 17198
+ * pairs.  Until d98 only the TX responses reclaimed, one aggregate late. */
+static void ba_notif(struct iwm_sta *sta, const uint8_t *payload,
+                     uint32_t len)
+{
+    unsigned flow, txed, done;
+    if (len < 26U)
+        return;
+    flow = iwm_get_le16(payload + 20);
+    txed = payload[24];
+    done = payload[25];
+    if (done > txed)
+        done = txed;
+    ++sta->ba_notifs;
+    sta->ba_mpdus += txed;
+    sta->ba_acked += done;
+    if (txed && !done)
+        ++sta->ba_all_lost;
+    else if (done < txed)
+        ++sta->ba_partial;
+    if (flow == IWM_TX_DATA_QUEUE)
+        sta->ba_reclaimed += iwm_tx_reclaim_to(sta->tx, flow,
+                                               iwm_get_le16(payload + 22));
+    /* d100: Linux iwl_mvm_rs_tx_status(): "ampdu_ack_len = 0 marks no BA was
+     * received. For TLC, treat it as a single frame loss" (rs.c; the first
+     * line is in the L1 capture's iwl-src-ba.txt, the rest is from the
+     * kernel source).  d99 counted all txed MPDUs of such a BA as lost.
+     * The rate is the one the A-MPDU's TX response reported (Linux:
+     * tid_data->rate_n_flags). */
+    if (txed)
+        lq_account(sta, sta->lq_agg_rate, done ? txed : 1U, done);
+}
+
 void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
                    const uint8_t *payload, uint32_t len)
 {
     struct iwm_sta *sta = (struct iwm_sta *)ctx;
-    unsigned q;
+    unsigned q, frames;
     if (!sta)
         return;
     if (group <= 1U && cmd == IWM_STA_CMD_TIME_EVENT_NOTIF) {
@@ -408,12 +709,53 @@ void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
                IWM_MIN(len, (uint32_t)sizeof(sta->te_notif)));
         return;
     }
+    if (group == 0U && cmd == 0x18U && sta->ba_pending &&
+        seq == sta->ba_seq) {
+        iwm_tx_cmd_done(sta->tx, seq);
+        sta->ba_status = len >= 4U ? iwm_get_le32(payload) : 0;
+        sta->ba_rc = (len >= 4U && (sta->ba_status & 1UL)) ? IWM_OK : IWM_EIO;
+        sta->ba_pending = 0;
+        sta->ba_done = 1;
+        return;
+    }
+    if (group == 0U && cmd == 0x18U && sta->tx_ba_pending &&
+        seq == sta->tx_ba_seq) {
+        iwm_tx_cmd_done(sta->tx, seq);
+        sta->tx_ba_status = len >= 4U ? iwm_get_le32(payload) : 0;
+        sta->tx_ba_rc = (len >= 4U && (sta->tx_ba_status & 1UL)) ?
+                        IWM_OK : IWM_EIO;
+        sta->tx_ba_pending = 0;
+        sta->tx_ba_done = 1;
+        if (sta->tx_ba_rc == IWM_OK)
+            sta->tx_ba_active = 1;
+        return;
+    }
+    if (group == 0U && cmd == IWM_STA_CMD_BA_NOTIF) {
+        ba_notif(sta, payload, len);
+        return;
+    }
     if (group != 0 || cmd != IWM_TX_CMD_TX)
         return;
     seq &= 0x7fffU;
     q = (seq >> 8) & 0x1fU;
     if (q != IWM_TX_DATA_QUEUE && q != IWM_TX_MGMT_QUEUE)
         return;
+    /* In an A-MPDU the response sequence can name the first TFD.  Firmware's
+     * SCD SSN names the first unconsumed QoS sequence, so reclaim through
+     * SSN-1.  Queue indices and QoS sequence numbers both start at zero for
+     * each association and advance once per queued data frame. */
+    /* d92: the SSN follows the status array: offset 36 + 4 * frame_count
+     * (Linux iwl_mvm_get_scd_ssn()).  It was read at 40, right only for a
+     * single-frame response; in an A-MPDU response that is the second
+     * frame's status entry, so the reclaim point was wrong for every
+     * aggregate (m6: 25 stale data responses). */
+    if (q == IWM_TX_DATA_QUEUE && payload[0] &&
+        len >= 36U + 4U * (uint32_t)payload[0] + 4U) {
+        uint16_t ssn = (uint16_t)(iwm_get_le32(payload + 36U +
+                                               4U * (uint32_t)payload[0]) &
+                                  0x0fffU);
+        seq = (uint16_t)((q << 8) | ((ssn - 1U) & 0xffU));
+    }
     iwm_tx_frame_done(sta->tx, seq);
     if (sta->txresp_n < IWM_STA_TXRESP_LOG) {
         sta->txresp_seq[sta->txresp_n] = seq;
@@ -423,6 +765,128 @@ void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         ++sta->txresp_n;
     }
     ++sta->tx_resp;
+    if (q != IWM_TX_DATA_QUEUE || len < 38U)
+        return;
+    frames = payload[0] ? payload[0] : 1U;
+    if (frames != 1U) {
+        /* d92: an A-MPDU response is not a per-frame result.  Its entries
+         * mark frames the scheduler postponed or re-queued (they are sent
+         * again), not frames the AP missed; Linux takes the aggregate result
+         * from the BA notification (0xc5), not from here.  d100: its initial
+         * rate is the rate of the aggregate the next BA reports. */
+        sta->lq_agg_rate = iwm_get_le32(payload + 4);
+        return;
+    }
+    /* One frame: TX_STATUS in the low byte (1 = success, 0x0201 on every
+     * acknowledged frame, aggregation queue included), failure_frame =
+     * retries.  Each table entry is tried once, so the initial rate had one
+     * attempt, and it succeeded only with no retry (d100). */
+    sta->lq_last_rate = iwm_get_le32(payload + 4);
+    lq_account(sta, sta->lq_last_rate, 1U,
+               (payload[3] == 0 &&
+                (iwm_get_le16(payload + 36) & 0xffU) == 1U) ? 1U : 0U);
+}
+
+int iwm_sta_rx_ba_start(struct iwm_sta *sta, uint8_t tid, uint16_t ssn,
+                        uint16_t window)
+{
+    static uint8_t cmd[48];
+    uint16_t seq = 0;
+    int rc;
+    if (!sta || !sta->tx)
+        return IWM_EINVAL;
+    if (sta->phase != IWM_STP_UP)
+        return IWM_ESTATE;
+    if (sta->ba_pending || sta->ba_done)
+        return IWM_EBUSY;
+    if (tid >= 16U || window == 0U || window > 64U)
+        return IWM_ERANGE;
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = 1;                         /* STA_MODE_MODIFY */
+    cmd[16] = 0;                        /* AP station id */
+    cmd[17] = 0x08;                     /* STA_MODIFY_ADD_BA_TID */
+    cmd[28] = tid;
+    put_le16(cmd + 30, (uint16_t)(ssn & 0x0fffU));
+    put_le16(cmd + 44, window);
+    rc = iwm_tx_send_cmd(sta->tx, 0x18U, 0, cmd, sizeof(cmd), &seq);
+    if (rc != IWM_OK)
+        return rc;
+    sta->ba_tid = tid;
+    sta->ba_ssn = (uint16_t)(ssn & 0x0fffU);
+    sta->ba_window = window;
+    sta->ba_seq = seq;
+    sta->ba_status = 0;
+    sta->ba_rc = IWM_EBUSY;
+    sta->ba_pending = 1;
+    return IWM_OK;
+}
+
+int iwm_sta_rx_ba_result(struct iwm_sta *sta, uint8_t *tid,
+                         uint32_t *status)
+{
+    int rc;
+    if (!sta)
+        return IWM_EINVAL;
+    if (!sta->ba_done)
+        return IWM_EBUSY;
+    if (tid)
+        *tid = sta->ba_tid;
+    if (status)
+        *status = sta->ba_status;
+    rc = (int)sta->ba_rc;
+    sta->ba_done = 0;
+    sta->ba_status = 0;
+    return rc;
+}
+
+int iwm_sta_tx_ba_start(struct iwm_sta *sta, uint8_t tid)
+{
+    static uint8_t cmd[48];
+    uint16_t seq = 0;
+    uint16_t tid_disable;
+    int rc;
+    if (!sta || !sta->tx)
+        return IWM_EINVAL;
+    if (sta->phase != IWM_STP_UP)
+        return IWM_ESTATE;
+    if (tid >= 16U)
+        return IWM_ERANGE;
+    if (sta->tx_ba_pending || sta->tx_ba_done || sta->tx_ba_active)
+        return IWM_EBUSY;
+    memset(cmd, 0, sizeof(cmd));
+    tid_disable = (uint16_t)(0xffffU & ~(1U << tid));
+    cmd[0] = 1;                         /* STA_MODE_MODIFY */
+    put_le16(cmd + 2, tid_disable);
+    cmd[16] = 0;                        /* AP station id */
+    cmd[17] = 0x82;                     /* QUEUES | TID_DISABLE_TX */
+    put_le32(cmd + 40, IWM_TX_QMASK);
+    rc = iwm_tx_send_cmd(sta->tx, 0x18U, 0, cmd, sizeof(cmd), &seq);
+    if (rc != IWM_OK)
+        return rc;
+    sta->tx_ba_tid = tid;
+    sta->tx_ba_seq = seq;
+    sta->tx_ba_status = 0;
+    sta->tx_ba_rc = IWM_EBUSY;
+    sta->tx_ba_pending = 1;
+    return IWM_OK;
+}
+
+int iwm_sta_tx_ba_result(struct iwm_sta *sta, uint8_t *tid,
+                          uint32_t *status)
+{
+    int rc;
+    if (!sta)
+        return IWM_EINVAL;
+    if (!sta->tx_ba_done)
+        return IWM_EBUSY;
+    if (tid)
+        *tid = sta->tx_ba_tid;
+    if (status)
+        *status = sta->tx_ba_status;
+    rc = (int)sta->tx_ba_rc;
+    sta->tx_ba_done = 0;
+    sta->tx_ba_status = 0;
+    return rc;
 }
 
 int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
@@ -448,6 +912,7 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
 #endif
     if (!sta->channel)
         return sta->rc = IWM_ENOTSUP;   /* not a supported 2.4 / 5 GHz channel */
+    channel_width_from_ies(sta, bss->ies, bss->ie_length);
     memcpy(sta->mac, mac, 6);
     memcpy(sta->bssid, bss->bssid, 6);
     sta->beacon_int = (uint16_t)(bss->beacon_period ? bss->beacon_period : 100U);
@@ -458,6 +923,29 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     sta->sync_count = 0;
     memset(sta->sync_tsf, 0, sizeof(sta->sync_tsf));
     sta->dtim_period = tim_period_from_ies(bss->ies, bss->ie_length);
+    sta->lq_use = 0;                  /* d86: built at association */
+    sta->lq_valid = 0;
+    sta->lq_vht = 0;
+    sta->lq_start = 0;
+    sta->lq_pending = 0;
+    memset(sta->lq_att, 0, sizeof(sta->lq_att));
+    memset(sta->lq_succ, 0, sizeof(sta->lq_succ));
+    memset(sta->lq_sr, 0xff, sizeof(sta->lq_sr));
+    memset(sta->lq_age, 0, sizeof(sta->lq_age));
+    sta->lq_agg_rate = 0;
+    sta->lq_decisions = 0;
+    sta->lq_hold = 0;
+    sta->lq_attr_miss = 0;
+    sta->ba_notifs = 0;
+    sta->ba_mpdus = 0;
+    sta->ba_acked = 0;
+    sta->ba_reclaimed = 0;
+    sta->ba_all_lost = 0;
+    sta->ba_partial = 0;
+    sta->lq_updates = 0;
+    sta->lq_down = 0;
+    sta->lq_up = 0;
+    sta->lq_last_rate = 0;
     sta->rate_base = IWM_RATE_AUTO ?
                      iwm_sta_rate_from_ies(bss->ies, bss->ie_length) : 0UL;
     sta->ofdm_ack = 0;
@@ -470,6 +958,9 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
         sta->ht_ampdu_valid = ap >= 0;
         sta->ht_ampdu = (uint8_t)(ap >= 0 ? ap : 0);
     }
+    sta->vht_ampdu = (int8_t)(sta->band5 ?
+                              vht_ampdu_from_ies(bss->ies, bss->ie_length) :
+                              -1);
     sta->te_id = 0;
     sta->te_active = 0;
     sta->te_started = 0;
@@ -481,6 +972,15 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     sta->tx_sent = 0;
     sta->tx_resp = 0;
     sta->txresp_n = 0;
+    sta->ba_pending = 0;
+    sta->ba_done = 0;
+    sta->ba_status = 0;
+    sta->ba_rc = IWM_OK;
+    sta->tx_ba_pending = 0;
+    sta->tx_ba_done = 0;
+    sta->tx_ba_active = 0;
+    sta->tx_ba_status = 0;
+    sta->tx_ba_rc = IWM_OK;
     /* From here on a teardown is needed even if a command fails. */
     sta->phase = IWM_STP_PREPARED;
     rc = run_set(sta, iwm_sta_seq_pre, IWM_STA_PRE);
@@ -546,6 +1046,48 @@ int iwm_sta_set_lq_rate(struct iwm_sta *sta, uint32_t rate_base)
     return send_one(sta, c);
 }
 
+int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
+{
+    const struct iwm_sta_seq_cmd *c = 0;
+    int8_t step;
+    unsigned i;
+    int rc;
+    if (!sta)
+        return IWM_EINVAL;
+    if (!sta->lq_pending)
+        return IWM_OK;
+    if (sta->phase != IWM_STP_UP || !sta->lq_valid || !sta->lq_use)
+        return IWM_ESTATE;
+    for (i = 0; i < IWM_STA_UP; ++i)
+        if (iwm_sta_seq_up[i].id == 0x04eU) {
+            c = &iwm_sta_seq_up[i];
+            break;
+        }
+    if (!c)
+        return IWM_ENOTSUP;
+    step = sta->lq_pending;
+    sta->lq_pending = 0;
+    if (step > 0 && sta->lq_start < IWM_STA_LQ_RATES - 2U) {
+        ++sta->lq_start;
+        ++sta->lq_down;
+    } else if (step < 0 && sta->lq_start) {
+        --sta->lq_start;
+        ++sta->lq_up;
+    } else {
+        return IWM_OK;
+    }
+    rc = send_one(sta, c);
+    if (rc == IWM_OK) {
+        ++sta->lq_updates;
+    } else {
+        if (step > 0)
+            --sta->lq_start;
+        else
+            ++sta->lq_start;
+    }
+    return rc;
+}
+
 int iwm_sta_send_tail(struct iwm_sta *sta)
 {
     if (!sta)
@@ -578,6 +1120,169 @@ int iwm_sta_set_filter(struct iwm_sta *sta, uint32_t filter_or)
     return send_one(sta, &iwm_sta_seq_tail[0]);
 }
 
+/* d86: legacy rate (500 kbit/s units) -> rate_n_flags without antenna */
+static uint32_t legacy_code(unsigned r)
+{
+    switch (r) {
+    case 2U:   return IWM_RATE_CCK | 0x0aUL;
+    case 4U:   return IWM_RATE_CCK | 0x14UL;
+    case 11U:  return IWM_RATE_CCK | 0x37UL;
+    case 22U:  return IWM_RATE_CCK | 0x6eUL;
+    case 12U:  return 0x0dUL;
+    case 18U:  return 0x0fUL;
+    case 24U:  return 0x05UL;
+    case 36U:  return 0x07UL;
+    case 48U:  return 0x09UL;
+    case 72U:  return 0x0bUL;
+    case 96U:  return 0x01UL;
+    case 108U: return 0x03UL;
+    default:   return 0;
+    }
+}
+
+int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
+                             unsigned n, int ht_allowed)
+{
+    static const uint8_t order[12] = { 108, 96, 72, 48, 36, 24, 18, 12,
+                                       22, 11, 4, 2 };
+    unsigned pos = 0, i, k = 0, have_ht = 0, have_vht = 0;
+    unsigned streams = 0, vht_streams = 0, vht_hi = 0, hi;
+    uint16_t htcap = 0;
+    uint32_t vcap = 0;
+    uint8_t rset[128];
+    uint32_t pad, ant;
+    if (!sta || (!ies && n))
+        return IWM_EINVAL;
+    memset(rset, 0, sizeof(rset));
+    while (pos + 2U <= n) {
+        unsigned l = ies[pos + 1U];
+        const uint8_t *v = ies + pos + 2U;
+        if (pos + 2U + l > n)
+            break;
+        if (ies[pos] == 1U || ies[pos] == 50U) {
+            for (i = 0; i < l; ++i)
+                rset[v[i] & 0x7fU] = 1;
+        } else if (ies[pos] == 45U && l >= 26U) {
+            have_ht = 1;
+            htcap = (uint16_t)(v[0] | (v[1] << 8));
+            streams = v[3 + 1] ? 2U : (v[3] ? 1U : 0U);  /* rx MCS bitmap */
+        } else if (ies[pos] == 191U && l >= 12U) {
+            uint16_t map = (uint16_t)(v[4] | (v[5] << 8));
+            unsigned m0 = map & 3U, m1 = (map >> 2) & 3U;
+            have_vht = 1;
+            vcap = iwm_get_le32(v);
+            if (m0 != 3U) {
+                vht_streams = 1;
+                vht_hi = m0 == 0U ? 7U : (m0 == 1U ? 8U : 9U);
+            }
+            if (m1 != 3U) {
+                unsigned h1 = m1 == 0U ? 7U : (m1 == 1U ? 8U : 9U);
+                vht_streams = 2;
+                if (h1 < vht_hi)
+                    vht_hi = h1;
+            }
+        }
+        pos += 2U + l;
+    }
+    /* d99: the association response always carries the AP's VHT
+     * capabilities; the scan copy of the beacon may be cut before them
+     * ("ies 228 of 345"). */
+    if (have_vht && sta->band5)
+        sta->vht_ampdu = (int8_t)((vcap >> 23) & 7U);
+    sta->lq_valid = 0;
+    sta->lq_mimo = 0;
+    sta->lq_ht = 0;
+    sta->lq_vht = 0;
+    sta->lq_start = 0;
+    sta->lq_pending = 0;
+    memset(sta->lq_att, 0, sizeof(sta->lq_att));
+    memset(sta->lq_succ, 0, sizeof(sta->lq_succ));
+    memset(sta->lq_sr, 0xff, sizeof(sta->lq_sr));
+    memset(sta->lq_age, 0, sizeof(sta->lq_age));
+    sta->lq_agg_rate = 0;
+    if (have_vht && ht_allowed && vht_streams &&
+        sta->channel_width >= IWM_STA_PHY_WIDTH_40) {
+        uint32_t ext = IWM_RATE_VHT | IWM_RATE_LINUX_B30 |
+                       IWM_RATE_ANT_AB |
+                       (sta->channel_width == IWM_STA_PHY_WIDTH_160 ?
+                        IWM_RATE_WIDTH_160 :
+                        sta->channel_width == IWM_STA_PHY_WIDTH_80 ?
+                        IWM_RATE_WIDTH_80 : IWM_RATE_WIDTH_40) |
+                       ((htcap & 1U) ? IWM_RATE_LDPC : 0UL);
+        unsigned stbc = (htcap >> 8) & 3U;
+        if (IWM_VHT_SGI &&
+            ((sta->channel_width == IWM_STA_PHY_WIDTH_80 && (vcap & 0x20UL)) ||
+             (sta->channel_width == IWM_STA_PHY_WIDTH_160 && (vcap & 0x40UL))))
+            ext |= IWM_RATE_SGI;
+        hi = vht_hi > 9U ? 9U : vht_hi;
+        sta->lq_vht = 1;
+        sta->lq_ht = (uint8_t)(vht_streams > 1U ? 2U : 1U);
+        /* VHT encodes NSS2 in bit 4; unlike HT, the MCS stays 0..9.
+         * d100: up to IWM_LQ_MIMO_MAX two-stream MCS, each faster than the
+         * one-stream top MCS (2 x bits > bits of hi), then one stream with
+         * room left for the two legacy rates below. */
+        if (vht_streams > 1U) {
+            for (i = hi; k < IWM_LQ_MIMO_MAX &&
+                         2U * g_mcs_b6[i] > g_mcs_b6[hi]; --i) {
+                sta->lq[k++] = ext | IWM_RATE_VHT_NSS2 | i;
+                ++sta->lq_mimo;
+                if (i == 0U)
+                    break;
+            }
+        }
+        for (i = hi; k < IWM_STA_LQ_RATES - 2U; --i) {
+            uint32_t siso = (ext & ~(IWM_RATE_VHT_NSS2 | IWM_RATE_STBC));
+            if (stbc)
+                siso |= IWM_RATE_STBC;
+            sta->lq[k++] = siso | i;
+            if (i == 0U)
+                break;
+        }
+    } else if (have_ht && ht_allowed && streams) {
+        uint32_t ext = IWM_RATE_HT | IWM_RATE_LINUX_B30 |
+                       ((htcap & 1U) ? IWM_RATE_LDPC : 0UL) |
+                       (sta->channel_width == IWM_STA_PHY_WIDTH_40 ?
+                        IWM_RATE_WIDTH_40 : 0UL);
+        unsigned stbc = (htcap >> 8) & 3U;      /* AP receives STBC */
+        hi = IWM_LQ_HT_MAX > 15U ? 15U : IWM_LQ_HT_MAX;
+        if (streams < 2U && hi > 7U)
+            hi = 7U;
+        sta->lq_ht = (uint8_t)(hi > 7U ? 2U : 1U);
+        /* the two highest MIMO2 MCS from hi (8-15): both antennas, no STBC */
+        for (i = hi; i > 7U && k < 2U; --i) {
+            sta->lq[k++] = ext | IWM_RATE_ANT_AB | i;
+            ++sta->lq_mimo;
+        }
+        /* SISO MCS 7..0 (or hi..0): STBC on both antennas when the AP takes
+         * it, else alternating single antennas */
+        for (i = hi > 7U ? 7U : hi; k < IWM_STA_LQ_RATES; --i) {
+            ant = stbc ? (IWM_RATE_ANT_AB | IWM_RATE_STBC) :
+                  ((k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A);
+            sta->lq[k++] = ext | ant | i;
+            if (i == 0U)
+                break;
+        }
+    }
+    /* legacy rates the AP lists, top down (no CCK on 5 GHz), two of them
+     * after HT, all of them otherwise */
+    for (i = 0; i < sizeof(order) && k < IWM_STA_LQ_RATES; ++i) {
+        uint32_t code = legacy_code(order[i]);
+        if (!rset[order[i]] || !code || (sta->band5 && (code & IWM_RATE_CCK)))
+            continue;
+        if ((sta->lq_ht || sta->lq_vht) && order[i] != 48U && order[i] != 24U)
+            continue;
+        sta->lq[k] = code | ((k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A);
+        ++k;
+    }
+    i = k;
+    pad = sta->rate_base ? sta->rate_base :
+          (sta->band5 ? IWM_RATE_PLCP_6M : IWM_RATE_PLCP_9M);
+    for (; k < IWM_STA_LQ_RATES; ++k)
+        sta->lq[k] = pad | ((k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A);
+    sta->lq_valid = 1;
+    return (int)i;
+}
+
 int iwm_sta_up(struct iwm_sta *sta, uint16_t aid)
 {
     int rc;
@@ -592,6 +1297,17 @@ int iwm_sta_up(struct iwm_sta *sta, uint16_t aid)
         return rc;
     }
     sta->phase = IWM_STP_UP;
+    /* d86: Linux sends the full rate table only after the association
+     * commands (its first LQ commands carry the basic rate); so does this. */
+    if (sta->lq_valid) {
+        unsigned i;
+        sta->lq_use = 1;
+        for (i = 0; i < IWM_STA_UP; ++i)
+            if (iwm_sta_seq_up[i].id == 0x04eU) {
+                (void)send_one(sta, &iwm_sta_seq_up[i]);
+                break;
+            }
+    }
     if (sta->te_active)
         (void)run_set(sta, iwm_sta_seq_te, IWM_STA_TE_DONE);
     return IWM_OK;
@@ -665,6 +1381,12 @@ void iwm_sta_teardown(struct iwm_sta *sta)
 {
     if (!sta || sta->phase == IWM_STP_IDLE)
         return;
+    sta->lq_use = 0;                  /* d86: basic rate for the teardown */
+    sta->ba_pending = 0;
+    sta->ba_done = 0;
+    sta->tx_ba_pending = 0;
+    sta->tx_ba_done = 0;
+    sta->tx_ba_active = 0;
     if (sta->phase == IWM_STP_UP) {
         (void)run_set(sta, iwm_sta_seq_down, IWM_STA_DOWN);
     } else {
@@ -676,5 +1398,11 @@ void iwm_sta_teardown(struct iwm_sta *sta)
     (void)iwm_tx_frame_queue_reset(sta->tx, IWM_TX_MGMT_QUEUE);
     sta->te_active = 0;
     sta->aid = 0;
+    sta->lq_use = 0;
+    sta->lq_valid = 0;
+    sta->lq_vht = 0;
+    sta->lq_start = 0;
+    sta->lq_pending = 0;
     sta->phase = IWM_STP_IDLE;
 }
+

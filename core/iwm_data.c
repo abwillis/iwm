@@ -20,6 +20,35 @@ static uint8_t g_data_txcmd[IWM_TX_TXCMD_SIZE];
 
 static const uint8_t g_bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
+static uint16_t seq_inc(uint16_t s)
+{
+    return (uint16_t)((s + 1U) & 0x0fffU);
+}
+
+static uint8_t *reorder_data(struct iwm_data *d, unsigned si, unsigned slot)
+{
+    uint32_t index = (uint32_t)si * IWM_DATA_BA_WINDOW_MAX + slot;
+    return d->reorder_mem + index * IWM_DATA_ETH_MAX;
+}
+
+static uint8_t *reorder_spare(struct iwm_data *d)
+{
+    return d->reorder_mem + IWM_DATA_BA_SESSIONS * IWM_DATA_BA_WINDOW_MAX *
+                            IWM_DATA_ETH_MAX;
+}
+
+static void reorder_clear(struct iwm_data *d)
+{
+    unsigned i, k;
+    for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i) {
+        d->reorder[i].active = 0;
+        d->reorder[i].head = 0;
+        d->reorder[i].window = 0;
+        for (k = 0; k < IWM_DATA_BA_WINDOW_MAX; ++k)
+            d->reorder[i].slot[k].state = IWM_REORDER_EMPTY;
+    }
+}
+
 static int mac_eq(const uint8_t *a, const uint8_t *b)
 {
     return memcmp(a, b, 6) == 0;
@@ -80,6 +109,7 @@ void iwm_data_link(struct iwm_data *d, const uint8_t own[6],
     memcpy(d->own, own, 6);
     memcpy(d->bssid, bssid, 6);
     d->seq = 0;
+    reorder_clear(d);
     iwm_data_clear_ptk(d);
     d->secure = 0;
     d->up = 1;
@@ -91,6 +121,7 @@ void iwm_data_unlink(struct iwm_data *d)
         d->up = 0;
         iwm_data_clear_ptk(d);
         d->secure = 0;
+        reorder_clear(d);
     }
 }
 
@@ -122,6 +153,150 @@ void iwm_data_clear_ptk(struct iwm_data *d)
     memset(d->ptk, 0, sizeof(d->ptk));
     d->ptk_pn_lo = 0;
     d->ptk_pn_hi = 0;
+}
+
+int iwm_data_reorder_bind(struct iwm_data *d, void *memory, uint32_t size)
+{
+    if (!d || !memory || size < IWM_DATA_REORDER_BYTES)
+        return IWM_EINVAL;
+    d->reorder_mem = (uint8_t *)memory;
+    d->reorder_size = size;
+    reorder_clear(d);
+    return IWM_OK;
+}
+
+int iwm_data_ba_start(struct iwm_data *d, uint8_t tid, uint16_t ssn,
+                      uint16_t window)
+{
+    struct iwm_reorder_session *s = NULL;
+    unsigned i, k;
+    if (!d || !d->reorder_mem || d->reorder_size < IWM_DATA_REORDER_BYTES)
+        return IWM_ENOMEM;
+    if (tid >= 8U || !window || window > IWM_DATA_BA_WINDOW_MAX)
+        return IWM_ERANGE;
+    for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
+        if (d->reorder[i].active && d->reorder[i].tid == tid) {
+            s = &d->reorder[i];
+            break;
+        }
+    if (!s)
+        for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
+            if (!d->reorder[i].active) {
+                s = &d->reorder[i];
+                break;
+            }
+    if (!s)
+        return IWM_EBUSY;
+    for (k = 0; k < IWM_DATA_BA_WINDOW_MAX; ++k)
+        s->slot[k].state = IWM_REORDER_EMPTY;
+    s->tid = tid;
+    s->head = (uint16_t)(ssn & 0x0fffU);
+    s->window = window;
+    s->amsdu_open = 0;
+    s->active = 1;
+    return IWM_OK;
+}
+
+void iwm_data_ba_stop(struct iwm_data *d, uint8_t tid)
+{
+    unsigned i, k;
+    if (!d)
+        return;
+    for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
+        if (d->reorder[i].active && d->reorder[i].tid == tid) {
+            d->reorder[i].active = 0;
+            for (k = 0; k < IWM_DATA_BA_WINDOW_MAX; ++k)
+                if (d->reorder[i].slot[k].state == IWM_REORDER_BUFFERED)
+                    d->reorder[i].slot[k].state = IWM_REORDER_EMPTY;
+        }
+}
+
+static void reorder_ready(struct iwm_data *d, struct iwm_reorder_session *s,
+                          uint16_t stop)
+{
+    while (s->head != stop) {
+        struct iwm_reorder_slot *x = &s->slot[s->head & 63U];
+        if (x->state == IWM_REORDER_BUFFERED && x->seq == s->head) {
+            x->state = IWM_REORDER_READY;
+            if (++d->reorder_ready_order == 0)
+                ++d->reorder_ready_order;
+            x->ready_order = d->reorder_ready_order;
+            ++d->reorder_released;
+        } else if (x->state != IWM_REORDER_READY) {
+            x->state = IWM_REORDER_EMPTY;
+            ++d->reorder_skipped;
+        }
+        s->head = seq_inc(s->head);
+    }
+}
+
+static void reorder_contiguous(struct iwm_data *d,
+                               struct iwm_reorder_session *s)
+{
+    for (;;) {
+        struct iwm_reorder_slot *x = &s->slot[s->head & 63U];
+        uint16_t next;
+        if (x->state != IWM_REORDER_BUFFERED || x->seq != s->head)
+            break;
+        next = seq_inc(s->head);
+        reorder_ready(d, s, next);
+    }
+}
+
+static void reorder_expire(struct iwm_data *d, uint32_t now)
+{
+    unsigned i, k;
+    for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i) {
+        struct iwm_reorder_session *s = &d->reorder[i];
+        struct iwm_reorder_slot *oldest = NULL;
+        unsigned best = 0x1000U;
+        if (!s->active)
+            continue;
+        for (k = 0; k < IWM_DATA_BA_WINDOW_MAX; ++k) {
+            struct iwm_reorder_slot *x = &s->slot[k];
+            unsigned dist;
+            if (x->state != IWM_REORDER_BUFFERED)
+                continue;
+            dist = (unsigned)((x->seq - s->head) & 0x0fffU);
+            if (dist < best) {
+                best = dist;
+                oldest = x;
+            }
+        }
+        if (oldest && (uint32_t)(now - oldest->arrival) >=
+                      IWM_DATA_REORDER_TIMEOUT_US) {
+            reorder_ready(d, s, seq_inc(oldest->seq));
+            reorder_contiguous(d, s);
+            ++d->reorder_timeout;
+        }
+    }
+}
+
+int iwm_data_reorder_next(struct iwm_data *d, uint8_t *eth, uint16_t cap,
+                          uint16_t *eth_len)
+{
+    struct iwm_reorder_slot *best = NULL;
+    unsigned bi = 0, bk = 0, i, k;
+    if (!d || !eth || !eth_len)
+        return IWM_EINVAL;
+    for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
+        for (k = 0; k < IWM_DATA_BA_WINDOW_MAX; ++k) {
+            struct iwm_reorder_slot *x = &d->reorder[i].slot[k];
+            if (x->state == IWM_REORDER_READY &&
+                (!best || x->ready_order < best->ready_order)) {
+                best = x;
+                bi = i;
+                bk = k;
+            }
+        }
+    if (!best)
+        return IWM_ENODEV;
+    if (best->length > cap)
+        return IWM_EOVERFLOW;
+    memcpy(eth, reorder_data(d, bi, bk), best->length);
+    *eth_len = best->length;
+    best->state = IWM_REORDER_EMPTY;
+    return IWM_OK;
 }
 
 /* Insert the CCMP header after the 26-byte QoS header and set Protected.  The
@@ -185,89 +360,6 @@ uint16_t iwm_data_eth_to_80211(struct iwm_data *d, const uint8_t *eth,
     out[33] = eth[13];
     memcpy(out + 34, eth + IWM_DATA_ETH_HDR, body);
     return flen;
-}
-
-/* d79: non-QoS data (fc 08 01, 24-byte header, no pad) on a caller-chosen
- * queue with a caller-built TX command.  fpfg: the open BSS answered DHCP and
- * ARP sent this way on management queue 5 and never answered the same frames
- * as QoS TID 7 data on queue 4.  With a pairwise key the frame gets the
- * Protected bit and a CCMP header after the 24-byte header, and the TX
- * command carries the key (sec_ctl 2, key at 20, MH size 24 + 8).  seqctl is
- * the 802.11 sequence-control field (non-QoS frames share one counter with
- * the management frames, kept by the caller). */
-int iwm_data_tx_nonqos(struct iwm_data *d, const uint8_t *eth, uint16_t len,
-                       unsigned queue, const uint8_t *txcmd, uint16_t seqctl)
-{
-    uint16_t flen, body, type, seq = 0, info = 0;
-    uint8_t cls, *out = g_data_frame;
-    int rc, enc;
-    if (!d || !d->tx || !eth || !txcmd)
-        return IWM_EINVAL;
-    if (!d->up)
-        return IWM_ESTATE;
-    if (len < IWM_DATA_ETH_HDR || len > IWM_DATA_ETH_MAX)
-        return d->tx_last_rc = IWM_EINVAL;
-    type = (uint16_t)((eth[12] << 8) | eth[13]);
-    if (type < 0x0600U)                   /* 802.3 length field: not handled */
-        return d->tx_last_rc = IWM_EINVAL;
-    cls = iwm_data_eapol_class(eth, len, &info);
-    enc = d->ptk_valid;
-    if (d->secure && !enc && !cls) {      /* the port is still closed */
-        ++d->tx_held;
-        return IWM_ESTATE;
-    }
-    body = (uint16_t)(len - IWM_DATA_ETH_HDR);
-    flen = (uint16_t)(IWM_DATA_HDR3 + IWM_DATA_SNAP_LEN + body);
-    out[0] = 0x08;                        /* data, non-QoS */
-    out[1] = 0x01;                        /* ToDS */
-    out[2] = 0;
-    out[3] = 0;
-    memcpy(out + 4, d->bssid, 6);
-    memcpy(out + 10, d->own, 6);
-    memcpy(out + 16, eth, 6);             /* DA */
-    out[22] = (uint8_t)seqctl;
-    out[23] = (uint8_t)(seqctl >> 8);
-    out[24] = 0xaa;
-    out[25] = 0xaa;
-    out[26] = 0x03;
-    out[27] = 0x00;
-    out[28] = 0x00;
-    out[29] = (uint8_t)((type == 0x8137U || type == 0x80f3U) ? 0xf8 : 0x00);
-    out[30] = eth[12];
-    out[31] = eth[13];
-    memcpy(out + 32, eth + IWM_DATA_ETH_HDR, body);
-    memcpy(g_data_txcmd, txcmd, IWM_TX_TXCMD_SIZE);
-    if (enc) {
-        flen = ccmp_wrap(d, out, flen, (uint16_t)sizeof(g_data_frame),
-                         IWM_DATA_HDR3);
-        if (!flen) {
-            ++d->tx_err;
-            return d->tx_last_rc = IWM_EINVAL;
-        }
-        g_data_txcmd[IWM_DATA_TXCMD_SEC_OFF] = IWM_DATA_SEC_CCM;
-        memcpy(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, d->ptk, 16);
-    }
-    rc = iwm_tx_send_frame_mh(d->tx, queue, g_data_txcmd, out, flen,
-                              IWM_DATA_HDR3,
-                              (uint16_t)(IWM_DATA_HDR3 +
-                                         (enc ? IWM_CCMP_HDR_LEN : 0U)),
-                              &seq);
-    if (enc)
-        memset(g_data_txcmd + IWM_DATA_TXCMD_KEY_OFF, 0, 16);
-    if (rc == IWM_OK) {
-        ++d->tx_ok;
-        ++d->tx_nonqos;
-        if (enc)
-            ++d->tx_enc;
-        if (cls) {
-            ++d->eapol_tx[cls];
-            if (cls != 7)
-                d->eapol_tx_info = info;
-        }
-    } else {
-        ++d->tx_err;
-    }
-    return d->tx_last_rc = rc;
 }
 
 int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
@@ -347,8 +439,8 @@ int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
     return d->tx_last_rc = rc;
 }
 
-int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
-                uint8_t *eth, uint16_t cap, uint16_t *eth_len)
+static int data_rx_convert(struct iwm_data *d, const uint8_t *p, uint32_t len,
+                           uint8_t *eth, uint16_t cap, uint16_t *eth_len)
 {
     const uint8_t *f, *b;
     uint32_t flen, hdr, blen, crypt = 0;
@@ -461,6 +553,126 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
     else
         ++d->rx_mcast;
     return IWM_OK;
+}
+
+int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
+                uint8_t *eth, uint16_t cap, uint16_t *eth_len)
+{
+    const uint8_t *f;
+    uint32_t flen, now = 0;
+    struct iwm_reorder_session *s = NULL;
+    uint16_t seq = 0, n = 0;
+    uint8_t tid = 0;
+    unsigned i, dist, slot;
+    int qos = 0, unicast = 0, retry = 0, sub = -1, rc;
+    if (!d || !p || !eth || !eth_len)
+        return IWM_EINVAL;
+    if (len >= IWM_RX_MPDU_GP2_OFF + 4U)
+        now = iwm_get_le32(p + IWM_RX_MPDU_GP2_OFF);
+    reorder_expire(d, now);
+    if (iwm_rx_mpdu_frame(p, len, &f, &flen) == IWM_OK && flen >= 26U &&
+        (f[0] & 0x8cU) == 0x88U) {
+        qos = 1;
+        unicast = !(f[4] & 1U);
+        retry = (f[1] & 0x08U) != 0;
+        if (p[IWM_RX_MPDU_MFLG2_OFF] & IWM_RX_MPDU_MFLG2_AMSDU)
+            sub = (int)(p[IWM_RX_MPDU_AMSDU_INFO_OFF] &
+                        IWM_RX_MPDU_AMSDU_IDX_MASK);
+        tid = (uint8_t)(f[24] & 0x0fU);
+        seq = (uint16_t)((iwm_get_le16(f + 22) >> 4) & 0x0fffU);
+        for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
+            if (d->reorder[i].active && d->reorder[i].tid == tid) {
+                s = &d->reorder[i];
+                break;
+            }
+    }
+    rc = data_rx_convert(d, p, len, eth, cap, &n);
+    if (rc != IWM_OK)
+        return rc;
+    *eth_len = n;
+    if (!qos || !unicast || !s)
+        return IWM_OK;
+    if (retry)
+        ++d->rx_qos_retry;
+
+    /* d98: O1b/O3b - 17615 and 276 "old" drops without Retry, the first
+     * ones each at head-1 with the A-MSDU bit: subframes 2..n of an SN whose
+     * first subframe had already moved the head.  Each one was a TCP
+     * segment.  Linux keeps every subframe of an SN together (its reorder
+     * entry holds a list).  A slot here holds one frame, so a later subframe
+     * goes up directly: in order when its SN was released, ahead of it when
+     * the SN is still held for an earlier hole. */
+    if (sub > 0 && s->amsdu_open && seq == s->amsdu_sn &&
+        (unsigned)sub > s->amsdu_idx) {
+        s->amsdu_idx = (uint8_t)sub;
+        ++d->rx_amsdu_sub;
+        return IWM_OK;
+    }
+    s->amsdu_open = 0;
+
+    dist = (unsigned)((seq - s->head) & 0x0fffU);
+    if (dist >= 0x0800U) {
+        ++d->reorder_old;
+        if (retry)
+            ++d->reorder_old_retry;
+        if (d->reorder_old_n < 8U) {
+            d->reorder_old_seq[d->reorder_old_n] = seq;
+            d->reorder_old_head[d->reorder_old_n] = s->head;
+            d->reorder_old_flag[d->reorder_old_n] =
+                (uint8_t)((retry ? 1U : 0U) | ((f[24] & 0x80U) ? 2U : 0U));
+            ++d->reorder_old_n;
+        }
+        return IWM_EBUSY;
+    }
+    if (dist >= s->window) {
+        uint16_t new_head = (uint16_t)((seq - s->window + 1U) & 0x0fffU);
+        reorder_ready(d, s, new_head);
+        ++d->reorder_jump;
+    }
+    if (sub >= 0) {                       /* accepted: open the SN */
+        s->amsdu_open = 1;
+        s->amsdu_sn = seq;
+        s->amsdu_idx = (uint8_t)sub;
+    }
+    slot = seq & (IWM_DATA_BA_WINDOW_MAX - 1U);
+    if (s->slot[slot].state != IWM_REORDER_EMPTY) {
+        if (s->slot[slot].seq == seq) {
+            ++d->reorder_duplicate;
+            s->amsdu_open = 0;        /* a resent SN: its subframes too */
+            return iwm_data_reorder_next(d, eth, cap, eth_len) == IWM_OK ?
+                   IWM_OK : IWM_EBUSY;
+        }
+        /* A 64-step window jump can reuse the slot of the oldest frame just
+         * released.  Preserve the current frame in the pool's spare slot,
+         * return the old one now, and install the current one before leaving. */
+        if (s->slot[slot].state == IWM_REORDER_READY) {
+            uint16_t old_len = s->slot[slot].length;
+            memcpy(reorder_spare(d), eth, n);
+            memcpy(eth, reorder_data(d, (unsigned)(s - d->reorder), slot),
+                   old_len);
+            s->slot[slot].state = IWM_REORDER_EMPTY;
+            memcpy(reorder_data(d, (unsigned)(s - d->reorder), slot),
+                   reorder_spare(d), n);
+            s->slot[slot].seq = seq;
+            s->slot[slot].length = n;
+            s->slot[slot].arrival = now;
+            s->slot[slot].state = IWM_REORDER_BUFFERED;
+            ++d->reorder_queued;
+            reorder_contiguous(d, s);
+            *eth_len = old_len;
+            return IWM_OK;
+        }
+        s->slot[slot].state = IWM_REORDER_EMPTY;       /* stale old window */
+    }
+    memcpy(reorder_data(d, (unsigned)(s - d->reorder), slot), eth, n);
+    s->slot[slot].seq = seq;
+    s->slot[slot].length = n;
+    s->slot[slot].arrival = now;
+    s->slot[slot].state = IWM_REORDER_BUFFERED;
+    ++d->reorder_queued;
+    reorder_contiguous(d, s);
+    return iwm_data_reorder_next(d, eth, cap, eth_len) == IWM_OK ?
+           IWM_OK : IWM_EBUSY;
 }
 
 static void put_be16(uint8_t *p, uint16_t v)

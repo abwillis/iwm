@@ -52,6 +52,16 @@ static ULONG g_nd_ind_rc;
  * last code. */
 static ULONG g_nd_ind_ok;
 static ULONG g_nd_ind_declined;
+/* d99: O3d - "fail 66": the protocol refused 66 of 1445 IP frames with a
+ * code other than SUCCESS / FRAME_NOT_RECOGNIZED / FRAME_REJECTED; lastrc
+ * showed only the last indication.  The first four distinct codes and how
+ * often each came, and the class and length of the first refused frame. */
+#define IWM_NDFAIL_CODES 4U
+static USHORT g_nd_fail_code[IWM_NDFAIL_CODES];
+static ULONG g_nd_fail_count[IWM_NDFAIL_CODES];
+static ULONG g_nd_fail_other;
+static USHORT g_nd_fail_first_len;
+static UCHAR g_nd_fail_first_cls = 0xffU;
 static USHORT g_nd_ind_lastrc;
 static USHORT g_nd_ind_type;
 static char g_message_file[] = "IWM32.MSG";
@@ -377,8 +387,23 @@ static int indicate_receive(void *context, const void *frame, uint16_t length)
         ++g_nd_ind_ok;
     else if (rc == FRAME_NOT_RECOGNIZED || rc == FRAME_REJECTED)
         ++g_nd_ind_declined;
-    else
+    else {
+        USHORT k;
         ++g_nd_ind_rc;
+        if (g_nd_fail_first_cls == 0xffU) {
+            g_nd_fail_first_cls = rec.cls;
+            g_nd_fail_first_len = length;
+        }
+        for (k = 0; k < IWM_NDFAIL_CODES; ++k)
+            if (!g_nd_fail_count[k] || g_nd_fail_code[k] == (USHORT)rc)
+                break;
+        if (k < IWM_NDFAIL_CODES) {
+            g_nd_fail_code[k] = (USHORT)rc;
+            ++g_nd_fail_count[k];
+        } else {
+            ++g_nd_fail_other;
+        }
+    }
     g_rx_active = 0;
     g_rx_len = 0;
     /* A protocol declining a frame is its decision, not a MAC failure. */
@@ -395,6 +420,17 @@ void iwm_d32_ndis_log_rx(const char *why)
         "iwm: ndis rx %s ind %lu ok %lu declined %lu busy %lu fail %lu lastrc %04x type %04x\n",
         why, g_nd_ind, g_nd_ind_ok, g_nd_ind_declined, g_nd_ind_busy,
         g_nd_ind_rc, (unsigned)g_nd_ind_lastrc, (unsigned)g_nd_ind_type);
+    if (g_nd_ind_rc)
+        dprintf(0,
+            "iwm: ndis rx %s fail codes %04x:%lu %04x:%lu %04x:%lu %04x:%lu other %lu | first cls %s len %u\n",
+            why, (unsigned)g_nd_fail_code[0], g_nd_fail_count[0],
+            (unsigned)g_nd_fail_code[1], g_nd_fail_count[1],
+            (unsigned)g_nd_fail_code[2], g_nd_fail_count[2],
+            (unsigned)g_nd_fail_code[3], g_nd_fail_count[3],
+            g_nd_fail_other,
+            g_nd_fail_first_cls < NDRX_CLASSES ?
+                g_ndrx_cls_name[g_nd_fail_first_cls] : "-",
+            (unsigned)g_nd_fail_first_len);
     dprintf(0,
         "iwm: ndrx %s mode %d xfer calls %lu bytes %lu bad %lu outside %lu\n",
         why, (int)IWM_NDIS_RX_MODE, g_ndrx_xfer_calls, g_ndrx_xfer_bytes,

@@ -36,7 +36,7 @@ typedef unsigned long APIRET;
 #endif
 
 #define PROGRAM_NAME "ssidconnect"
-#define PROGRAM_VERSION "0.10"
+#define PROGRAM_VERSION "0.11"
 #define DEFAULT_DEVICE "\\DEV\\WRND32$"
 #define DEFAULT_TIMEOUT_SECONDS 30UL
 #define DEFAULT_POLL_MS 250UL
@@ -135,6 +135,7 @@ struct options {
     int quiet;
     int have_bssid;
     unsigned char bssid[6];
+    int ssid_from_conf;       /* 0.11: /SSID omitted with /WPACONF */
     int keep_conf;            /* /KEEPCONF: do not delete the generated config */
 };
 
@@ -203,7 +204,8 @@ static void usage(FILE *stream)
         "  /PMF disabled|optional|required\n"
         "                           Management-frame protection policy\n"
         "  /HIDDEN                 Add scan_ssid=1 to generated config\n"
-        "  /WPACONF file           Use persistent config; never delete it\n"
+        "  /WPACONF file           Use persistent config; never delete it.  /SSID\n"
+        "                           may be omitted: SSID and bssid= come from the file\n"
         "  /KEEPCONF               Keep the generated /WPA config file and print its\n"
         "                           path (it holds the PSK in clear text)\n"
         "  /SD                     Stop old DHCP/delete lanN; connect restarts it\n"
@@ -538,8 +540,18 @@ static int parse_options(int argc, char **argv, struct options *opt)
         return 0;
     }
 
-    if (!have_ssid || !have_iface) {
-        fputs("SSIDCONNECT: both -SSID and -INT are required.\n", stderr);
+    /* 0.11: with /WPACONF the SSID is in the configuration file; it is
+     * read from there (see conf_network_info()). */
+    if (!have_ssid && opt->wpa_conf_existing)
+        opt->ssid_from_conf = 1;
+    else if (!have_ssid || !have_iface) {
+        fputs("SSIDCONNECT: -INT and -SSID are required (-SSID may be omitted with -WPACONF).\n",
+              stderr);
+        usage(stderr);
+        return -1;
+    }
+    if (!have_iface) {
+        fputs("SSIDCONNECT: -INT is required.\n", stderr);
         usage(stderr);
         return -1;
     }
@@ -1236,8 +1248,11 @@ static int platform_launch_wpa(const struct options *opt, const char *config,
         if (!opt->keep_conf)
             remove(config); /* simulated supplicant has exited */
     }
-    simulated_ssid.length = (uint32_t)strlen(opt->ssid);
-    memcpy(simulated_ssid.ssid, opt->ssid, simulated_ssid.length);
+    {   /* an empty /SSID (taken from a multi-network /WPACONF) joins "simnet" */
+        const char *s = opt->ssid[0] ? opt->ssid : "simnet";
+        simulated_ssid.length = (uint32_t)strlen(s);
+        memcpy(simulated_ssid.ssid, s, simulated_ssid.length);
+    }
     simulated_connected = 0;
     simulated_polls = 0;
     *session_id = 77;
@@ -1603,6 +1618,86 @@ static int wait_for_disconnection(DRIVER_HANDLE handle,
     return 0;
 }
 
+/* 0.11: SSID and BSSID of a wpa_supplicant configuration file.  Only a
+ * file with exactly one network block gives an SSID (more than one: the
+ * supplicant picks, so any SSID is accepted).  ssid="text" and the hex form
+ * ssid=4c696e6b are read; bssid=xx:xx:xx:xx:xx:xx is returned so it can be
+ * set in the driver (the OS/2 supplicant does not set OID_802_11_BSSID).
+ * Returns the number of network blocks. */
+static unsigned conf_network_info(const char *path, char *ssid,
+                                  unsigned char bssid[6], int *have_bssid)
+{
+    FILE *file = fopen(path, "r");
+    char line[256];
+    unsigned networks = 0;
+    char found[SSID_MAX_BYTES + 1U];
+    unsigned char b[6];
+    int got_ssid = 0, got_bssid = 0;
+
+    found[0] = 0;
+    *have_bssid = 0;
+    if (!file)
+        return 0;
+    while (fgets(line, sizeof(line), file)) {
+        char *p = line, *v, *e;
+        size_t n;
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (*p == '#')
+            continue;
+        if (strncmp(p, "network", 7) == 0 && strchr(p, '{')) {
+            ++networks;
+            continue;
+        }
+        if (networks != 1U)
+            continue;
+        e = p + strlen(p);
+        while (e > p && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' ||
+                         e[-1] == '\t'))
+            *--e = 0;
+        if (strncmp(p, "ssid=", 5) == 0) {
+            v = p + 5;
+            n = strlen(v);
+            if (n >= 2U && v[0] == '"' && v[n - 1U] == '"' &&
+                n - 2U <= SSID_MAX_BYTES) {
+                memcpy(found, v + 1, n - 2U);
+                found[n - 2U] = 0;
+                got_ssid = 1;
+            } else if (n && !(n & 1U) && n / 2U <= SSID_MAX_BYTES) {
+                size_t i;
+                for (i = 0; i < n / 2U; ++i) {
+                    unsigned hi, lo;
+                    char c1 = v[2U * i], c2 = v[2U * i + 1U];
+                    if (!isxdigit((unsigned char)c1) ||
+                        !isxdigit((unsigned char)c2))
+                        break;
+                    hi = (unsigned)(isdigit((unsigned char)c1) ? c1 - '0' :
+                                    (tolower((unsigned char)c1) - 'a' + 10));
+                    lo = (unsigned)(isdigit((unsigned char)c2) ? c2 - '0' :
+                                    (tolower((unsigned char)c2) - 'a' + 10));
+                    found[i] = (char)((hi << 4) | lo);
+                }
+                if (i == n / 2U) {
+                    found[i] = 0;
+                    got_ssid = 1;
+                }
+            }
+        } else if (strncmp(p, "bssid=", 6) == 0 && parse_bssid(p + 6, b)) {
+            got_bssid = 1;
+        }
+    }
+    fclose(file);
+    if (networks == 1U) {
+        if (got_ssid)
+            strcpy(ssid, found);
+        if (got_bssid) {
+            memcpy(bssid, b, 6);
+            *have_bssid = 1;
+        }
+    }
+    return networks;
+}
+
 static int read_link_details(DRIVER_HANDLE handle, const char *expected_ssid,
                              unsigned char bssid[6], int32_t *rssi)
 {
@@ -1611,8 +1706,13 @@ static int read_link_details(DRIVER_HANDLE handle, const char *expected_ssid,
 
     if (!oid_get(handle, OID_802_11_SSID, &current, sizeof(current), &error))
         return 0;
-    if (current.length != strlen(expected_ssid) || current.length > SSID_MAX_BYTES ||
-        memcmp(current.ssid, expected_ssid, current.length) != 0)
+    if (current.length == 0U || current.length > SSID_MAX_BYTES)
+        return 0;
+    if (!*expected_ssid) {                /* 0.11: any SSID (from the conf) */
+        memcpy((char *)expected_ssid, current.ssid, current.length);
+        ((char *)expected_ssid)[current.length] = 0;
+    } else if (current.length != strlen(expected_ssid) ||
+               memcmp(current.ssid, expected_ssid, current.length) != 0)
         return 0;
     if (!oid_get(handle, OID_802_11_BSSID, bssid, 6, &error))
         memset(bssid, 0, 6);
@@ -1745,6 +1845,30 @@ int main(int argc, char **argv)
                 driver_lan, opt.iface);
     }
 
+    if (wpa_connect && opt.ssid_from_conf) {
+        int conf_bssid = 0;
+        unsigned char cb[6];
+        unsigned nets = conf_network_info(opt.wpa_conf, opt.ssid, cb,
+                                          &conf_bssid);
+        if (!nets) {
+            fprintf(stderr, "SSIDCONNECT: no network block in \"%s\".\n",
+                    opt.wpa_conf);
+            platform_close_driver(driver);
+            return EXIT_CONNECT;
+        }
+        if (conf_bssid && !opt.have_bssid) {
+            memcpy(opt.bssid, cb, 6);
+            opt.have_bssid = 1;
+        }
+        if (!opt.quiet) {
+            if (opt.ssid[0])
+                printf("SSIDCONNECT: SSID \"%s\" from %s.\n", opt.ssid,
+                       opt.wpa_conf);
+            else
+                printf("SSIDCONNECT: %u network blocks in %s; any SSID is accepted.\n",
+                       nets, opt.wpa_conf);
+        }
+    }
     if (wpa_connect) {
         /* 0.10: the OS/2 wpa_supplicant accepts bssid= in its network block
          * but never sets OID_802_11_BSSID, so the driver chose the BSS by
@@ -1793,8 +1917,9 @@ int main(int argc, char **argv)
             if (wpa_temporary && !opt.keep_conf)
                 printf("SSIDCONNECT: temporary WPA configuration \"%s\" will be deleted when WPA_SUPPLICANT.EXE exits.\n",
                        wpa_config);
-            printf("SSIDCONNECT: waiting for WPA association with \"%s\".\n",
-                   opt.ssid);
+            printf("SSIDCONNECT: waiting for WPA association with %s%s%s.\n",
+                   opt.ssid[0] ? "\"" : "", opt.ssid[0] ? opt.ssid : "any SSID",
+                   opt.ssid[0] ? "\"" : "");
         }
         if (wpa_temporary && opt.keep_conf) {
             /* Printed even with /QUIET: the file stays behind and holds the

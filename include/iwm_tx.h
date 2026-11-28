@@ -29,7 +29,17 @@
 #define IWM_TX_QMASK  ((1UL << IWM_TX_DATA_QUEUE) | (1UL << 5))
 #define IWM_TX_MGMT_QUEUE          5U
 #define IWM_TX_FRAME_QUEUES        2U
-#define IWM_TX_FRAME_WINDOW        32U
+/* d98: frames a data/management queue can hold in flight (power of two,
+ * at most 128).  32 (d97 and before) let 31 through: O1b refused 1034938 of
+ * 2051174 NDIS sends with EBUSY and capped every A-MPDU below the 63 the LQ
+ * command allows.  d99: 128.  At 64 O1d still refused 1924 of 8706 sends
+ * (22 %): one 64-frame block-ack window filled the queue, so the next
+ * aggregate could not be queued until the previous BA arrived.  128 holds
+ * two windows; it costs 128 KB more DMA memory per queue than 64.
+ * -dIWM_TX_FRAME_WINDOW=64 restores d98. */
+#ifndef IWM_TX_FRAME_WINDOW
+#define IWM_TX_FRAME_WINDOW        128U
+#endif
 #define IWM_TX_FRAME_BUF_SIZE      2048U
 /* Linux struct iwl_tx_cmd (pre-gen2) is 56 bytes; the 802.11 header follows
  * it in the command, padded to a multiple of 4 (offload_assist MH_PAD). */
@@ -46,7 +56,7 @@
  * first 64 bytes of the 802.11 frame (header, LLC/SNAP, start of the IP
  * header). */
 #ifndef IWM_TX_DUMP_N
-#define IWM_TX_DUMP_N              6U    /* 136 bytes each, in the 64 KB DGROUP */
+#define IWM_TX_DUMP_N              2U    /* d88: bounded fallback diagnostics */
 #endif
 #define IWM_TX_DUMP_CMD            64U
 #define IWM_TX_DUMP_FRAME          64U
@@ -193,6 +203,12 @@ int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
  * response for a slot that is not in flight is ignored and counted in
  * iwm_tx_fq.stale. */
 void iwm_tx_frame_done(struct iwm_tx_transport *tx, uint16_t seq);
+/* d98: reclaim every in-flight frame of queue before index ssn (the BA
+ * notification's scd_ssn, the first frame not yet resolved).  Returns the
+ * number of frames reclaimed; an ssn outside the in-flight window reclaims
+ * nothing and counts as stale. */
+unsigned iwm_tx_reclaim_to(struct iwm_tx_transport *tx, unsigned queue,
+                           uint16_t ssn);
 /* Software indices of a frame queue back to 0 (queue (re)enabled at 0). */
 int iwm_tx_frame_queue_reset(struct iwm_tx_transport *tx, unsigned queue);
 struct iwm_tx_fq *iwm_tx_fq_get(struct iwm_tx_transport *tx, unsigned queue);

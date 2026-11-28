@@ -139,6 +139,8 @@ int iwm_scan_parse_mpdu(const uint8_t *p, uint32_t len,
             ds_chan = v[0];
         } else if (id == 45U && l >= 26U) {
             r->ht = 1;                      /* HT capabilities */
+        } else if (id == 191U && l >= 12U) {
+            r->vht = 1;                     /* VHT capabilities */
         } else if (id == 221U && l >= 7U && v[0] == 0x00U && v[1] == 0x50U &&
                    v[2] == 0xf2U && v[3] == 2U && v[4] <= 1U) {
             r->wmm = 1;                     /* WMM information / parameter */

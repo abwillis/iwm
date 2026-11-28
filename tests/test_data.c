@@ -8,6 +8,7 @@
 
 static const uint8_t OWN[6] = { 0xd4, 0x3b, 0x04, 0xc3, 0x04, 0x74 };
 static const uint8_t AP[6]  = { 0x80, 0xaf, 0x9f, 0x80, 0xf1, 0x8f };
+static const uint8_t AP2[6] = { 0x80, 0xaf, 0x9f, 0x80, 0xf1, 0x90 };
 static const uint8_t GW[6]  = { 0x80, 0xaf, 0x9f, 0x80, 0xf1, 0x80 };
 static const uint8_t BC[6]  = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
@@ -35,6 +36,18 @@ static uint32_t mk_rx(uint8_t *p, uint8_t fc0, uint8_t fc1, const uint8_t *a1,
     p[3] = (uint8_t)((hdr / 2U) | (pad ? IWM_RX_MPDU_MFLG2_PAD : 0U));
     p[12] = 0x03;
     return 48U + n + 4U;
+}
+
+static void rx_seq_time(uint8_t *p, uint16_t seq, uint8_t tid, uint32_t now)
+{
+    uint8_t *f = p + IWM_RX_MPDU_DESC_SIZE;
+    f[22] = (uint8_t)(seq << 4);
+    f[23] = (uint8_t)(seq >> 4);
+    f[24] = tid;
+    p[IWM_RX_MPDU_GP2_OFF] = (uint8_t)now;
+    p[IWM_RX_MPDU_GP2_OFF + 1U] = (uint8_t)(now >> 8);
+    p[IWM_RX_MPDU_GP2_OFF + 2U] = (uint8_t)(now >> 16);
+    p[IWM_RX_MPDU_GP2_OFF + 3U] = (uint8_t)(now >> 24);
 }
 
 /* The DHCPDISCOVER Linux (dhcpcd) sent on LWGuest in the d26 capture, as an
@@ -112,6 +125,7 @@ static const uint8_t linux_cid[19] = {
 int main(void)
 {
     static uint8_t eth[1600], out[1600], p[2048], body[600];
+    static uint8_t reorder[IWM_DATA_REORDER_BYTES];
     static struct iwm_data d;
     struct iwm_adapter a;
     static struct iwm_scan_cache cache;
@@ -264,6 +278,168 @@ int main(void)
         assert(n == 14U + 28U);
     }
     iwm_data_unlink(&d);
+
+    /* ---- d87 receive reorder: hold an out-of-order MPDU, release it behind
+     * the missing sequence, suppress duplicates/old frames, and expire a gap
+     * after 100 ms.  TID 0 and TID 5 can be active together. */
+    iwm_data_link(&d, OWN, AP);
+    assert(iwm_data_reorder_bind(&d, reorder, sizeof(reorder)) == IWM_OK);
+    assert(iwm_data_ba_start(&d, 0, 10, 4) == IWM_OK);
+    memcpy(body, "\xaa\xaa\x03\x00\x00\x00\x08\x06", 8);
+    memset(body + 8, 0x11, 28);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 11, 0, 1000);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+    memset(body + 8, 0x10, 28);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 10, 0, 1100);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+           out[14] == 0x10);
+    assert(iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_OK &&
+           out[14] == 0x11);
+    assert(iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_ENODEV);
+
+    /* Duplicate while buffered, then the missing sequence releases both. */
+    memset(body + 8, 0x13, 28);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 13, 0, 1200);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY &&
+           d.reorder_duplicate == 1);
+    memset(body + 8, 0x12, 28);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 12, 0, 1300);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+           out[14] == 0x12);
+    assert(iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_OK &&
+           out[14] == 0x13);
+
+    /* A TID 5 gap expires when a later MPDU (a beacon here) advances device
+     * time; the released data is obtained with reorder_next(). */
+    assert(iwm_data_ba_start(&d, 5, 20, 4) == IWM_OK);
+    memset(body + 8, 0x21, 28);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 5, body, 36);
+    rx_seq_time(p, 21, 5, 2000);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+    len = mk_rx(p, 0x80, 0x00, BC, AP, AP, 0, 0, body, 0);
+    rx_seq_time(p, 0, 0, 2000 + IWM_DATA_REORDER_TIMEOUT_US + 1U);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_ENOTSUP);
+    assert(iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_OK &&
+           out[14] == 0x21 && d.reorder_timeout == 1);
+    /* 12-bit sequence wrap: 0 follows 4095. */
+    assert(iwm_data_ba_start(&d, 0, 4095, 4) == IWM_OK);
+    memset(body + 8, 0x00, 28);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 0, 0, 3000);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+    memset(body + 8, 0xff, 28);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 4095, 0, 3100);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+           out[14] == 0xff);
+    assert(iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_OK &&
+           out[14] == 0x00);
+    /* d97: head is 1.  SN 4000 is behind it: with Retry (fc 0x0a) counted as
+     * an AP retransmission, without Retry as a first transmission. */
+    {
+        uint32_t o = d.reorder_old, r = d.reorder_old_retry;
+        uint8_t k = d.reorder_old_n;
+        len = mk_rx(p, 0x88, 0x0a, OWN, AP, GW, 1, 0, body, 36);
+        rx_seq_time(p, 4000, 0, 3200);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+        len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+        rx_seq_time(p, 4001, 0, 3300);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+        assert(d.reorder_old == o + 2U && d.reorder_old_retry == r + 1U);
+        if (k < 7U)
+            assert(d.reorder_old_seq[k] == 4000 && d.reorder_old_head[k] == 1 &&
+                   (d.reorder_old_flag[k] & 1U) &&
+                   d.reorder_old_seq[k + 1] == 4001 &&
+                   !(d.reorder_old_flag[k + 1] & 1U));
+    }
+    /* d98: hardware-split A-MSDU subframes share one SN (O1b: 17615 "old"
+     * drops at head-1 with the A-MSDU bit).  Subframes 1.. follow subframe
+     * 0; a resent SN and a repeated index are still dropped. */
+    {
+        uint32_t sub0 = d.rx_amsdu_sub, old0;
+        iwm_data_ba_stop(&d, 0);
+        assert(iwm_data_ba_start(&d, 0, 100, 64) == IWM_OK);
+#define AMSDU_RX(sn, idx, fc1, mark)                                      \
+        do {                                                              \
+            memset(body + 8, (mark), 28);                                 \
+            len = mk_rx(p, 0x88, (fc1), OWN, AP, GW, 1, 0x80, body, 36);  \
+            p[3] |= IWM_RX_MPDU_MFLG2_AMSDU;                              \
+            p[IWM_RX_MPDU_AMSDU_INFO_OFF] = (uint8_t)(idx);               \
+            rx_seq_time(p, (sn), 0, 4000);                                \
+            p[IWM_RX_MPDU_DESC_SIZE + 24] = 0x80;                         \
+        } while (0)
+        AMSDU_RX(100, 0, 0x02, 0x40);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+               out[14] == 0x40);
+        old0 = d.reorder_old;
+        AMSDU_RX(100, 1, 0x02, 0x41);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+               out[14] == 0x41);
+        AMSDU_RX(100, 0x82, 0x02, 0x42);  /* index 2, last */
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+               out[14] == 0x42 && d.rx_amsdu_sub == sub0 + 2U &&
+               d.reorder_old == old0);
+        AMSDU_RX(100, 2, 0x0a, 0x43);     /* same index again: dropped */
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY &&
+               d.reorder_old == old0 + 1U);
+        AMSDU_RX(101, 0, 0x02, 0x50);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
+        AMSDU_RX(100, 0, 0x0a, 0x44);     /* SN 100 resent: dropped... */
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+        AMSDU_RX(100, 1, 0x0a, 0x45);     /* ...with its subframes */
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY &&
+               d.reorder_old == old0 + 3U && d.rx_amsdu_sub == sub0 + 2U);
+        /* SN 103 waits for 102; its second subframe goes up at once, then
+         * 102 releases 102 and 103. */
+        AMSDU_RX(103, 0, 0x02, 0x60);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+        AMSDU_RX(103, 1, 0x02, 0x61);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+               out[14] == 0x61 && d.rx_amsdu_sub == sub0 + 3U);
+        AMSDU_RX(102, 0, 0x02, 0x55);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+               out[14] == 0x55);
+        assert(iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_OK &&
+               out[14] == 0x60);
+        assert(iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_ENODEV);
+        /* a plain MPDU between subframes closes the SN */
+        AMSDU_RX(104, 0, 0x02, 0x70);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
+        memset(body + 8, 0x71, 28);
+        len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+        rx_seq_time(p, 105, 0, 4000);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
+        AMSDU_RX(104, 1, 0x02, 0x72);
+        assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY);
+#undef AMSDU_RX
+    }
+    iwm_data_ba_stop(&d, 0);
+    iwm_data_ba_stop(&d, 5);
+    iwm_data_unlink(&d);
+
+    /* Roam/reassociation state: a new BSSID starts a fresh sequence space,
+     * drops the old PTK and every reorder agreement, and closes the secure
+     * port until the new association marks it secure and installs its key. */
+    {
+        static const uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8,
+                                         9, 10, 11, 12, 13, 14, 15, 16 };
+        iwm_data_link(&d, OWN, AP);
+        iwm_data_set_secure(&d, 1);
+        assert(iwm_data_set_ptk(&d, key, 0) == IWM_OK);
+        d.seq = 77;
+        assert(iwm_data_ba_start(&d, 0, 50, 64) == IWM_OK &&
+               d.reorder[0].active);
+        iwm_data_link(&d, OWN, AP2);
+        assert(d.up && !d.secure && !d.ptk_valid && d.seq == 0 &&
+               memcmp(d.bssid, AP2, 6) == 0 && !d.reorder[0].active &&
+               !d.reorder[1].active);
+        iwm_data_unlink(&d);
+    }
 
     /* ---- DHCPDISCOVER */
     n = iwm_data_dhcp_discover(OWN, 0x12345678UL, out, sizeof(out));
