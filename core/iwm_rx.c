@@ -354,6 +354,7 @@ int iwm_rx_drain(struct iwm_rx_queue *q)
     volatile struct iwm_rx_status *s;
     volatile uint32_t *used;
     uint16_t closed;
+    uint32_t taken = 0;
     int first_error = IWM_OK;
 
     if (!q || !q->programmed || !q->status.vaddr || !q->used_desc.vaddr)
@@ -386,6 +387,11 @@ int iwm_rx_drain(struct iwm_rx_queue *q)
         q->last_closed = closed;
         if (q->read == closed)
             break;
+        if (taken >= IWM_RX_DRAIN_CAP) {      /* d106: see iwm_rx.h */
+            ++q->drain_capped;
+            break;
+        }
+        ++taken;
         vid = used[q->read] & 0x0fffUL;
         q->read = (q->read + 1U) & IWM_RX_QUEUE_MASK;
         if (vid == 0 || vid > IWM_RX_QUEUE_SIZE) {
@@ -405,6 +411,8 @@ int iwm_rx_drain(struct iwm_rx_queue *q)
         q->posted = (q->posted + 1U) & IWM_RX_QUEUE_MASK;
     }
     --q->draining;
+    if (taken > q->drain_iter_max)
+        q->drain_iter_max = taken;
     if (q->write_actual != (q->posted & ~7U)) {
         q->write_actual = q->posted & ~7U;
         wr(q, RFH_Q0_FRBDCB_WIDX_TRG, q->write_actual);

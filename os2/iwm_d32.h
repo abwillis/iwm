@@ -32,6 +32,21 @@ void iwm_d32_irq_notify(unsigned long cause);
  * bytes) on data queue 4 while associated.  Entry point for the NDIS MAC
  * layer; returns IWM_ESTATE when not associated. */
 int iwm_d32_data_tx(const void *eth, unsigned short len);
+/* d101: current queue-10 occupancy, for NDIS backpressure telemetry. */
+unsigned iwm_d32_data_inflight(void);
+/* d103: hand frames waiting in the NDIS transmit queue to the hardware;
+ * called after an interrupt-time RX drain (BA notifications free the
+ * window).  No-op when the queue is empty or the transmit lock is held. */
+void iwm_d32_ndis_tx_kick(void);
+/* d104: nonzero while NdisDriverStartXmit()/iwm_d32_ndis_tx_kick() hold the
+ * transmit spinlock.  Task-time waits must not yield the processor then. */
+int iwm_d32_ndis_tx_busy(void);
+/* d106: nonzero while the NDIS software transmit queue holds frames. */
+int iwm_d32_ndis_tx_pending(void);
+/* d109: iwm_d32_data_tx() under the NDIS transmit spinlock (EAPOL path). */
+int iwm_d32_ndis_tx_locked(const void *eth, unsigned short len);
+/* d106: allocate the task-time transmit-kick context hook (call at attach). */
+void iwm_d32_tx_kick_init(void);
 /* Bind the Drv32 NDIS 2.0.1 MAC callbacks to the generic IWM adapter. */
 struct iwm_ndis_context;
 struct iwm_adapter;
@@ -46,6 +61,11 @@ void iwm_d32_ndis_log_rx(const char *why);
  * this shadow instead of the value it read on entry, so a mask the task
  * changed while the ISR ran is not overwritten with a stale one. */
 void iwm_d32_set_int_mask(unsigned long mask);
+/* d105: one log line with the longest interrupt-handler run (cycle counter)
+ * and how many runs exceeded 1, 10 and 100 ms. */
+void iwm_d32_isr_log(const char *why);
+/* d106: cycle counter (rdtsc, low 32 bits) for hold/wait measurements. */
+unsigned long iwm_d32_tsc(void);
 /* One log line: ISR entries (all / zero cause / all-ones), MSI count,
  * CSR_INT, CSR_INT_MASK, CSR_FH_INT_STATUS, shadow mask, PCI command and
  * MSI capability (control, address, data). */

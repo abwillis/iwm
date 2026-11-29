@@ -276,6 +276,12 @@ static void d_delay(void *c, uint32_t us)
     g_wait_us += us;
     if (g_wait_us >= IWM_YIELD_US) {
         g_wait_us = 0;
+        /* d104: g_task_time is global, so a transmit that waits (while the
+         * NDIS transmit spinlock is held) used to yield here too.  A thread
+         * that yields while it owns a spinlock leaves every other taker
+         * spinning with interrupts off. */
+        if (iwm_d32_ndis_tx_busy())
+            return;
         ++g_yields;
         Dev32Help_Yield();
     }
@@ -537,6 +543,42 @@ static volatile ULONG g_eapol_sent;     /* ffffff0e frames queued */
 static volatile ULONG g_dq_seen;        /* data-queue TX responses */
 static ULONG g_irq_count;
 static ULONG g_err_logged;
+/* d106: task-time transmit-kick deferral.  The hard interrupt must not take
+ * the NDIS transmit spinlock (g_tx_lock): isr_drain() already holds g_lock,
+ * and acquiring g_tx_lock there nests one device-driver spinlock inside
+ * another and can spin in interrupt context against a task-time
+ * NdisDriverStartXmit() that already owns it.  Arm a context hook instead and
+ * drain the NDIS software queue from task time. */
+static ULONG g_tx_kick_hook;        /* KernAllocateContextHook handle, 0 = none */
+static volatile int g_tx_kick_pending;
+
+/* d107: the kernel calls a KEE context hook on a 16-bit stack (trap 000e,
+ * SS 1530 SSACC 1097 = 16-bit expand-down, CR2 = EDX = 00004f28 = a stack
+ * offset used as a flat address).  The driver is built without -zu, so the
+ * compiler assumes SS == DS and every &local below here would be a bad flat
+ * pointer.  Switch to the 32-bit stack alias first and back before
+ * returning.  No locals and no parameter use here. */
+static void APIENTRY tx_kick_hook(ULONG data)
+{
+    (void)data;
+    D32ThunkStackTo32();
+    g_tx_kick_pending = 0;
+    iwm_d32_ndis_tx_kick();         /* task time: taking g_tx_lock is safe here */
+    KernThunkStackTo16();
+}
+
+void iwm_d32_tx_kick_init(void)
+{
+    APIRET hrc;
+
+    if (g_tx_kick_hook)
+        return;
+    hrc = KernAllocateContextHook((PFNCXTHOOK)tx_kick_hook, 0, &g_tx_kick_hook);
+    if (hrc)
+        g_tx_kick_hook = 0;
+    dprintf(0, "iwm: tx kick hook rc %lu handle %08lx\n", (ULONG)hrc,
+            g_tx_kick_hook);
+}
 
 void iwm_d32_irq_notify(unsigned long cause)
 {
@@ -567,6 +609,13 @@ static uint8_t g_rx_eth[IWM_DATA_ETH_MAX];
 static struct iwm_dma_block g_reorder_pool;
 static int g_in_isr;
 static ULONG g_isr_drains;
+/* d108: RX drain ownership.  The drain indicates frames to the protocol
+ * (NdisRcvLkAhead / NdisIndicationsComplete), so it must not run under the
+ * g_lock spinlock: see isr_drain().  g_rx_owner and g_rx_again change only
+ * under g_lock; the drain itself runs with no spinlock held. */
+static int g_rx_owner;
+static int g_rx_again;
+static ULONG g_rx_deferred;
 static int g_deauth_pending;
 static uint16_t g_deauth_reason;
 static uint8_t g_deauth_fc;
@@ -1313,10 +1362,11 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
             ++g_addba_ok;
         else if (brc == IWM_OK && g_addba_rc != IWM_OK)
             iwm_data_ba_stop(&g_data, tid);
-        dprintf(0,
-            "iwm: addba fw tid %u ssn %u win %u status %08lx rc %d tx %d\n",
-            (unsigned)g_addba.tid, (unsigned)g_addba.ssn,
-            (unsigned)g_addba.window, (ULONG)status, brc, g_addba_rc);
+        if (!g_in_isr)
+            dprintf(0,
+                "iwm: addba fw tid %u ssn %u win %u status %08lx rc %d tx %d\n",
+                (unsigned)g_addba.tid, (unsigned)g_addba.ssn,
+                (unsigned)g_addba.window, (ULONG)status, brc, g_addba_rc);
         g_addba_pending = 0;
     }
     if (g_txba_fw_pending && g_sta.tx_ba_done) {
@@ -1328,9 +1378,10 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
             ++g_txba_ok;
         else
             ++g_txba_reject;
-        dprintf(0, "iwm: txba fw tid %u status %08lx rc %d active %u\n",
-                (unsigned)tid, (ULONG)status, trc,
-                (unsigned)g_sta.tx_ba_active);
+        if (!g_in_isr)
+            dprintf(0, "iwm: txba fw tid %u status %08lx rc %d active %u\n",
+                    (unsigned)tid, (ULONG)status, trc,
+                    (unsigned)g_sta.tx_ba_active);
     }
     /* Beacons of the BSS seen while the association runs: the MAC context needs
      * their timestamp, device clock and DTIM count (struct iwm_sta). */
@@ -1486,32 +1537,28 @@ static void txba_maybe_start(void)
 #endif
 }
 
+unsigned iwm_d32_data_inflight(void)
+{
+    struct iwm_tx_fq *q = iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE);
+    return q ? (unsigned)((q->write - q->read) &
+                          (IWM_TX_HW_QUEUE_SIZE - 1U)) : 0U;
+}
+
 int iwm_d32_data_tx(const void *eth, unsigned short len)
 {
     /* d74: the first two encrypted data frames, TX command and 802.11
      * header exactly as queued (offload_assist must read 3100 after d73;
      * w45 could not show it: log_txdump ran only on the EAPOL path). */
     static unsigned enc_dumped;
-    ULONG lq_updates;
     int rc;
     /* The link is set early (see as_up); the TX queue is ready with the station */
     if (!sta_is_up())
         return IWM_ESTATE;
-    lq_updates = g_sta.lq_updates;
-    rc = iwm_sta_rate_adapt_poll(&g_sta);
-    if (rc != IWM_OK)
-        dprintf(0, "iwm: lq adapt rc %d start %u updates %lu\n", rc,
-                (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_updates);
-    /* d100: the first 16 changes, then every 256th (check.log and check1.log
-     * filled all 64 KB with these lines; the disconnect summary was lost).
-     * "lq summary" at disconnect has the totals. */
-    else if (g_sta.lq_updates != lq_updates &&
-             (g_sta.lq_updates <= 16UL || !(g_sta.lq_updates & 255UL)))
-        dprintf(0,
-            "iwm: lq adapt start %u updates %lu down %lu up %lu last %08lx\n",
-            (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_updates,
-            (ULONG)g_sta.lq_down, (ULONG)g_sta.lq_up,
-            (ULONG)g_sta.lq_last_rate);
+    /* d104: the rate-adaptation LQ command (a synchronous firmware command:
+     * it waits for its response by draining RX) used to be sent from here.
+     * This function runs under the NDIS transmit spinlock, and that RX drain
+     * indicates frames to the protocol, which may transmit again -> lock
+     * taken twice by one context.  See rate_adapt_service(). */
     rc = iwm_data_tx(&g_data, (const uint8_t *)eth, (uint16_t)len);
     if (rc == IWM_OK)
         txba_maybe_start();
@@ -1527,20 +1574,90 @@ int iwm_d32_data_tx(const void *eth, unsigned short len)
     return rc;
 }
 
+/* d104: rate adaptation, moved out of iwm_d32_data_tx().  Called from
+ * isr_drain() only, after the RX drain and the transmit kick, so no NDIS
+ * transmit lock is held and no indication is in progress.  d105: the LQ
+ * command is asynchronous now, so nothing here waits for the firmware. */
+static void rate_adapt_service(void)
+{
+    ULONG lq_updates;
+    int rc;
+
+    if (!g_sta.lq_pending || !sta_is_up())
+        return;
+    lq_updates = g_sta.lq_updates;
+    rc = iwm_sta_rate_adapt_poll(&g_sta);
+    if (rc != IWM_OK)
+        dprintf(0, "iwm: lq adapt rc %d start %u updates %lu\n", rc,
+                (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_updates);
+    /* d100: the first 16 changes, then every 256th (check.log and check1.log
+     * filled all 64 KB with these lines; the disconnect summary was lost).
+     * "lq summary" at disconnect has the totals. */
+    else if (g_sta.lq_updates != lq_updates &&
+             (g_sta.lq_updates <= 16UL || !(g_sta.lq_updates & 255UL)))
+        dprintf(0,
+            "iwm: lq adapt start %u updates %lu down %lu up %lu last %08lx\n",
+            (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_updates,
+            (ULONG)g_sta.lq_down, (ULONG)g_sta.lq_up,
+            (ULONG)g_sta.lq_last_rate);
+}
+
 /* From the interrupt handler: drain RX when the runtime firmware is up and
  * no IOCTL owns the queue.  g_task_time changes only under the same lock. */
 static void isr_drain(void)
 {
+    int arm = 0;
+
     if (g_ad.firmware.state != IWM_FW_RUNNING || !g_rxq.programmed)
         return;
+    /* d108: the drain calls up into the protocol stack.  Doing that while
+     * holding g_lock (a KEE spinlock: interrupts off, not recursive) let
+     * foreign code run inside our critical section; NDIS 2 protocols may
+     * enable interrupts during an indication, and an MSI then taken on the
+     * same processor spins on g_lock forever (SMP only; the UNI kernel does
+     * not spin).  MultiMac r8169 does the same job under a try-mutex, never
+     * a spinlock.  Take ownership under g_lock, drain without it, and let
+     * a caller that finds the drain busy leave the work to the owner. */
     iwm_d32_lock();
-    if (!g_task_time) {
+    if (g_task_time || g_rx_owner) {
+        g_rx_again = 1;
+        ++g_rx_deferred;
+        iwm_d32_unlock();
+        return;
+    }
+    g_rx_owner = 1;
+    g_rx_again = 0;
+    iwm_d32_unlock();
+    for (;;) {
         g_in_isr = 1;
         ++g_isr_drains;
         (void)iwm_rx_drain(&g_rxq);
+        /* d109: BA notifications may have freed the TX window; kick below,
+         * after g_rx_owner is released (see there). */
+        if (iwm_d32_ndis_tx_pending())
+            arm = 1;
+        rate_adapt_service();           /* d104: not from the TX path */
         g_in_isr = 0;
+        iwm_d32_lock();
+        if (!g_rx_again || g_task_time) {
+            g_rx_owner = 0;
+            iwm_d32_unlock();
+            break;
+        }
+        g_rx_again = 0;
+        iwm_d32_unlock();
     }
-    iwm_d32_unlock();
+    /* d109: send queued frames directly, no context hook.  The hook was
+     * needed only while this drain ran under g_lock (d106: g_lock ->
+     * g_tx_lock nesting); since d108 no spinlock is held here, and taking
+     * g_tx_lock from interrupt time is what every protocol transmit from a
+     * receive indication already does during an upload.  The hook ran on a
+     * kernel 16-bit stack (d107 trap 000e: ~3.8 KB left, ESP 4f00 above a
+     * 4000 floor) and after D32ThunkStackTo32 an overflow there is no longer
+     * caught by the expand-down limit: it silently overwrites whatever lies
+     * below.  It ran only with frames queued, i.e. only during uploads. */
+    if (arm)
+        iwm_d32_ndis_tx_kick();
 }
 
 /* d51: the first data-queue TX commands and 802.11 frames exactly as queued,
@@ -1634,11 +1751,13 @@ static void log_data(const char *why)
         (ULONG)g_data.eapol_tx[5], (ULONG)g_data.eapol_tx[6],
         (ULONG)g_data.eapol_tx[7], (unsigned)g_data.eapol_tx_info,
         (ULONG)g_ad.key_oids);
-    dprintf(0, "iwm: txq stale data %lu mgmt %lu nested rx drains %lu\n",
+    dprintf(0, "iwm: txq stale data %lu mgmt %lu nested rx drains %lu drain max %lu capped %lu deferred %lu\n",
             (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->stale,
             (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_MGMT_QUEUE)->stale,
-            (ULONG)g_rxq.nested_drains);
+            (ULONG)g_rxq.nested_drains, (ULONG)g_rxq.drain_iter_max,
+            (ULONG)g_rxq.drain_capped, g_rx_deferred);
     log_rxdiag(why);
+    iwm_d32_isr_log(why);
     iwm_d32_ndis_log(why);
     iwm_d32_ndis_log_rx(why);
     log_txdump(why);
@@ -2664,17 +2783,24 @@ static void as_down(void *c)
         (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->done,
         (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->stale,
         (unsigned)IWM_TX_FRAME_WINDOW);
+    dprintf(0,
+        "iwm: ba reclaim hist 1 %lu 2-4 %lu 5-8 %lu 9-16 %lu 17-32 %lu 33-48 %lu 49-63 %lu 64+ %lu\n",
+        (ULONG)g_sta.ba_reclaim_hist[0], (ULONG)g_sta.ba_reclaim_hist[1],
+        (ULONG)g_sta.ba_reclaim_hist[2], (ULONG)g_sta.ba_reclaim_hist[3],
+        (ULONG)g_sta.ba_reclaim_hist[4], (ULONG)g_sta.ba_reclaim_hist[5],
+        (ULONG)g_sta.ba_reclaim_hist[6], (ULONG)g_sta.ba_reclaim_hist[7]);
     /* d100: rate adaptation totals and the last success ratio (percent,
      * -1 = none) of the first eight table entries; queued IOCTLs. */
     dprintf(0,
-        "iwm: lq summary start %u decisions %lu updates %lu down %lu up %lu hold %lu miss %lu | sr %d %d %d %d %d %d %d %d | ioctl queued %lu yields %lu\n",
+        "iwm: lq summary start %u decisions %lu updates %lu down %lu up %lu hold %lu miss %lu | sr %d %d %d %d %d %d %d %d | ioctl queued %lu yields %lu | lq async acked %lu lost %lu\n",
         (unsigned)g_sta.lq_start, (ULONG)g_sta.lq_decisions,
         (ULONG)g_sta.lq_updates, (ULONG)g_sta.lq_down, (ULONG)g_sta.lq_up,
         (ULONG)g_sta.lq_hold, (ULONG)g_sta.lq_attr_miss,
         (int)g_sta.lq_sr[0], (int)g_sta.lq_sr[1], (int)g_sta.lq_sr[2],
         (int)g_sta.lq_sr[3], (int)g_sta.lq_sr[4], (int)g_sta.lq_sr[5],
         (int)g_sta.lq_sr[6], (int)g_sta.lq_sr[7],
-        g_ioctl_queued, g_ioctl_queue_yields);
+        g_ioctl_queued, g_ioctl_queue_yields, (ULONG)g_sta.lq_acked,
+        (ULONG)g_sta.lq_lost);
     g_txba_wait = 0;
     g_txba_fw_pending = 0;
     iwm_data_unlink(&g_data);
@@ -3524,7 +3650,7 @@ static int wrapper_oid(struct iwm_os2_ioctl *r, int *rc)
             *rc = eapol_tx_mgmtq(d, (unsigned short)room);
         else
 #endif
-        *rc = iwm_d32_data_tx(d, (unsigned short)room);
+        *rc = iwm_d32_ndis_tx_locked(d, (unsigned short)room);
         log_txdump("eapol");
         if (*rc == IWM_OK) {
             ++g_eapol_sent;
@@ -3708,9 +3834,18 @@ static void ioctl_body(REQPACKET *prp)
         memcpy(req.parameters, parm, parm_n * sizeof(ULONG));
     }
 
-    iwm_d32_lock();
-    g_task_time = 1;            /* RX now drained by this thread only */
-    iwm_d32_unlock();
+    /* d108: an interrupt-time drain may be running on another processor
+     * without g_lock now; wait for it before this thread drains RX. */
+    for (;;) {
+        iwm_d32_lock();
+        g_task_time = 1;        /* RX now drained by this thread only */
+        if (!g_rx_owner) {
+            iwm_d32_unlock();
+            break;
+        }
+        iwm_d32_unlock();
+        Dev32Help_Yield();
+    }
     g_wait_us = 0;
     g_ioctl_wait_us = 0;
     handle_deauth();

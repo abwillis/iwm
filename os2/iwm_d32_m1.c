@@ -56,6 +56,29 @@ static ULONG g_msi_rearms;
 static volatile ULONG g_last_cause;
 static SpinLock_t g_lock;
 
+/* d105: time spent in the interrupt handler, in cycle-counter ticks (rdtsc,
+ * 0f 31).  Only the low 32 bits are used: a run longer than about 1.4 s at
+ * 3 GHz wraps.  g_tsc_ms is measured against udelay() at probe time. */
+ULONG iwm_tsc(void);
+#pragma aux iwm_tsc = 0x0f 0x31 value [eax] modify [edx];
+static ULONG g_tsc_ms;
+static ULONG g_isr_max;
+static ULONG g_isr_n1, g_isr_n10, g_isr_n100;
+/* d106: interrupt-storm and lock-wait evidence.  gap = cycles from the end
+ * of one handler run to the start of the next; under 10 us counts as
+ * back-to-back, and a long run of those is what an interrupt that is not
+ * being cleared looks like.  causes = every CSR_INT bit ever seen.  wait =
+ * the longest spin for g_lock.  Cross-CPU differences assume synchronised
+ * cycle counters; a nonsense gap means they are not. */
+static ULONG g_isr_prev_exit, g_isr_gap_min = 0xFFFFFFFFUL;
+static ULONG g_isr_b2b, g_isr_run, g_isr_run_max;
+static ULONG g_isr_cause_or, g_isr_wait_max;
+
+ULONG iwm_d32_tsc(void)
+{
+    return iwm_tsc();
+}
+
 volatile unsigned long *iwm_d32_csr(void)
 {
     return g_csr;
@@ -74,10 +97,27 @@ void iwm_d32_unlock(void)
 #pragma aux iwm_msi_isr parm [eax]
 static int iwm_msi_isr(ULONG data)
 {
-    ULONG cause;
+    ULONG cause, t, tw;
+    int handled;
 
     (void)data;
+    t = iwm_tsc();
+    if (g_isr_prev_exit) {                            /* d106 */
+        tw = t - g_isr_prev_exit;
+        if (tw < g_isr_gap_min)
+            g_isr_gap_min = tw;
+        if (g_tsc_ms && tw < g_tsc_ms / 100UL) {
+            ++g_isr_b2b;
+            if (++g_isr_run > g_isr_run_max)
+                g_isr_run_max = g_isr_run;
+        } else {
+            g_isr_run = 0;
+        }
+    }
     KernAcquireSpinLock(&g_lock);
+    tw = iwm_tsc() - t;
+    if (tw > g_isr_wait_max)
+        g_isr_wait_max = tw;
     ++g_isr_entries;
     cause = 0;
     if (g_csr) {
@@ -105,15 +145,45 @@ static int iwm_msi_isr(ULONG data)
             g_csr[CSR_INT_MASK / 4] = g_mask_shadow;
     }
     g_last_cause = cause;
-    if (cause != 0 && cause != 0xFFFFFFFFUL)
+    if (cause != 0 && cause != 0xFFFFFFFFUL) {
         ++iwm_m1_irq_count;                           /* M1 read-out */
+        g_isr_cause_or |= cause;
+    }
     KernReleaseSpinLock(&g_lock);
     if (cause != 0 && cause != 0xFFFFFFFFUL)
         iwm_d32_irq_notify(cause);
     Dev32Help_EOI(g_irq);
     /* See IWM_ISR_HANDLED. */
-    return (cause != 0 && cause != 0xFFFFFFFFUL) ? IWM_ISR_HANDLED
-                                                  : !IWM_ISR_HANDLED;
+    handled = (cause != 0 && cause != 0xFFFFFFFFUL) ? IWM_ISR_HANDLED
+                                                     : !IWM_ISR_HANDLED;
+    tw = iwm_tsc();                                   /* d105, d106 */
+    g_isr_prev_exit = tw;
+    t = tw - t;
+    if (t > g_isr_max)
+        g_isr_max = t;
+    if (g_tsc_ms && t > g_tsc_ms) {
+        ++g_isr_n1;
+        if (t > g_tsc_ms * 10UL) {
+            ++g_isr_n10;
+            if (t > g_tsc_ms * 100UL)
+                ++g_isr_n100;
+        }
+    }
+    return handled;
+}
+
+void iwm_d32_isr_log(const char *why)
+{
+    ULONG per_us = g_tsc_ms / 1000UL;
+
+    dprintf(0,
+        "iwm: isr time %s max %lu cycles = %lu us | over 1 ms %lu 10 ms %lu 100 ms %lu | cycles/ms %lu\n",
+        why, g_isr_max, per_us ? g_isr_max / per_us : 0UL, g_isr_n1,
+        g_isr_n10, g_isr_n100, g_tsc_ms);
+    dprintf(0,
+        "iwm: isr storm %s b2b %lu maxrun %lu mingap %lu causes %08lx lockwait %lu\n",
+        why, g_isr_b2b, g_isr_run_max, g_isr_gap_min, g_isr_cause_or,
+        g_isr_wait_max);
 }
 
 void iwm_d32_set_int_mask(unsigned long mask)
@@ -210,6 +280,11 @@ int iwm_d32_m1(void)
     size = 0x4000;
     g_csr = (volatile ULONG *)MapPhysToLin(phys, size);
     if (!g_csr) return 7;
+    {                                                 /* d105 */
+        ULONG t0 = iwm_tsc();
+        udelay(2000UL);
+        g_tsc_ms = (iwm_tsc() - t0) / 2UL;
+    }
     iwm_m1_hwrev = g_csr[CSR_HW_REV / 4];             /* M1 read-out */
     dprintf(0, "iwm: HW_REV %08lx HW_IF_CONFIG %08lx\n",
             iwm_m1_hwrev, g_csr[CSR_HW_IF_CONFIG / 4]);

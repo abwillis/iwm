@@ -86,7 +86,19 @@ struct iwm_rx_queue {
     void *notif_ctx;
     uint8_t draining;        /* iwm_rx_drain() nesting depth */
     uint32_t nested_drains;  /* drains started from inside a callback */
+    uint32_t drain_iter_max; /* d106: most buffers one iwm_rx_drain() took */
+    uint32_t drain_capped;   /* d106: calls ended by IWM_RX_DRAIN_CAP */
 };
+
+/* d106: buffers one iwm_rx_drain() call may consume.  The producer index is
+ * re-read on every pass, so a firmware that keeps closing buffers as fast as
+ * they are recycled would keep the loop, and with it the interrupt handler,
+ * running for good.  Eight ring turns are far above any real burst (the
+ * hardware holds 511 free buffers); a call that reaches the cap stops, counts
+ * it and leaves the rest for the next interrupt or IOCTL drain. */
+#ifndef IWM_RX_DRAIN_CAP
+#define IWM_RX_DRAIN_CAP        (8U * IWM_RX_QUEUE_SIZE)
+#endif
 
 void iwm_rx_init(struct iwm_rx_queue *queue, struct iwm_adapter *adapter);
 int iwm_rx_alloc(struct iwm_rx_queue *queue);

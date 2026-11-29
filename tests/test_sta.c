@@ -50,6 +50,14 @@ static void put32(uint8_t *p, uint32_t v)
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
+/* d105: the LQ command is asynchronous; deliver its response. */
+static void lq_ack(struct iwm_sta *s)
+{
+    assert(s->lq_wait);
+    iwm_sta_notif(s, 0x4e, 0, s->lq_seq, 0, 0);
+    assert(!s->lq_wait);
+}
+
 static uint32_t get32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -795,6 +803,7 @@ int main(void)
                sta.lq_down == 1 &&
                get32(hw.last_lq + IWM_STA_LQ_RATE_OFF) == sta.lq[1] &&
                hw.last_lq[IWM_STA_LQ_MIMO_OFF] == 4);
+        lq_ack(&sta);
         /* clean at entry 1: the entry above is known bad, the one below is
          * not needed (ratio >= IWM_LQ_SR_NO_DOWN) -> hold */
         tr[3] = 0;
@@ -813,6 +822,7 @@ int main(void)
         assert(sta.lq_sr[0] == -1 && sta.lq_pending == -1);
         assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK && sta.lq_start == 0 &&
                sta.lq_up == 1);
+        lq_ack(&sta);
         /* BA notifications at entry 0: an empty BA (nothing acknowledged)
          * counts as one lost attempt (Linux), not 64.  1 + 64 + 64
          * attempts, 128 acknowledged: ratio 99; the entry below (100 %,
@@ -866,6 +876,16 @@ int main(void)
         assert(sta.lq_sr[4] == 70 && sta.lq_pending == 1);
         assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK && sta.lq_start == 5 &&
                hw.last_lq[IWM_STA_LQ_MIMO_OFF] == 0);
+        /* a lost response must not stop adaptation for good */
+        assert(sta.lq_wait && sta.lq_acked == 2);
+        sta.lq_pending = 1;
+        for (k = 0; k + 1U < IWM_LQ_WAIT_POLLS; ++k)
+            assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+                   sta.lq_start == 5 && sta.lq_wait);
+        assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+               sta.lq_lost == 1 && sta.lq_start == 6 && sta.lq_wait);
+        lq_ack(&sta);
+        sta.lq_start = 5;
         ba[25] = 70;                      /* done > txed is clamped */
         iwm_sta_notif(&sta, IWM_STA_CMD_BA_NOTIF, 0, 0, ba, 25);  /* short */
         assert(sta.lq_att[5] == 0);

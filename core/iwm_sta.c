@@ -682,9 +682,16 @@ static void ba_notif(struct iwm_sta *sta, const uint8_t *payload,
         ++sta->ba_all_lost;
     else if (done < txed)
         ++sta->ba_partial;
-    if (flow == IWM_TX_DATA_QUEUE)
-        sta->ba_reclaimed += iwm_tx_reclaim_to(sta->tx, flow,
-                                               iwm_get_le16(payload + 22));
+    if (flow == IWM_TX_DATA_QUEUE) {
+        unsigned nr = iwm_tx_reclaim_to(sta->tx, flow,
+                                        iwm_get_le16(payload + 22));
+        unsigned rb = nr <= 1U ? 0U : nr <= 4U ? 1U : nr <= 8U ? 2U :
+                      nr <= 16U ? 3U : nr <= 32U ? 4U : nr <= 48U ? 5U :
+                      nr <= 63U ? 6U : 7U;
+        sta->ba_reclaimed += nr;
+        if (nr)
+            ++sta->ba_reclaim_hist[rb];
+    }
     /* d100: Linux iwl_mvm_rs_tx_status(): "ampdu_ack_len = 0 marks no BA was
      * received. For TLC, treat it as a single frame loss" (rs.c; the first
      * line is in the L1 capture's iwl-src-ba.txt, the rest is from the
@@ -728,6 +735,12 @@ void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         sta->tx_ba_done = 1;
         if (sta->tx_ba_rc == IWM_OK)
             sta->tx_ba_active = 1;
+        return;
+    }
+    if (group == 0U && cmd == 0x4eU && sta->lq_wait && seq == sta->lq_seq) {
+        iwm_tx_cmd_done(sta->tx, seq);       /* d105: async LQ response */
+        sta->lq_wait = 0;
+        ++sta->lq_acked;
         return;
     }
     if (group == 0U && cmd == IWM_STA_CMD_BA_NOTIF) {
@@ -928,6 +941,7 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     sta->lq_vht = 0;
     sta->lq_start = 0;
     sta->lq_pending = 0;
+    sta->lq_wait = 0;
     memset(sta->lq_att, 0, sizeof(sta->lq_att));
     memset(sta->lq_succ, 0, sizeof(sta->lq_succ));
     memset(sta->lq_sr, 0xff, sizeof(sta->lq_sr));
@@ -940,6 +954,7 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     sta->ba_mpdus = 0;
     sta->ba_acked = 0;
     sta->ba_reclaimed = 0;
+    memset(sta->ba_reclaim_hist, 0, sizeof(sta->ba_reclaim_hist));
     sta->ba_all_lost = 0;
     sta->ba_partial = 0;
     sta->lq_updates = 0;
@@ -1046,10 +1061,18 @@ int iwm_sta_set_lq_rate(struct iwm_sta *sta, uint32_t rate_base)
     return send_one(sta, c);
 }
 
+/* d105: the LQ command is sent without waiting for its response (Linux
+ * iwl_mvm_send_lq_cmd(): CMD_ASYNC).  The synchronous send waited up to
+ * 5000 x (100 us + one complete RX drain with the protocol upcalls), a count
+ * of iterations, not of time, from the interrupt handler with interrupts
+ * masked; under bulk receive that is seconds, and it was the only firmware
+ * command left in the steady-state data path.  The response is matched in
+ * iwm_sta_notif(), which advances the command queue. */
 int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
 {
     const struct iwm_sta_seq_cmd *c = 0;
     int8_t step;
+    uint16_t seq = 0;
     unsigned i;
     int rc;
     if (!sta)
@@ -1058,6 +1081,16 @@ int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
         return IWM_OK;
     if (sta->phase != IWM_STP_UP || !sta->lq_valid || !sta->lq_use)
         return IWM_ESTATE;
+    if (sta->lq_wait) {
+        if (++sta->lq_wait_polls < IWM_LQ_WAIT_POLLS)
+            return IWM_OK;
+        sta->lq_wait = 0;                    /* response lost: carry on */
+        ++sta->lq_lost;
+    }
+    if (!sta->tx || (sta->rt && sta->rt->dead)) {
+        sta->lq_pending = 0;                 /* one failure per decision */
+        return IWM_EIO;
+    }
     for (i = 0; i < IWM_STA_UP; ++i)
         if (iwm_sta_seq_up[i].id == 0x04eU) {
             c = &iwm_sta_seq_up[i];
@@ -1076,8 +1109,14 @@ int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
     } else {
         return IWM_OK;
     }
-    rc = send_one(sta, c);
+    rc = iwm_sta_build(sta, c, g_sta_cmd);
+    if (rc == IWM_OK)
+        rc = iwm_tx_send_cmd(sta->tx, (uint8_t)c->id, (uint8_t)(c->id >> 8),
+                             g_sta_cmd, c->len, &seq);
     if (rc == IWM_OK) {
+        sta->lq_seq = seq;
+        sta->lq_wait_polls = 0;
+        sta->lq_wait = 1;
         ++sta->lq_updates;
     } else {
         if (step > 0)
@@ -1195,6 +1234,7 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
     sta->lq_vht = 0;
     sta->lq_start = 0;
     sta->lq_pending = 0;
+    sta->lq_wait = 0;
     memset(sta->lq_att, 0, sizeof(sta->lq_att));
     memset(sta->lq_succ, 0, sizeof(sta->lq_succ));
     memset(sta->lq_sr, 0xff, sizeof(sta->lq_sr));
@@ -1403,6 +1443,7 @@ void iwm_sta_teardown(struct iwm_sta *sta)
     sta->lq_vht = 0;
     sta->lq_start = 0;
     sta->lq_pending = 0;
+    sta->lq_wait = 0;
     sta->phase = IWM_STP_IDLE;
 }
 

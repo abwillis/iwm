@@ -217,6 +217,13 @@ struct iwm_sta {
     uint8_t lq_vht;           /* VHT entries, with width from channel_width */
     uint8_t lq_start;         /* host adaptation: first base-table entry used */
     int8_t lq_pending;        /* +1 step down, -1 step up, 0 no LQ update */
+    /* d105: the LQ command of a rate change is asynchronous (Linux
+     * CMD_ASYNC); lq_wait = sent, response not seen yet. */
+    uint8_t lq_wait;
+    uint16_t lq_seq;          /* its command sequence */
+    uint16_t lq_wait_polls;   /* polls since it was sent */
+    uint32_t lq_acked;        /* responses seen */
+    uint32_t lq_lost;         /* given up on after IWM_LQ_WAIT_POLLS */
     /* d100: rate statistics per base-table entry (index into lq[]).  The
      * open window counts attempts and successes; at IWM_LQ_WINDOW attempts
      * the window closes into lq_sr (percent, -1 = no data), which ages out
@@ -233,6 +240,9 @@ struct iwm_sta {
     uint32_t ba_mpdus;
     uint32_t ba_acked;
     uint32_t ba_reclaimed;
+    /* d101: size distribution of queue-10 BA reclaim bursts: 1, 2-4, 5-8,
+     * 9-16, 17-32, 33-48, 49-63, 64+. */
+    uint32_t ba_reclaim_hist[8];
     uint32_t ba_all_lost;     /* d99: BAs with txed > 0 and nothing acked */
     uint32_t ba_partial;      /* d99: BAs with 0 < acked < txed */
     uint32_t lq_updates;
@@ -320,6 +330,11 @@ uint32_t iwm_sta_rate_from_ies(const uint8_t *ies, unsigned n);
 /* Highest HT MCS index a static table starts from (0-15; 8-15 are MIMO2).
  * The firmware tries the 16 entries in order, one transmission each, so a
  * frame that fails at the top falls back down the table by itself. */
+/* d105: rate_adapt_poll() polls an unanswered async LQ command this many
+ * times before it gives up on the response. */
+#ifndef IWM_LQ_WAIT_POLLS
+#define IWM_LQ_WAIT_POLLS      4096U
+#endif
 /* d93: 0 = no host rate adaptation (the table starts at its first entry and
  * stays there; the firmware still falls back down it per frame).  For the
  * block-ack captures (O4) so the rate is not moved during the measurement. */

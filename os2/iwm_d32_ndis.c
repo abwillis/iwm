@@ -39,6 +39,27 @@ static ULONG g_nd_xmit;
 static ULONG g_nd_xmit_ok;
 static ULONG g_nd_xmit_unassoc;
 static ULONG g_nd_xmit_err;
+/* d101: MultiMac-compatible backpressure telemetry.  e1000e/r8169/nveth
+ * return OUT_OF_RESOURCE when their TX resource is unavailable, so measure
+ * d100's pressure before changing that contract. */
+static ULONG g_nd_xmit_busy;
+static ULONG g_nd_xmit_nomem;
+static ULONG g_nd_xmit_inval;
+static ULONG g_nd_xmit_overflow;
+static ULONG g_nd_xmit_other;
+static ULONG g_nd_fq_highwater;
+/* Pre-send occupancy, all attempts and EBUSY only: 0-31, 32-63, 64-95,
+ * 96-111, 112-119, 120-123, 124-125, 126, 127+. */
+static ULONG g_nd_try_hist[9];
+static ULONG g_nd_busy_hist[9];
+/* Consecutive EBUSY runs: 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+. */
+static ULONG g_nd_busy_run_hist[8];
+static ULONG g_nd_busy_runs;
+static ULONG g_nd_busy_run;
+static ULONG g_nd_busy_max_run;
+static UCHAR g_nd_busy_prev;
+static ULONG g_nd_busy_next_ok;
+static ULONG g_nd_next_ok_hist[9];       /* pre-send occupancy of next OK */
 static int g_nd_xmit_rc;
 static USHORT g_nd_xmit_type;
 static USHORT g_nd_xmit_len;
@@ -232,6 +253,43 @@ static int append_bytes(UCHAR *frame, USHORT *used, const void *src, USHORT len)
     return 1;
 }
 
+/* d103: driver-owned transmit burst queue.  d101 (t.log, 3 GB upload at
+ * 49.96 MB/s): all 151520 refused sends were IWM_EBUSY with queue 10 at
+ * its 127-frame limit, in runs of mostly 17-64 calls, while the block-ack
+ * notifications freed 17-63 frames at a time.  NDIS backpressure
+ * (OUT_OF_RESOURCE) is the MultiMac pattern (e1000e, r8169, nveth), and so
+ * is copying the TxBufDesc data before SUCCESS: a frame the hardware window
+ * cannot take is copied here and accepted; nothing the protocol owns is
+ * kept.  Frames leave in order: a new frame goes to the hardware only while
+ * this queue is empty.  The queue drains at the next transmit and after
+ * each interrupt-time RX drain (iwm_d32_ndis_tx_kick(), called with the BA
+ * notifications that freed the window already processed).  A frame the
+ * hardware rejects for any reason other than a full window (not
+ * associated, for one) is dropped, as a radio loss would be.
+ * IWM_NDIS_SWQ: slots, 0 = d101 behaviour.  Storage is one D32AllocMem()
+ * block (not DGROUP): 2-byte length and frame per IWM_SWQ_STRIDE bytes. */
+#ifndef IWM_NDIS_SWQ
+#define IWM_NDIS_SWQ   128U
+#endif
+#define IWM_SWQ_STRIDE ((IWM_NDIS_FRAME_MAX + 2U + 3U) & ~3U)
+static UCHAR *g_swq_mem;
+static unsigned g_swq_cap;
+static unsigned g_swq_head;
+static volatile unsigned g_swq_n;
+static volatile int g_tx_owned;       /* g_tx_lock held: no nested drain */
+static ULONG g_tx_reent;              /* d104: StartXmit entered while owned */
+static ULONG g_tx_wait_max;           /* d106: longest spin for g_tx_lock */
+static ULONG g_tx_hold_max;           /* d106: longest hold, StartXmit/kick */
+static ULONG g_swq_queued;            /* accepted into the queue */
+static ULONG g_swq_behind;            /* ... because older frames waited */
+static ULONG g_swq_sent;              /* handed to the hardware later */
+static ULONG g_swq_drop;              /* refused by it other than EBUSY */
+static ULONG g_swq_full;              /* queue full: OUT_OF_RESOURCE */
+static ULONG g_swq_kicks;
+static ULONG g_swq_kick_skip;
+static ULONG g_swq_max_drain;
+static unsigned g_swq_high;
+
 static int register_mac(void *context, struct iwm_adapter *adapter)
 {
     int rc;
@@ -245,6 +303,18 @@ static int register_mac(void *context, struct iwm_adapter *adapter)
     if (!g_lock_ready) {
         KernAllocSpinLock(&g_tx_lock);
         g_lock_ready = 1;
+    }
+    /* d110: always say which transmit-queue build is running, with the
+     * build time of this file, so a stale or mis-copied IWM32.OS2 shows. */
+    dprintf(0, "iwm: ndis build swq %u (%s %s)\n", (unsigned)IWM_NDIS_SWQ,
+            __DATE__, __TIME__);
+    if (IWM_NDIS_SWQ && !g_swq_mem) {
+        ULONG phys;
+        g_swq_mem = (UCHAR *)D32AllocMem((ULONG)IWM_NDIS_SWQ * IWM_SWQ_STRIDE,
+                                         &phys, 0);
+        g_swq_cap = g_swq_mem ? IWM_NDIS_SWQ : 0U;
+        dprintf(0, "iwm: ndis swq %u slots %s\n", (unsigned)IWM_NDIS_SWQ,
+                g_swq_mem ? "allocated" : "alloc failed, disabled");
     }
 
     rc = NdisInit(g_message_file);
@@ -590,6 +660,99 @@ void __syscall NdisDriverSetMac(UCHAR *mac, ULONG length)
     }
 }
 
+static void swq_put(const UCHAR *frame, USHORT len)
+{
+    UCHAR *slot = g_swq_mem +
+                  (ULONG)((g_swq_head + g_swq_n) % g_swq_cap) * IWM_SWQ_STRIDE;
+    slot[0] = (UCHAR)len;
+    slot[1] = (UCHAR)(len >> 8);
+    copy_bytes(slot + 2, frame, len);
+    ++g_swq_n;
+    ++g_swq_queued;
+    if (g_swq_n > g_swq_high)
+        g_swq_high = g_swq_n;
+}
+
+/* Hand queued frames to the hardware, oldest first, until the window is
+ * full again.  g_tx_lock held. */
+static void swq_drain(void)
+{
+    ULONG moved = 0;
+    while (g_swq_n) {
+        UCHAR *slot = g_swq_mem + (ULONG)g_swq_head * IWM_SWQ_STRIDE;
+        USHORT len = (USHORT)(slot[0] | (slot[1] << 8));
+        int rc = iwm_d32_data_tx(slot + 2, len);
+        if (rc == IWM_EBUSY)
+            break;
+        if (rc == IWM_OK)
+            ++g_swq_sent;
+        else
+            ++g_swq_drop;
+        g_swq_head = (g_swq_head + 1U) % g_swq_cap;
+        --g_swq_n;
+        ++moved;
+    }
+    if (moved > g_swq_max_drain)
+        g_swq_max_drain = moved;
+}
+
+void iwm_d32_ndis_tx_kick(void)
+{
+    ULONG t0, t1, t2;
+
+    if (!g_swq_n || !g_lock_ready)
+        return;
+    if (g_tx_owned) {               /* this transmit drains on its own */
+        ++g_swq_kick_skip;
+        return;
+    }
+    t0 = iwm_d32_tsc();
+    KernAcquireSpinLock(&g_tx_lock);
+    t1 = iwm_d32_tsc();
+    g_tx_owned = 1;
+    ++g_swq_kicks;
+    swq_drain();
+    g_tx_owned = 0;
+    t2 = iwm_d32_tsc();
+    KernReleaseSpinLock(&g_tx_lock);
+    if (t1 - t0 > g_tx_wait_max)
+        g_tx_wait_max = t1 - t0;
+    if (t2 - t1 > g_tx_hold_max)
+        g_tx_hold_max = t2 - t1;
+}
+
+int iwm_d32_ndis_tx_busy(void)
+{
+    return g_tx_owned;
+}
+
+/* d106: nonzero while frames wait in the NDIS software transmit queue.
+ * g_swq_n is private to this file; isr_drain() reads it through here to
+ * decide whether to arm the task-time transmit kick. */
+int iwm_d32_ndis_tx_pending(void)
+{
+    return g_swq_n != 0;
+}
+
+/* d109: transmit from outside NDIS (EAPOL from the IOCTL path).  It used to
+ * call iwm_d32_data_tx() with no lock, so a rekey during an upload put two
+ * processors in the same data queue at once: q->write, the TFD and byte-count
+ * entries, g_data.seq, the PN and the shared TX command buffer.  Serialise it
+ * with NdisDriverStartXmit() and the kick under g_tx_lock. */
+int iwm_d32_ndis_tx_locked(const void *eth, unsigned short len)
+{
+    int rc;
+
+    if (!g_lock_ready)
+        return iwm_d32_data_tx(eth, len);
+    KernAcquireSpinLock(&g_tx_lock);
+    g_tx_owned = 1;
+    rc = iwm_d32_data_tx(eth, len);
+    g_tx_owned = 0;
+    KernReleaseSpinLock(&g_tx_lock);
+    return rc;
+}
+
 int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
                                   ULONG protocol_request)
 {
@@ -597,18 +760,37 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
     USHORT i;
     void *source;
     int rc;
+    ULONG t0, t1, t2;
 
     (void)protocol_request;
     if (!descriptor || descriptor->TxDataCount > MAX_TX_DATABLK ||
         descriptor->TxImmedLen > MAX_IMMED_LEN)
         return INVALID_PARAMETER;
 
+    /* d104: g_tx_lock is not recursive (SpinLock_t: "nesting not allowed").
+     * g_tx_owned is set only while this lock is held; while it is held
+     * nothing else runs on this processor, so seeing it set here means this
+     * very context re-entered: a firmware-command wait that drains RX
+     * inside data_tx() indicated a frame, and the protocol transmitted from
+     * its receive upcall.  Taking the lock again would spin forever.  Refuse
+     * with NDIS back-pressure, as MultiMac does for a re-entered transmit
+     * (r8169: "DriverStartXmit: Reentered!" -> OUT_OF_RESOURCE).  On SMP the
+     * same test also turns a wait for another processor's transmit into a
+     * retry, which TCP/IP handles. */
+    if (g_tx_owned) {
+        ++g_tx_reent;
+        return OUT_OF_RESOURCE;
+    }
+    t0 = iwm_d32_tsc();
     KernAcquireSpinLock(&g_tx_lock);
+    t1 = iwm_d32_tsc();
+    g_tx_owned = 1;
     used = 0;
     if (descriptor->TxImmedLen) {
         source = Far16ToFlat((void FAR16DATA *)descriptor->TxImmedPtr);
         if (!append_bytes(g_tx_frame, &used, source,
                           descriptor->TxImmedLen)) {
+            g_tx_owned = 0;
             KernReleaseSpinLock(&g_tx_lock);
             return INVALID_PARAMETER;
         }
@@ -621,16 +803,81 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
                               descriptor->TxDataBlk[i].TxDataLen);
         if (!append_bytes(g_tx_frame, &used, source,
                           descriptor->TxDataBlk[i].TxDataLen)) {
+            g_tx_owned = 0;
             KernReleaseSpinLock(&g_tx_lock);
             return INVALID_PARAMETER;
         }
     }
     if (used < ETH_HLEN) {
+        g_tx_owned = 0;
         KernReleaseSpinLock(&g_tx_lock);
         return INVALID_PARAMETER;
     }
 
-    rc = iwm_d32_data_tx(g_tx_frame, used);
+    /* d103: older queued frames first; a new frame may go straight to the
+     * hardware only when none is waiting. */
+    if (g_swq_n)
+        swq_drain();
+    if (g_swq_n) {
+        if (g_swq_n < g_swq_cap) {
+            swq_put(g_tx_frame, used);
+            ++g_swq_behind;
+            rc = IWM_OK;
+        } else {
+            ++g_swq_full;
+            rc = IWM_EBUSY;
+        }
+    } else {
+        unsigned pre = iwm_d32_data_inflight();
+        unsigned tb = pre < 32U ? 0U : pre < 64U ? 1U : pre < 96U ? 2U :
+                      pre < 112U ? 3U : pre < 120U ? 4U : pre < 124U ? 5U :
+                      pre < 126U ? 6U : pre < 127U ? 7U : 8U;
+        unsigned post;
+        ++g_nd_try_hist[tb];
+        if ((ULONG)pre > g_nd_fq_highwater)
+            g_nd_fq_highwater = pre;
+        rc = iwm_d32_data_tx(g_tx_frame, used);
+        post = iwm_d32_data_inflight();
+        if ((ULONG)post > g_nd_fq_highwater)
+            g_nd_fq_highwater = post;
+        if (rc == IWM_EBUSY) {
+            ++g_nd_xmit_busy;
+            ++g_nd_busy_hist[tb];
+            if (!g_nd_busy_prev) {
+                ++g_nd_busy_runs;
+                g_nd_busy_run = 0;
+            }
+            g_nd_busy_prev = 1;
+            if (++g_nd_busy_run > g_nd_busy_max_run)
+                g_nd_busy_max_run = g_nd_busy_run;
+        } else {
+            if (g_nd_busy_prev) {
+                unsigned rb = g_nd_busy_run <= 1UL ? 0U :
+                              g_nd_busy_run <= 2UL ? 1U :
+                              g_nd_busy_run <= 4UL ? 2U :
+                              g_nd_busy_run <= 8UL ? 3U :
+                              g_nd_busy_run <= 16UL ? 4U :
+                              g_nd_busy_run <= 32UL ? 5U :
+                              g_nd_busy_run <= 64UL ? 6U : 7U;
+                ++g_nd_busy_run_hist[rb];
+                if (rc == IWM_OK) {
+                    ++g_nd_busy_next_ok;
+                    ++g_nd_next_ok_hist[tb];
+                }
+            }
+            g_nd_busy_prev = 0;
+            g_nd_busy_run = 0;
+        }
+        if (rc == IWM_ENOMEM) ++g_nd_xmit_nomem;
+        else if (rc == IWM_EINVAL) ++g_nd_xmit_inval;
+        else if (rc == IWM_EOVERFLOW) ++g_nd_xmit_overflow;
+        else if (rc != IWM_OK && rc != IWM_ESTATE && rc != IWM_EBUSY)
+            ++g_nd_xmit_other;
+        if (rc == IWM_EBUSY && g_swq_cap) {
+            swq_put(g_tx_frame, used);  /* window full: keep a copy */
+            rc = IWM_OK;
+        }
+    }
     ++g_nd_xmit;
     g_nd_xmit_rc = rc;
     g_nd_xmit_len = used;
@@ -657,7 +904,13 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
     } else {
         ++AdapterSS.MssSFHW;
     }
+    g_tx_owned = 0;
+    t2 = iwm_d32_tsc();
     KernReleaseSpinLock(&g_tx_lock);
+    if (t1 - t0 > g_tx_wait_max)
+        g_tx_wait_max = t1 - t0;
+    if (t2 - t1 > g_tx_hold_max)
+        g_tx_hold_max = t2 - t1;
 
     if (rc == IWM_OK || rc == IWM_ESTATE)
         return SUCCESS;
@@ -740,4 +993,32 @@ void iwm_d32_ndis_log(const char *why)
         g_nd_xmit_dst[1], g_nd_xmit_dst[2], g_nd_xmit_dst[3], g_nd_xmit_dst[4],
         g_nd_xmit_dst[5], (unsigned)g_nd_xmit_type, (unsigned)g_nd_xmit_len,
         g_nd_ind, g_nd_ind_busy, g_nd_ind_rc, (unsigned)g_nd_ind_type);
+    dprintf(0,
+        "iwm: ndis txpressure %s busy %lu nomem %lu inval %lu overflow %lu other %lu high %lu | runs %lu max %lu next-ok %lu\n",
+        why, g_nd_xmit_busy, g_nd_xmit_nomem, g_nd_xmit_inval,
+        g_nd_xmit_overflow, g_nd_xmit_other, g_nd_fq_highwater,
+        g_nd_busy_runs, g_nd_busy_max_run, g_nd_busy_next_ok);
+    dprintf(0,
+        "iwm: ndis txocc try %lu %lu %lu %lu %lu %lu %lu %lu %lu | busy %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
+        g_nd_try_hist[0], g_nd_try_hist[1], g_nd_try_hist[2],
+        g_nd_try_hist[3], g_nd_try_hist[4], g_nd_try_hist[5],
+        g_nd_try_hist[6], g_nd_try_hist[7], g_nd_try_hist[8],
+        g_nd_busy_hist[0], g_nd_busy_hist[1], g_nd_busy_hist[2],
+        g_nd_busy_hist[3], g_nd_busy_hist[4], g_nd_busy_hist[5],
+        g_nd_busy_hist[6], g_nd_busy_hist[7], g_nd_busy_hist[8]);
+    dprintf(0,
+        "iwm: ndis txruns 1 %lu 2 %lu 3-4 %lu 5-8 %lu 9-16 %lu 17-32 %lu 33-64 %lu 65+ %lu | next-occ %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
+        g_nd_busy_run_hist[0], g_nd_busy_run_hist[1],
+        g_nd_busy_run_hist[2], g_nd_busy_run_hist[3],
+        g_nd_busy_run_hist[4], g_nd_busy_run_hist[5],
+        g_nd_busy_run_hist[6], g_nd_busy_run_hist[7],
+        g_nd_next_ok_hist[0], g_nd_next_ok_hist[1], g_nd_next_ok_hist[2],
+        g_nd_next_ok_hist[3], g_nd_next_ok_hist[4], g_nd_next_ok_hist[5],
+        g_nd_next_ok_hist[6], g_nd_next_ok_hist[7], g_nd_next_ok_hist[8]);
+    dprintf(0,
+        "iwm: ndis swq %s cap %u queued %lu behind %lu sent %lu drop %lu full %lu high %u cur %u | kicks %lu skip %lu maxdrain %lu reent %lu txwait %lu txhold %lu\n",
+        why, g_swq_cap, g_swq_queued, g_swq_behind, g_swq_sent, g_swq_drop,
+        g_swq_full, g_swq_high, (unsigned)g_swq_n, g_swq_kicks,
+        g_swq_kick_skip, g_swq_max_drain, g_tx_reent, g_tx_wait_max,
+        g_tx_hold_max);
 }
