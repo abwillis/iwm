@@ -23,6 +23,8 @@ The project also includes IDs/configuration aliases for the 3160, 3165, 3168, 72
 
 The device exposes `WRND32$`, matching the GenMAC DIM used by XWLAN. Category `0x99`, functions `0x40/0x41`, carry OID GET/SET requests. The driver implements the private wrapper discovery OIDs plus hardware status, current/permanent address, infrastructure mode, SSID/BSSID/RSSI, staged authentication/encryption/privacy policy, power mode, media state, link speed and `NDIS_802_11_BSSID_LIST_EX` serialization. A validated MAC address, hardware scan initiation/results, disassociation, association and key OIDs remain gated by their hardware milestones.
 
+d111: WPA2-PSK (CCMP) can also be handled by the driver itself (`ssidconnect /IWPA /PSK ...`, see `docs/INTERNAL_WPA.md`); `wpa_supplicant` remains the path for everything else.
+
 XWLAN starts and controls the OS/2 `wpa_supplicant`. EAPOL frames must pass through the normal NDIS transmit/receive path. WPA2 cannot work until `OID_802_11_ADD_KEY`/`REMOVE_KEY`, station commands and hardware crypto setup are completed.
 
 Only one driver exposing `WRND32$` may be loaded at a time.

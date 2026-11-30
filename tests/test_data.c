@@ -589,6 +589,32 @@ int main(void)
         assert(iwm_data_arp_request(own, 1, 2, fr, 41) == 0);
     }
 
+    iwm_data_link(&d, OWN, AP);              /* fresh: no BA, no keys */
+    d.rx_dup = 0;
+    memcpy(body, "\xaa\xaa\x03\x00\x00\x00\x08\x06", 8);
+    /* d112: duplicate detection.  Retry + the same sequence control as the
+     * last unicast frame of the TID: dropped; a new SN with Retry, or the
+     * same SN on another TID, passes. */
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 0x10, 0, 0);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
+    len = mk_rx(p, 0x88, 0x0a, OWN, AP, GW, 1, 0, body, 36);      /* Retry */
+    rx_seq_time(p, 0x10, 0, 0);
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY &&
+           d.rx_dup == 1);
+    len = mk_rx(p, 0x88, 0x0a, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 0x10, 5, 0);                                   /* TID 5 */
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
+    len = mk_rx(p, 0x88, 0x0a, OWN, AP, GW, 1, 0, body, 36);
+    rx_seq_time(p, 0x11, 0, 0);                                   /* new SN */
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK &&
+           d.rx_dup == 1);
+    len = mk_rx(p, 0x08, 0x02, OWN, AP, GW, 0, 0, body, 36);      /* non-QoS */
+    p[48 + 22] = 0x30;
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
+    p[48 + 1] = 0x0a;
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_EBUSY &&
+           d.rx_dup == 2);
     puts("data path tests passed");
     return 0;
 }

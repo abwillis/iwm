@@ -57,7 +57,8 @@ CF_R3 = -q -bt=os2 -zq -wx -6s -zp4 -d__OS2__ -bm -obilmr -we -ei &
 R0_OBJS = r0_strat.obj r0_m1.obj r0_rm.obj r0_bar.obj r0_fw.obj r0_ioctl.obj &
           r0_d32_ndis.obj r0_ndis.obj r0_devices.obj r0_crc32.obj r0_fw_stream.obj r0_fw_image.obj &
            r0_fw_loader.obj r0_transport.obj r0_hw.obj r0_rings.obj &
-           r0_rx.obj r0_tx.obj r0_genmac.obj r0_init_fw.obj r0_rt_fw.obj r0_rt_seq.obj r0_scan.obj r0_assoc.obj r0_sta.obj r0_sta_seq.obj r0_data.obj
+           r0_rx.obj r0_tx.obj r0_genmac.obj r0_init_fw.obj r0_rt_fw.obj r0_rt_seq.obj r0_scan.obj r0_assoc.obj r0_sta.obj r0_sta_seq.obj r0_data.obj &
+           r0_crypto.obj r0_supp.obj
 R3_OBJS = r3_iwmfwld.obj r3_crc32.obj
 
 all: .SYMBOLIC check ring3 driver
@@ -137,6 +138,12 @@ r0_sta_seq.obj: core\iwm_sta_seq.c include\iwm_sta.h .AUTODEPEND
 
 r0_data.obj: core\iwm_data.c include\iwm_data.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ core\iwm_data.c
+
+r0_crypto.obj: core\iwm_crypto.c include\iwm_crypto.h .AUTODEPEND
+    $(CC) $(CF_R0) -fo=$@ core\iwm_crypto.c
+
+r0_supp.obj: core\iwm_supp.c include\iwm_supp.h include\iwm_crypto.h .AUTODEPEND
+    $(CC) $(CF_R0) -fo=$@ core\iwm_supp.c
 
 r3_iwmfwld.obj: tools\iwmfwld.c .AUTODEPEND
     $(CC) $(CF_R3) -fo=$@ tools\iwmfwld.c

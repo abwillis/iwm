@@ -109,6 +109,7 @@ void iwm_data_link(struct iwm_data *d, const uint8_t own[6],
     memcpy(d->own, own, 6);
     memcpy(d->bssid, bssid, 6);
     d->seq = 0;
+    d->rx_last_valid = 0;
     reorder_clear(d);
     iwm_data_clear_ptk(d);
     d->secure = 0;
@@ -585,6 +586,25 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
                 s = &d->reorder[i];
                 break;
             }
+    }
+    /* d112: IEEE 802.11 duplicate detection (10.3.2.14): a unicast data
+     * frame with Retry whose sequence control equals the last one of its
+     * TID is a retransmission of a frame already received.  A-MSDU
+     * subframes share one header, so they are not checked. */
+    if (d->up && iwm_rx_mpdu_frame(p, len, &f, &flen) == IWM_OK &&
+        flen >= 24U && (f[0] & 0x0cU) == 0x08U &&
+        memcmp(f + 4, d->own, 6) == 0 && memcmp(f + 10, d->bssid, 6) == 0 &&
+        !(p[IWM_RX_MPDU_MFLG2_OFF] & IWM_RX_MPDU_MFLG2_AMSDU)) {
+        unsigned ti = ((f[0] & 0x80U) && flen >= 26U) ?
+                      (unsigned)(f[24] & 0x0fU) : 16U;
+        uint16_t sc = iwm_get_le16(f + 22);
+        if ((f[1] & 0x08U) && (d->rx_last_valid & (1UL << ti)) &&
+            d->rx_last_sc[ti] == sc) {
+            ++d->rx_dup;
+            return IWM_EBUSY;
+        }
+        d->rx_last_sc[ti] = sc;
+        d->rx_last_valid |= 1UL << ti;
     }
     rc = data_rx_convert(d, p, len, eth, cap, &n);
     if (rc != IWM_OK)

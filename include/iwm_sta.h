@@ -267,6 +267,13 @@ struct iwm_sta {
     /* management TX */
     uint32_t tx_sent;
     uint32_t tx_resp;
+    /* d114: management-queue (5) TX results: EAPOL before the PTK, ADDBA,
+     * deauthentication.  status le16 at +36 (low byte 1 = acknowledged),
+     * failure_frame (retries) at +3.  Never reset: callers take deltas. */
+    uint32_t mq_ok;
+    uint32_t mq_fail;
+    uint16_t mq_last_status;
+    uint8_t mq_last_retries;
     uint16_t txresp_len[IWM_STA_TXRESP_LOG];
     uint16_t txresp_seq[IWM_STA_TXRESP_LOG];
     uint8_t txresp[IWM_STA_TXRESP_LOG][IWM_STA_TXRESP_BYTES];
@@ -290,6 +297,15 @@ struct iwm_sta {
     uint16_t tx_ba_seq;
     uint32_t tx_ba_status;
     int32_t tx_ba_rc;
+    /* d111: asynchronous ADD_STA_KEY (iwm_sta_set_key_async(), the
+     * in-driver supplicant).  One in flight; iwm_sta_notif() reclaims it. */
+    uint8_t key_wait;
+    uint16_t key_seq;
+    uint16_t key_wait_polls;
+    uint32_t key_status;      /* status word of the last response */
+    uint32_t key_acked;       /* responses with the accepted bit */
+    uint32_t key_rejected;    /* responses without it */
+    uint32_t key_lost;        /* given up on (see the OS layer) */
     /* diagnostics hook; set after iwm_sta_init(), survives prepare/teardown */
     iwm_sta_cmd_fn cmd_hook;
     void *cmd_hook_ctx;
@@ -496,5 +512,10 @@ int iwm_sta_key_build(const struct iwm_sta_key *k, int remove, uint8_t *out);
  * not accept returns IWM_EIO.  The key never reaches the diagnostics hook. */
 int iwm_sta_set_key(struct iwm_sta *sta, const struct iwm_sta_key *k,
                     int remove, uint32_t *status);
+/* d111: the same command without waiting (callable from the RX drain).
+ * IWM_EBUSY while a previous one has no response yet; the response is
+ * counted in key_acked/key_rejected by iwm_sta_notif(). */
+int iwm_sta_set_key_async(struct iwm_sta *sta, const struct iwm_sta_key *k,
+                          int remove);
 #endif
 

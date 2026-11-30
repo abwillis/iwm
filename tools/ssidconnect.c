@@ -7,11 +7,14 @@
  * verifies the associated SSID, and then starts DHCP on the caller-selected
  * LAN interface.
  *
- * Build for OS/2 with Open Watcom:
- *   wcl386 -q -bt=os2 -l=os2v2 -fe=ssidconnect.exe ssidconnect.c
+ * Build for OS/2 with Open Watcom (0.12: with the driver's crypto file, for
+ * the /IWPA PMK):
+ *   wcl386 -q -bt=os2 -l=os2v2 -i=include -fe=ssidconnect.exe
+ *          tools\ssidconnect.c core\iwm_crypto.c
  *
  * Host-only flow simulation:
- *   cc -Wall -Wextra -std=c89 -DSSIDCONNECT_SIMULATE -o ssidconnect-sim ssidconnect.c
+ *   cc -Wall -Wextra -Iinclude -DSSIDCONNECT_SIMULATE
+ *      -o ssidconnect-sim tools/ssidconnect.c core/iwm_crypto.c
  */
 
 #include <stdio.h>
@@ -35,8 +38,19 @@ typedef int DRIVER_HANDLE;
 typedef unsigned long APIRET;
 #endif
 
+#include "iwm_iwpa_oid.h"
+
+/* 0.12: from core/iwm_crypto.c, linked into this program.  iwm_crypto.h is
+ * not included: iwm_types.h and <stdint.h> would both define the
+ * fixed-width types (uint8_t is unsigned char in both). */
+void iwm_pbkdf2_sha1(const unsigned char *pass, unsigned pass_len,
+                     const unsigned char *salt, unsigned salt_len,
+                     unsigned iterations, unsigned char *out,
+                     unsigned out_len);
+void iwm_crypto_wipe(void *p, unsigned n);
+
 #define PROGRAM_NAME "ssidconnect"
-#define PROGRAM_VERSION "0.11"
+#define PROGRAM_VERSION "0.14"
 #define DEFAULT_DEVICE "\\DEV\\WRND32$"
 #define DEFAULT_TIMEOUT_SECONDS 30UL
 #define DEFAULT_POLL_MS 250UL
@@ -64,6 +78,8 @@ typedef unsigned long APIRET;
 #define NDIS_802_11_INFRASTRUCTURE          1UL
 #define NDIS_802_11_AUTH_AUTO               2UL
 #define NDIS_802_11_ENCRYPTION_DISABLED     1UL
+#define NDIS_802_11_AUTH_WPA2_PSK           7UL
+#define NDIS_802_11_ENCRYPTION_AES_ENABLED  6UL
 #define NDIS_802_11_PRIVACY_ACCEPT_ALL      0UL
 #define NDIS_MEDIA_CONNECTED                0UL
 #define NDIS_LINK_CONNECTED                 1UL
@@ -137,6 +153,7 @@ struct options {
     unsigned char bssid[6];
     int ssid_from_conf;       /* 0.11: /SSID omitted with /WPACONF */
     int keep_conf;            /* /KEEPCONF: do not delete the generated config */
+    int iwpa;                 /* 0.12 /IWPA: the driver's WPA2-PSK supplicant */
 };
 
 struct oid_error {
@@ -155,6 +172,18 @@ static int ascii_equal(const char *a, const char *b)
             return 0;
     }
     return *a == 0 && *b == 0;
+}
+
+/* 0.14: nonzero when text starts with prefix (ASCII, case-insensitive). */
+static int ascii_prefix(const char *text, const char *prefix)
+{
+    while (*prefix) {
+        if (tolower((unsigned char)*text) != tolower((unsigned char)*prefix))
+            return 0;
+        ++text;
+        ++prefix;
+    }
+    return 1;
 }
 
 /* OS/2 traditionally uses /OPTION, while many cross-platform tools use
@@ -177,6 +206,7 @@ static void usage(FILE *stream)
         "  ssidconnect.exe /SSID \"name\" /INT lanN [options]\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /WPA mode /PSK key\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /WPACONF file\n"
+        "  ssidconnect.exe /SSID \"name\" /INT lanN /IWPA /PSK key\n"
         "  ssidconnect.exe /SSID \"name\" /DISC [options]\n"
         "  ssidconnect.exe /SSID \"name\" /DISC /INT lanN /SD [options]\n"
         "  ssidconnect.exe /SCAN [/NOSCAN] [options]\n"
@@ -208,7 +238,12 @@ static void usage(FILE *stream)
         "                           may be omitted: SSID and bssid= come from the file\n"
         "  /KEEPCONF               Keep the generated /WPA config file and print its\n"
         "                           path (it holds the PSK in clear text)\n"
+        "  /IWPA                   WPA2-PSK (CCMP) by the driver itself, without\n"
+        "                           WPA_SUPPLICANT.EXE; needs /PSK; /WPA optional\n"
+        "                           (wpa2 or auto)\n"
         "  /SD                     Stop old DHCP/delete lanN; connect restarts it\n"
+        "                           (stops the client SSIDCONNECT started: dhclient -r,\n"
+        "                           or dhcpmon -r/-t; both if none is recorded)\n"
         "  /NOSCAN                 Use the driver's existing scan cache\n"
         "  /QUIET                  Print errors only\n"
         "  /? | /H | /HELP         Show this help\n",
@@ -492,6 +527,8 @@ static int parse_options(int argc, char **argv, struct options *opt)
             opt->wpa_conf_existing = 1;
         } else if (option_equal(argv[i], "-KEEPCONF")) {
             opt->keep_conf = 1;
+        } else if (option_equal(argv[i], "-IWPA")) {
+            opt->iwpa = 1;
         } else if (option_equal(argv[i], "-NOSCAN")) {
             opt->scan = 0;
         } else if (option_equal(argv[i], "-SD")) {
@@ -510,7 +547,7 @@ static int parse_options(int argc, char **argv, struct options *opt)
             opt->wpa_conf_existing || opt->psk[0] || opt->sae[0] ||
             opt->cipher_ccmp || opt->cipher_tkip ||
             opt->pmf != PMF_DEFAULT || opt->hidden_ssid ||
-            opt->have_bssid || opt->keep_conf) {
+            opt->have_bssid || opt->keep_conf || opt->iwpa) {
             fputs("SSIDCONNECT: /SCAN cannot be combined with connection, disconnect, or WPA options.\n",
                   stderr);
             return -1;
@@ -532,7 +569,8 @@ static int parse_options(int argc, char **argv, struct options *opt)
             opt->wpa != WPA_MODE_NONE || opt->wpa_conf_existing ||
             opt->psk[0] || opt->sae[0] || opt->cipher_ccmp ||
             opt->cipher_tkip || opt->pmf != PMF_DEFAULT ||
-            opt->hidden_ssid || opt->have_bssid || opt->keep_conf) {
+            opt->hidden_ssid || opt->have_bssid || opt->keep_conf ||
+            opt->iwpa) {
             fputs("SSIDCONNECT: /DISC cannot be used with /DHCP, /NOSCAN, /BSSID, /KEEPCONF, or WPA options.\n",
                   stderr);
             return -1;
@@ -554,6 +592,31 @@ static int parse_options(int argc, char **argv, struct options *opt)
         fputs("SSIDCONNECT: -INT is required.\n", stderr);
         usage(stderr);
         return -1;
+    }
+    if (opt->iwpa) {
+        /* 0.12: the driver's supplicant does WPA2-PSK with CCMP only. */
+        if (opt->wpa_conf_existing || opt->keep_conf) {
+            fputs("SSIDCONNECT: /IWPA does not use a supplicant configuration (/WPACONF, /KEEPCONF).\n",
+                  stderr);
+            return -1;
+        }
+        if (opt->wpa != WPA_MODE_NONE && opt->wpa != WPA_MODE_WPA2 &&
+            opt->wpa != WPA_MODE_AUTO) {
+            fputs("SSIDCONNECT: /IWPA supports WPA2-PSK only (/WPA wpa2 or auto).\n",
+                  stderr);
+            return -1;
+        }
+        if (opt->sae[0] || opt->cipher_tkip || opt->pmf == PMF_REQUIRED ||
+            opt->hidden_ssid) {
+            fputs("SSIDCONNECT: /IWPA cannot be combined with /SAE, /TKIP, /PMF required, or /HIDDEN.\n",
+                  stderr);
+            return -1;
+        }
+        if (!opt->psk[0]) {
+            fputs("SSIDCONNECT: /IWPA requires /PSK.\n", stderr);
+            return -1;
+        }
+        opt->wpa = WPA_MODE_WPA2;
     }
     if (opt->wpa_conf_existing) {
         if (opt->wpa != WPA_MODE_NONE || opt->psk[0] || opt->sae[0] ||
@@ -804,6 +867,118 @@ static int prepare_wpa_config(const struct options *opt, char *path,
     return write_generated_wpa_config(opt, path);
 }
 
+/* 0.14: which DHCP client SSIDCONNECT started on an interface.  /SD used to
+ * stop only DHCPSTRT's monitor (dhcpmon -r / -t); a DHCLIENT.EXE started by
+ * an earlier connect kept running.  The client is recorded in
+ * %ETC%\SCD_lanN.DHC (else %TMP%, %TEMP%, current directory) when it is
+ * started, and /SD stops the recorded one.  With no record (a client
+ * started by hand or by an older SSIDCONNECT) /SD stops both. */
+#define DHCP_REC_NONE      0
+#define DHCP_REC_DHCLIENT  1
+#define DHCP_REC_DHCPSTRT  2
+
+static int dhcp_record_path(const char *iface, char *path, size_t size)
+{
+    const char *directory = getenv("ETC");
+    if (!directory || !*directory)
+        directory = getenv("TMP");
+    if (!directory || !*directory)
+        directory = getenv("TEMP");
+    if (!directory || !*directory)
+        directory = ".";
+    if (strlen(directory) + 16U > size)
+        return 0;
+#if defined(__OS2__)
+    sprintf(path, "%s\\SCD_%.5s.DHC", directory, iface);
+#else
+    sprintf(path, "%s/SCD_%.5s.DHC", directory, iface);
+#endif
+    return 1;
+}
+
+static int dhcp_record_read(const char *iface)
+{
+    char path[280];
+    char line[32];
+    FILE *file;
+    int rec = DHCP_REC_NONE;
+    if (!dhcp_record_path(iface, path, sizeof(path)))
+        return DHCP_REC_NONE;
+    file = fopen(path, "r");
+    if (!file)
+        return DHCP_REC_NONE;
+    if (fgets(line, sizeof(line), file)) {
+        if (ascii_prefix(line, "DHCLIENT"))
+            rec = DHCP_REC_DHCLIENT;
+        else if (ascii_prefix(line, "DHCPSTRT"))
+            rec = DHCP_REC_DHCPSTRT;
+    }
+    fclose(file);
+    return rec;
+}
+
+static void dhcp_record_write(const char *iface, int rec, int quiet)
+{
+    char path[280];
+    FILE *file;
+    if (!dhcp_record_path(iface, path, sizeof(path)))
+        return;
+    if (rec == DHCP_REC_NONE) {
+        remove(path);
+        return;
+    }
+    file = fopen(path, "w");
+    if (!file) {
+        if (!quiet)
+            fprintf(stderr,
+                    "SSIDCONNECT: warning: cannot record the DHCP client in %s; /SD will stop both clients.\n",
+                    path);
+        return;
+    }
+    fprintf(file, "%s\n", rec == DHCP_REC_DHCLIENT ? "DHCLIENT" : "DHCPSTRT");
+    fclose(file);
+}
+
+/* The release commands /SD runs for iface: for a recorded client its own
+ * (dhclient -r lanN, or dhcpmon -r then dhcpmon -t); with no record, every
+ * one whose program is installed (have_dhclient/have_dhcpmon).  Returns
+ * the number of commands, 0 when a needed program is missing (*missing). */
+static unsigned dhcp_release_commands(const char *iface, int rec,
+                                      int have_dhclient, int have_dhcpmon,
+                                      char cmds[3][64],
+                                      const char **missing)
+{
+    unsigned n = 0;
+    int use_dhclient = rec == DHCP_REC_DHCLIENT ||
+                       (rec == DHCP_REC_NONE && have_dhclient);
+    int use_dhcpmon = rec == DHCP_REC_DHCPSTRT ||
+                      (rec == DHCP_REC_NONE && have_dhcpmon);
+    *missing = NULL;
+    if (rec == DHCP_REC_DHCLIENT && !have_dhclient) {
+        *missing = "DHCLIENT.EXE";
+        return 0;
+    }
+    if ((rec == DHCP_REC_DHCPSTRT && !have_dhcpmon) ||
+        (rec == DHCP_REC_NONE && !have_dhclient && !have_dhcpmon)) {
+        *missing = "DHCPMON.EXE";
+        return 0;
+    }
+    if (use_dhclient)
+        sprintf(cmds[n++], "dhclient -r %.16s", iface);
+    if (use_dhcpmon) {
+        strcpy(cmds[n++], "dhcpmon -r");
+        strcpy(cmds[n++], "dhcpmon -t");
+    }
+    return n;
+}
+
+static const char *dhcp_record_name(int rec)
+{
+    return rec == DHCP_REC_DHCLIENT ? "DHCLIENT.EXE" :
+           rec == DHCP_REC_DHCPSTRT ? "DHCPSTRT.EXE" :
+                                      "unknown (none recorded)";
+}
+
 #if defined(__OS2__)
 
 static int platform_open_driver(const char *device, DRIVER_HANDLE *handle,
@@ -935,46 +1110,49 @@ static int run_stop_delete(const char *iface, int quiet,
 {
     char path[260];
     char command[128];
-    const char *commands[4];
-    unsigned i;
+    char release[3][64];
+    int rec = dhcp_record_read(iface);
+    unsigned i, n;
     int rc;
 
-    if (!find_program("DHCPMON.EXE", path, sizeof(path))) {
-        *missing_program = "DHCPMON.EXE";
-        *command_status = 2;
-        return 0;
-    }
     if (!find_program("IFCONFIG.EXE", path, sizeof(path))) {
         *missing_program = "IFCONFIG.EXE";
         *command_status = 2;
         return 0;
     }
+    n = dhcp_release_commands(iface, rec,
+                              find_program("DHCLIENT.EXE", path, sizeof(path)),
+                              find_program("DHCPMON.EXE", path, sizeof(path)),
+                              release, missing_program);
+    if (!n) {
+        *command_status = 2;
+        return 0;
+    }
+    if (!quiet)
+        printf("SSIDCONNECT: -SD DHCP client on %s: %s\n", iface,
+               dhcp_record_name(rec));
 
-    commands[0] = "dhcpmon -r";
-    commands[1] = "dhcpmon -t";
-    sprintf(command, "ifconfig %s down", iface);
-    commands[2] = command;
-    commands[3] = NULL;
-
-    for (i = 0; i < 2U; ++i) {
+    for (i = 0; i < n; ++i) {
         if (!quiet)
-            printf("SSIDCONNECT: -SD running: %s\n", commands[i]);
+            printf("SSIDCONNECT: -SD running: %s\n", release[i]);
         fflush(stdout);
-        rc = system(commands[i]);
+        rc = system(release[i]);
         if (rc != 0 && !quiet)
             fprintf(stderr,
                     "SSIDCONNECT: warning: '%s' returned %d; continuing cleanup.\n",
-                    commands[i], rc);
+                    release[i], rc);
     }
+    dhcp_record_write(iface, DHCP_REC_NONE, quiet);
 
+    sprintf(command, "ifconfig %s down", iface);
     if (!quiet)
-        printf("SSIDCONNECT: -SD running: %s\n", commands[2]);
+        printf("SSIDCONNECT: -SD running: %s\n", command);
     fflush(stdout);
-    rc = system(commands[2]);
+    rc = system(command);
     if (rc != 0 && !quiet)
         fprintf(stderr,
                 "SSIDCONNECT: warning: '%s' returned %d; continuing cleanup.\n",
-                commands[2], rc);
+                command, rc);
 
     sprintf(command, "ifconfig %s delete", iface);
     if (!quiet)
@@ -1046,7 +1224,11 @@ static int platform_start_dhcp(enum dhcp_mode mode, const char *iface,
     }
 
     *selected = program;
-    return start_background_command(program, command, session_id, os2_rc);
+    if (!start_background_command(program, command, session_id, os2_rc))
+        return 0;
+    dhcp_record_write(iface, strcmp(program, "DHCLIENT.EXE") == 0 ?
+                      DHCP_REC_DHCLIENT : DHCP_REC_DHCPSTRT, quiet);
+    return 1;
 }
 
 #else /* SSIDCONNECT_SIMULATE */
@@ -1054,6 +1236,8 @@ static int platform_start_dhcp(enum dhcp_mode mode, const char *iface,
 static struct ndis_ssid simulated_ssid;
 static unsigned simulated_polls;
 static int simulated_connected;
+static int simulated_iwpa;
+static unsigned simulated_iwpa_polls;
 
 static int platform_open_driver(const char *device, DRIVER_HANDLE *handle,
                                 unsigned long *os2_rc)
@@ -1065,7 +1249,7 @@ static int platform_open_driver(const char *device, DRIVER_HANDLE *handle,
     memset(&simulated_ssid, 0, sizeof(simulated_ssid));
     simulated_ssid.length = 7;
     memcpy(simulated_ssid.ssid, "LWGuest", 7);
-    simulated_connected = 1;
+    simulated_connected = getenv("SSIDCONNECT_SIM_APLOST") ? 0 : 1;
     return 1;
 }
 
@@ -1092,6 +1276,53 @@ static int platform_oid_ex(DRIVER_HANDLE handle, unsigned long function,
         memcpy(&simulated_ssid, data, sizeof(simulated_ssid));
         simulated_polls = 0;
         simulated_connected = 0;
+        return 1;
+    }
+    if (function == GENMAC_WRAPPER_OID_SET && oid == OID_IWM_IWPA_CONFIG) {
+        const unsigned char *c = (const unsigned char *)data;
+        if (data_length < IWM_IWPA_CFG_LEN || c[0] != 1U)
+            return 0;
+        simulated_iwpa = (c[4] & 1U) != 0;
+        simulated_iwpa_polls = 0;
+        return 1;
+    }
+    if (function == GENMAC_WRAPPER_OID_GET && oid == OID_IWM_IWPA_STATUS) {
+        unsigned char *o = (unsigned char *)data;
+        int done = simulated_iwpa && simulated_connected &&
+                   ++simulated_iwpa_polls >= 2U;
+        if (data_length < IWM_IWPA_STATUS_LEN)
+            return 0;
+        memset(o, 0, IWM_IWPA_STATUS_LEN);
+        o[0] = 1;
+        o[4] = (unsigned char)simulated_iwpa;
+        o[8] = done ? 3U : (simulated_iwpa ? 2U : 0U);
+        o[16] = o[24] = done ? 1U : 0U;
+        o[44] = done ? 1U : 0U;
+        o[60] = (unsigned char)((simulated_iwpa ? 1U : 0U) | (done ? 2U : 0U));
+        /* 0.13: SSIDCONNECT_SIM_APLOST=1 - the AP disassociates (reason
+         * 250) two polls after the handshake, as in the d111 a.log. */
+        if (getenv("SSIDCONNECT_SIM_APLOST") && simulated_iwpa_polls >= 4U) {
+            simulated_connected = 0;
+            o[8] = 0;
+            o[60] = 8U;
+        }
+        if (getenv("SSIDCONNECT_SIM_APLOST") && data_length >= 72U &&
+            simulated_iwpa_polls >= 4U) {
+            o[64] = 0xfa; o[66] = 0xa0; o[68] = 1;
+        }
+        /* 0.14: SSIDCONNECT_SIM_BADPSK=1 - message 3 never comes, the AP
+         * deauthenticates with reason 15 (LW1.log, wrong passphrase). */
+        if (getenv("SSIDCONNECT_SIM_BADPSK")) {
+            o[8] = 2; o[20] = 2; o[24] = 0; o[60] = 1U;
+            if (simulated_iwpa_polls >= 3U) {
+                simulated_connected = 0;
+                o[8] = 0;
+                o[60] = 8U;
+                if (data_length >= 72U) {
+                    o[64] = 15; o[66] = 0xc0; o[67] = 2; o[68] = 1;
+                }
+            }
+        }
         return 1;
     }
     if (function == GENMAC_WRAPPER_OID_SET &&
@@ -1206,12 +1437,26 @@ static int platform_stop_delete(const char *iface, int quiet,
                                 const char **failed_at,
                                 unsigned long *os2_rc)
 {
+    char release[3][64];
+    int rec = dhcp_record_read(iface);
+    unsigned i, n;
+    /* SSIDCONNECT_SIM_NODHCLIENT=1: DHCLIENT.EXE not installed */
+    n = dhcp_release_commands(iface, rec,
+                              getenv("SSIDCONNECT_SIM_NODHCLIENT") == NULL, 1,
+                              release, failed_at);
+    if (!n) {
+        *os2_rc = 2;
+        return 0;
+    }
     if (!quiet) {
-        printf("SSIDCONNECT: -SD running: dhcpmon -r\n");
-        printf("SSIDCONNECT: -SD running: dhcpmon -t\n");
+        printf("SSIDCONNECT: -SD DHCP client on %s: %s\n", iface,
+               dhcp_record_name(rec));
+        for (i = 0; i < n; ++i)
+            printf("SSIDCONNECT: -SD running: %s\n", release[i]);
         printf("SSIDCONNECT: -SD running: ifconfig %s down\n", iface);
         printf("SSIDCONNECT: -SD running: ifconfig %s delete\n", iface);
     }
+    dhcp_record_write(iface, DHCP_REC_NONE, quiet);
     *failed_at = NULL;
     *os2_rc = 0;
     return 1;
@@ -1278,6 +1523,9 @@ static int platform_start_dhcp(enum dhcp_mode mode, const char *iface,
                 mode == DHCP_NONE ? "none" : "DHCLIENT.EXE";
     *session_id = mode == DHCP_NONE ? 0UL : 42UL;
     *os2_rc = 0;
+    if (mode != DHCP_NONE)
+        dhcp_record_write(iface, mode == DHCP_DHCPSTRT ? DHCP_REC_DHCPSTRT :
+                          DHCP_REC_DHCLIENT, quiet);
     return 1;
 }
 
@@ -1533,6 +1781,8 @@ static int request_ssid(DRIVER_HANDLE handle, const char *ssid)
     return 1;
 }
 
+/* 1: associated with expected_ssid; 2 (0.13): not associated at all (the
+ * AP may have ended it); 0: error or another SSID. */
 static int verify_disconnect_target(DRIVER_HANDLE handle,
                                     const char *expected_ssid,
                                     unsigned char bssid[6])
@@ -1555,10 +1805,8 @@ static int verify_disconnect_target(DRIVER_HANDLE handle,
         return 0;
     }
     if ((link & NDIS_LINK_CONNECTED) == 0 ||
-        media != NDIS_MEDIA_CONNECTED) {
-        fputs("SSIDCONNECT: adapter is not currently associated.\n", stderr);
-        return 0;
-    }
+        media != NDIS_MEDIA_CONNECTED)
+        return 2;
     if (!oid_get(handle, OID_802_11_SSID,
                  &current, sizeof(current), &error)) {
         report_oid_failure("read current SSID", OID_802_11_SSID, &error);
@@ -1749,6 +1997,280 @@ static int wait_for_acknowledgement(DRIVER_HANDLE handle,
     return 0;
 }
 
+/* ---- 0.12: the driver's own WPA2-PSK supplicant (/IWPA) ---- */
+
+static int hex_nibble(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 32); a 64-digit /PSK is
+ * the PMK itself.  The driver never sees the passphrase. */
+static void derive_pmk(const struct options *opt, unsigned char pmk[32])
+{
+    unsigned i;
+    if (is_hex_key(opt->psk)) {
+        for (i = 0; i < 32U; ++i)
+            pmk[i] = (unsigned char)((hex_nibble(opt->psk[2U * i]) << 4) |
+                                     hex_nibble(opt->psk[2U * i + 1U]));
+        return;
+    }
+    iwm_pbkdf2_sha1((const unsigned char *)opt->psk, (unsigned)strlen(opt->psk),
+                    (const unsigned char *)opt->ssid,
+                    (unsigned)strlen(opt->ssid), 4096U, pmk, 32U);
+}
+
+static void put_le32(unsigned char *p, unsigned long v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static unsigned long get_le32(const unsigned char *p)
+{
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+/* Entropy for the driver's nonce pool, added to its own TSC samples. */
+static void fill_seed(unsigned char seed[32])
+{
+    unsigned long v[8];
+    unsigned i;
+    memset(v, 0, sizeof(v));
+    v[0] = (unsigned long)time(NULL);
+    v[1] = (unsigned long)clock();
+    v[2] = (unsigned long)(size_t)&v;
+    v[3] = (unsigned long)(size_t)seed;
+#if defined(__OS2__)
+    {
+        ULONG info[3];
+        PPIB ppib;
+        PTIB ptib;
+        if (DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &info[0],
+                            sizeof(ULONG)) == NO_ERROR)
+            v[4] = info[0];
+        if (DosGetInfoBlocks(&ptib, &ppib) == NO_ERROR)
+            v[5] = ppib->pib_ulpid;
+        if (DosQuerySysInfo(QSV_TIME_LOW, QSV_TIME_LOW, &info[1],
+                            sizeof(ULONG)) == NO_ERROR)
+            v[6] = info[1];
+    }
+#endif
+    v[7] = (unsigned long)rand();
+    for (i = 0; i < 8U; ++i)
+        put_le32(seed + 4U * i, v[i]);
+}
+
+/* The NDIS modes the driver builds the association's RSN element from
+ * (WPA2-PSK, CCMP), then the PMK for this SSID. */
+static int prepare_iwpa_network(DRIVER_HANDLE handle, const struct options *opt)
+{
+    unsigned char cfg[IWM_IWPA_CFG_LEN];
+    unsigned char pmk[32];
+    struct oid_error error;
+    uint32_t value;
+    unsigned i;
+    int ok;
+
+    if (!set_u32(handle, OID_802_11_AUTHENTICATION_MODE,
+                 NDIS_802_11_AUTH_AUTO, "set automatic authentication"))
+        return 0;
+    for (i = 0; i < 4U; ++i) {
+        value = (uint32_t)i;
+        if (!set_u32(handle, OID_802_11_REMOVE_WEP, value,
+                     "remove stale WEP key"))
+            return 0;
+    }
+    if (!set_u32(handle, OID_802_11_INFRASTRUCTURE_MODE,
+                 NDIS_802_11_INFRASTRUCTURE, "set infrastructure mode") ||
+        !set_u32(handle, OID_802_11_AUTHENTICATION_MODE,
+                 NDIS_802_11_AUTH_WPA2_PSK, "set WPA2-PSK authentication") ||
+        !set_u32(handle, OID_802_11_ENCRYPTION_STATUS,
+                 NDIS_802_11_ENCRYPTION_AES_ENABLED, "enable AES (CCMP)") ||
+        !set_u32(handle, OID_802_11_PRIVACY_FILTER,
+                 NDIS_802_11_PRIVACY_ACCEPT_ALL, "set privacy filter"))
+        return 0;
+
+    if (!opt->quiet)
+        printf("SSIDCONNECT: deriving the WPA2 key for \"%s\".\n", opt->ssid);
+    derive_pmk(opt, pmk);
+    memset(cfg, 0, sizeof(cfg));
+    put_le32(cfg, IWM_IWPA_VERSION);
+    put_le32(cfg + 4, IWM_IWPA_F_ENABLE);
+    put_le32(cfg + 8, (unsigned long)strlen(opt->ssid));
+    memcpy(cfg + 12, opt->ssid, strlen(opt->ssid));
+    memcpy(cfg + 44, pmk, 32);
+    fill_seed(cfg + 76);
+    ok = oid_set(handle, OID_IWM_IWPA_CONFIG, cfg, sizeof(cfg), &error);
+    iwm_crypto_wipe(pmk, sizeof(pmk));
+    iwm_crypto_wipe(cfg, sizeof(cfg));
+    if (!ok) {
+        report_oid_failure("configure the driver's WPA2 supplicant",
+                           OID_IWM_IWPA_CONFIG, &error);
+        if (error.ndis_status == 0xC00000BBUL)
+            fputs("SSIDCONNECT: this driver has no internal WPA supplicant; use /WPA without /IWPA.\n",
+                  stderr);
+        return 0;
+    }
+
+    if (opt->scan) {
+        value = 0;
+        if (!set_u32(handle, OID_802_11_BSSID_LIST_SCAN, value,
+                     "request scan"))
+            return 0;
+    }
+    return 1;
+}
+
+static const char *iwpa_error_text(unsigned long e)
+{
+    switch (e) {
+    case 0: return "none";
+    case 1: return "no key for this SSID";
+    case 2: return "malformed EAPOL-Key frame";
+    case 3: return "AP uses a key descriptor this driver does not support (WPA1/TKIP or SHA-256)";
+    case 4: return "replayed frame";
+    case 5: return "MIC check failed - wrong passphrase?";
+    case 6: return "nonce mismatch between messages 1 and 3";
+    case 7: return "key data did not decrypt";
+    case 8: return "no group key in message 3";
+    case 9: return "AP security element changed during the handshake";
+    case 10: return "group cipher is not CCMP (TKIP group keys are not supported)";
+    case 11: return "message out of order";
+    default: return "unknown";
+    }
+}
+
+/* 0.13: IEEE 802.11 reason codes an AP gives when it ends an association
+ * (Table 9-49).  Others are printed as numbers. */
+static const char *reason_text(unsigned long r)
+{
+    switch (r) {
+    case 1: return "unspecified";
+    case 2: return "previous authentication no longer valid";
+    case 3: return "station left";
+    case 4: return "inactivity";
+    case 5: return "AP cannot handle all associated stations";
+    case 6: return "class 2 frame from a non-authenticated station";
+    case 7: return "class 3 frame from a non-associated station";
+    case 8: return "station left the BSS";
+    case 9: return "station not authenticated";
+    case 14: return "MIC failure";
+    case 15: return "4-way handshake timeout";
+    case 16: return "group key handshake timeout";
+    case 17: return "security element differs from the handshake";
+    case 23: return "802.1X authentication failed";
+    case 34: return "too many unacknowledged frames";
+    default: return "not a standard reason code (AP vendor specific)";
+    }
+}
+
+/* st: IWM_IWPA_STATUS_LEN2 bytes, zeroed before the GET (a d111 driver
+ * fills only 64, so dword 16 then reads 0). */
+static void report_ap_loss(const unsigned char *st)
+{
+    unsigned long info = get_le32(st + 64);
+    unsigned long r = info & 0xffffUL;
+    if (!info) {
+        fputs("SSIDCONNECT: the AP ended the association.\n", stderr);
+        return;
+    }
+    fprintf(stderr,
+            "SSIDCONNECT: the AP ended the association: %s, reason %lu (%s).\n",
+            ((info >> 16) & 0xffUL) == 0xa0UL ? "disassociation" :
+                                               "deauthentication",
+            r, reason_text(r));
+    /* 0.14 (driver d114): bits 24-27 = supplicant state at the loss; 2 =
+     * message 2 sent, message 3 never came.  An AP that cannot verify
+     * message 2 (wrong passphrase) just repeats message 1 and gives up with
+     * reason 15; the driver never sees a MIC failure itself (LW1.log). */
+    if (((info >> 24) & 0x0fUL) == 2UL && (r == 15UL || r == 2UL))
+        fputs("SSIDCONNECT: the AP never answered message 2 of the handshake: the passphrase is probably wrong.\n",
+              stderr);
+}
+
+/* After the link is up: wait until the driver reports the pairwise key in
+ * use and no key work pending.  0.13: then keep watching for
+ * IWPA_SETTLE_MS: a.log (d111, LWEmp) - the AP disassociated the station
+ * right after a completed handshake and DHCP was started on a dead link. */
+#ifndef IWPA_SETTLE_MS
+#define IWPA_SETTLE_MS 2000UL
+#endif
+static int wait_for_iwpa(DRIVER_HANDLE handle, const struct options *opt)
+{
+    unsigned char st[IWM_IWPA_STATUS_LEN2];
+    unsigned long elapsed = 0, settled = 0, got = 0;
+    unsigned long state = 0, err = 0, flags = 0;
+    unsigned long limit = opt->timeout_seconds * 1000UL;
+    struct oid_error error;
+    uint32_t link, media;
+    int have = 0, done = 0;
+
+    for (;;) {
+        memset(st, 0, sizeof(st));
+        if (oid_get_ex(handle, OID_IWM_IWPA_STATUS, st, sizeof(st), &got,
+                       &error)) {
+            have = 1;
+            state = get_le32(st + 8);
+            err = get_le32(st + 12);
+            flags = get_le32(st + 60);
+            if (flags & IWM_IWPA_S_LINK_LOST) {
+                report_ap_loss(st);
+                return 0;
+            }
+            link = 0;
+            media = 1;
+            if (done &&
+                (!oid_get(handle, OID_PRIVATE_WRAPPER_LINKSTATUS, &link,
+                          sizeof(link), &error) ||
+                 !oid_get(handle, OID_GEN_MEDIA_CONNECT_STATUS, &media,
+                          sizeof(media), &error) ||
+                 !(link & NDIS_LINK_CONNECTED) ||
+                 media != NDIS_MEDIA_CONNECTED || state != 3UL)) {
+                fputs("SSIDCONNECT: the link went down right after the WPA2 handshake.\n",
+                      stderr);
+                return 0;
+            }
+            if (!done && state == 3UL && (flags & IWM_IWPA_S_PTK_IN_USE) &&
+                !(flags & IWM_IWPA_S_PENDING)) {
+                done = 1;
+                if (!opt->quiet)
+                    printf("SSIDCONNECT: WPA2 keys installed by the driver (m1 %lu m3 %lu, group %lu); checking the link for %lu ms.\n",
+                           get_le32(st + 16), get_le32(st + 24),
+                           get_le32(st + 44), IWPA_SETTLE_MS);
+            }
+        }
+        if (done && settled >= IWPA_SETTLE_MS)
+            return 1;
+        if (!done && elapsed >= limit)
+            break;
+        platform_sleep(opt->poll_ms);
+        if (done)
+            settled += opt->poll_ms;
+        else
+            elapsed += opt->poll_ms;
+    }
+    if (!have)
+        fputs("SSIDCONNECT: the driver did not report its WPA2 supplicant status.\n",
+              stderr);
+    else {
+        fprintf(stderr,
+            "SSIDCONNECT: WPA2 handshake not completed: state %lu, %s%s.\n",
+            state, iwpa_error_text(err),
+            (flags & IWM_IWPA_S_ACTIVE) ? "" : " (supplicant not active on this association)");
+        if (state == 2UL)          /* message 2 sent, no message 3 */
+            fputs("SSIDCONNECT: the AP never answered message 2 of the handshake: the passphrase is probably wrong.\n",
+                  stderr);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     struct options opt;
@@ -1773,7 +2295,8 @@ int main(int argc, char **argv)
         return 0;
     if (parsed < 0)
         return EXIT_USAGE;
-    wpa_connect = opt.wpa != WPA_MODE_NONE || opt.wpa_conf_existing;
+    wpa_connect = (opt.wpa != WPA_MODE_NONE || opt.wpa_conf_existing) &&
+                  !opt.iwpa;
 
     if (!platform_open_driver(opt.device, &driver, &os2_rc)) {
         fprintf(stderr, "SSIDCONNECT: cannot open %s (OS/2 rc %lu).\n",
@@ -1796,9 +2319,44 @@ int main(int argc, char **argv)
     }
 
     if (opt.disconnect_mode) {
-        if (!verify_disconnect_target(driver, opt.ssid, bssid)) {
+        int target = verify_disconnect_target(driver, opt.ssid, bssid);
+        if (!target) {
             platform_close_driver(driver);
             return EXIT_CONNECT;
+        }
+        if (target == 2) {
+            /* 0.13: already disassociated (a.log: the AP had ended it).
+             * Nothing to send; /SD still cleans up the interface. */
+            unsigned char st[IWM_IWPA_STATUS_LEN2];
+            memset(st, 0, sizeof(st));
+            if (!opt.quiet) {
+                printf("SSIDCONNECT: adapter is not associated; no disassociate needed.\n");
+                if (oid_get(driver, OID_IWM_IWPA_STATUS, st, sizeof(st),
+                            &error) && get_le32(st + 68)) {
+                    unsigned long info = get_le32(st + 64);
+                    printf("SSIDCONNECT: last AP disconnect: %s, reason %lu (%s)%s.\n",
+                           ((info >> 16) & 0xffUL) == 0xa0UL ?
+                               "disassociation" : "deauthentication",
+                           info & 0xffffUL, reason_text(info & 0xffffUL),
+                           ((info >> 24) & 0x0fUL) == 2UL ?
+                               " during the handshake" : "");
+                }
+            }
+            platform_close_driver(driver);
+            if (opt.stop_delete) {
+                const char *failed_at = NULL;
+                if (!platform_stop_delete(opt.iface, opt.quiet, &failed_at,
+                                          &os2_rc)) {
+                    fprintf(stderr,
+                            "SSIDCONNECT: /SD cleanup failed at %s for %s (OS/2 rc %lu).\n",
+                            failed_at, opt.iface, os2_rc);
+                    return EXIT_DHCP;
+                }
+                if (!opt.quiet)
+                    printf("SSIDCONNECT: DHCP state stopped and %s deleted; DHCP was not restarted.\n",
+                           opt.iface);
+            }
+            return 0;
         }
         if (!opt.quiet)
             printf("SSIDCONNECT: disassociating from \"%s\"; BSSID %02x:%02x:%02x:%02x:%02x:%02x.\n",
@@ -1929,10 +2487,12 @@ int main(int argc, char **argv)
         }
     } else {
         if (!opt.quiet)
-            printf("SSIDCONNECT: requesting open-network association with \"%s\" via %s.\n",
+            printf("SSIDCONNECT: requesting %s association with \"%s\" via %s.\n",
+                   opt.iwpa ? "WPA2-PSK (driver supplicant)" : "open-network",
                    opt.ssid, opt.device);
 
-        if (!prepare_open_network(driver, opt.scan)) {
+        if (opt.iwpa ? !prepare_iwpa_network(driver, &opt)
+                     : !prepare_open_network(driver, opt.scan)) {
             platform_close_driver(driver);
             return EXIT_CONNECT;
         }
@@ -1971,6 +2531,12 @@ int main(int argc, char **argv)
         printf("SSIDCONNECT: connected to \"%s\"; BSSID %02x:%02x:%02x:%02x:%02x:%02x, RSSI %ld dBm.\n",
                opt.ssid, bssid[0], bssid[1], bssid[2], bssid[3], bssid[4],
                bssid[5], (long)rssi);
+
+    if (opt.iwpa && !wait_for_iwpa(driver, &opt)) {
+        fputs("SSIDCONNECT: DHCP not started.\n", stderr);
+        platform_close_driver(driver);
+        return EXIT_TIMEOUT;
+    }
 
     platform_close_driver(driver);
 

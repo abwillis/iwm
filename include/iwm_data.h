@@ -182,6 +182,13 @@ struct iwm_data {
      * the head passed with nothing buffered (timeout or jump). */
     uint32_t rx_qos_retry;    /* unicast QoS data of a BA TID with Retry */
     uint32_t reorder_old_retry;
+    /* d112: unicast data frames with Retry set that repeat the previous
+     * sequence control of their TID (17 = non-QoS) and were dropped.  d111
+     * log: the AP's retransmitted EAPOL message 3 reached the supplicant
+     * twice (same SN, Retry, no BA session). */
+    uint16_t rx_last_sc[17];
+    uint32_t rx_last_valid;   /* bit per entry of rx_last_sc */
+    uint32_t rx_dup;
     uint32_t reorder_skipped;
     uint8_t reorder_old_n;
     uint16_t reorder_old_seq[8];

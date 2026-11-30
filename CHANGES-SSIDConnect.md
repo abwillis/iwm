@@ -1,5 +1,23 @@
 # Changes
 
+## 0.14
+
+- `/SD` stops the DHCP client SSIDCONNECT started on the interface: `dhclient -r lanN` for DHCLIENT.EXE, `dhcpmon -r`/`-t` for DHCPSTRT.EXE (recorded in `%ETC%\SCD_lanN.DHC`); both when nothing is recorded.
+- `/IWPA`: a deauthentication with reason 15 while the driver was still waiting for message 3 is reported as a probable wrong passphrase (driver d114 reports the supplicant state at the loss). A real AP does not send message 3 when it cannot verify message 2, so the driver never sees a MIC failure itself.
+- Simulator: `SSIDCONNECT_SIM_BADPSK=1`.
+
+## 0.13
+
+- `/IWPA`: after the driver reports the keys installed, the link is watched for 2 s before DHCP is started. An AP that ends the association in that time (d111 a.log: LWEmp disassociated the station with reason 250 right after the handshake) is reported with its reason code, and DHCP is not started.
+- `/DISC` on an adapter that is no longer associated (for example after the AP ended the association) now succeeds without sending anything, shows the AP's last disconnect reason when the driver reports it (d112), and still runs `/SD` cleanup.
+- Simulator: `SSIDCONNECT_SIM_APLOST=1` simulates the AP ending the association.
+
+## 0.12
+
+- Added `/IWPA`: WPA2-PSK (CCMP) handled by the IWM driver's own supplicant (driver d111 or later) instead of `WPA_SUPPLICANT.EXE`. The PMK is derived here (PBKDF2-SHA1) and passed with private OID `0xFFFFFF20`; DHCP starts only after the driver reports the pairwise key in use (OID `0xFFFFFF21`), and a failed handshake is reported with its cause.
+- `/IWPA` requires `/PSK`, accepts `/WPA wpa2|auto`, and is rejected with `/WPACONF`, `/KEEPCONF`, `/SAE`, `/TKIP`, `/PMF required`, `/HIDDEN`, `/SCAN`, and `/DISC`.
+- Built together with `core/iwm_crypto.c`; the simulator answers the two new OIDs.
+
 ## 0.8
 
 - Added `/BSSID xx:xx:xx:xx:xx:xx` to associate with one specific access point (open networks only). It sets `OID_802_11_BSSID` before `OID_802_11_SSID`; a connect without `/BSSID` resets it to "any" (all-ones), so an earlier `/BSSID` run is not inherited.

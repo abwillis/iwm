@@ -45,6 +45,9 @@ int iwm_d32_ndis_tx_busy(void);
 int iwm_d32_ndis_tx_pending(void);
 /* d109: iwm_d32_data_tx() under the NDIS transmit spinlock (EAPOL path). */
 int iwm_d32_ndis_tx_locked(const void *eth, unsigned short len);
+/* d111: fn(ctx) under the NDIS transmit spinlock, or IWM_EBUSY at once
+ * while any context holds it. */
+int iwm_d32_ndis_try_locked(int (*fn)(void *), void *ctx);
 /* d106: allocate the task-time transmit-kick context hook (call at attach). */
 void iwm_d32_tx_kick_init(void);
 /* Bind the Drv32 NDIS 2.0.1 MAC callbacks to the generic IWM adapter. */

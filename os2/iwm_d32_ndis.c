@@ -753,6 +753,26 @@ int iwm_d32_ndis_tx_locked(const void *eth, unsigned short len)
     return rc;
 }
 
+/* d111: run fn under g_tx_lock for the in-driver supplicant (its encrypted
+ * EAPOL frames and the switch of the data-path PTK).  Never spins on a lock
+ * this processor may already hold: while any context owns it the caller
+ * gets IWM_EBUSY and retries at its next service call. */
+int iwm_d32_ndis_try_locked(int (*fn)(void *), void *ctx)
+{
+    int rc;
+
+    if (!g_lock_ready)
+        return fn(ctx);
+    if (g_tx_owned)
+        return IWM_EBUSY;
+    KernAcquireSpinLock(&g_tx_lock);
+    g_tx_owned = 1;
+    rc = fn(ctx);
+    g_tx_owned = 0;
+    KernReleaseSpinLock(&g_tx_lock);
+    return rc;
+}
+
 int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
                                   ULONG protocol_request)
 {

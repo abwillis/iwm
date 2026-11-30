@@ -743,6 +743,17 @@ void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         ++sta->lq_acked;
         return;
     }
+    if (group == 0U && cmd == IWM_STA_KEY_CMD && sta->key_wait &&
+        seq == sta->key_seq) {
+        iwm_tx_cmd_done(sta->tx, seq);       /* d111: async ADD_STA_KEY */
+        sta->key_wait = 0;
+        sta->key_status = len >= 4U ? iwm_get_le32(payload) : 0;
+        if (sta->key_status & IWM_STA_KEY_STATUS_OK)
+            ++sta->key_acked;
+        else
+            ++sta->key_rejected;
+        return;
+    }
     if (group == 0U && cmd == IWM_STA_CMD_BA_NOTIF) {
         ba_notif(sta, payload, len);
         return;
@@ -778,6 +789,14 @@ void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         ++sta->txresp_n;
     }
     ++sta->tx_resp;
+    if (q == IWM_TX_MGMT_QUEUE && len >= 38U) {          /* d114 */
+        sta->mq_last_status = iwm_get_le16(payload + 36);
+        sta->mq_last_retries = payload[3];
+        if ((sta->mq_last_status & 0xffU) == 1U)
+            ++sta->mq_ok;
+        else
+            ++sta->mq_fail;
+    }
     if (q != IWM_TX_DATA_QUEUE || len < 38U)
         return;
     frames = payload[0] ? payload[0] : 1U;
@@ -1417,10 +1436,38 @@ int iwm_sta_set_key(struct iwm_sta *sta, const struct iwm_sta_key *k,
     return IWM_OK;
 }
 
+int iwm_sta_set_key_async(struct iwm_sta *sta, const struct iwm_sta_key *k,
+                          int remove)
+{
+    static uint8_t cmd[IWM_STA_KEY_LEN];
+    uint16_t seq = 0;
+    int rc;
+    if (!sta || !k || !sta->tx)
+        return IWM_EINVAL;
+    if (sta->phase != IWM_STP_UP)
+        return IWM_ESTATE;
+    if (sta->key_wait)
+        return IWM_EBUSY;
+    rc = iwm_sta_key_build(k, remove, cmd);
+    if (rc == IWM_OK)
+        rc = iwm_tx_send_cmd(sta->tx, (uint8_t)IWM_STA_KEY_CMD, 0, cmd,
+                             IWM_STA_KEY_LEN, &seq);
+    if (rc == IWM_OK) {
+        sta->key_seq = seq;
+        sta->key_wait_polls = 0;
+        sta->key_wait = 1;
+    }
+    /* No cmd_hook here: it logs, and this runs inside the RX drain.  The
+     * OS layer logs the key id and result (never the key). */
+    memset(cmd, 0, sizeof(cmd));
+    return rc;
+}
+
 void iwm_sta_teardown(struct iwm_sta *sta)
 {
     if (!sta || sta->phase == IWM_STP_IDLE)
         return;
+    sta->key_wait = 0;
     sta->lq_use = 0;                  /* d86: basic rate for the teardown */
     sta->ba_pending = 0;
     sta->ba_done = 0;

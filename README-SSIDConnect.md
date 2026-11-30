@@ -104,6 +104,43 @@ remain a driver milestone, so WPA-family association cannot complete with that
 driver until key command support is implemented. The launcher remains useful
 with compatible GenMAC drivers and for testing the developing IWM path.
 
+## Driver supplicant mode (`/IWPA`, 0.12)
+
+With the IWM driver from d111 on, WPA2-PSK can be handled by the driver
+itself instead of `WPA_SUPPLICANT.EXE`:
+
+```text
+ssidconnect.exe /SSID "SecureNet" /INT lan1 /IWPA /PSK "passphrase"
+```
+
+`SSIDCONNECT` derives the PMK (PBKDF2-SHA1, 4096 iterations, salted with the
+SSID; a 64-digit hexadecimal `/PSK` is used as the PMK directly), hands it to
+the driver with the private OID `0xFFFFFF20`, sets WPA2-PSK/AES through the
+standard NDIS OIDs and requests the SSID. After the usual link, media and SSID
+acknowledgement it polls the driver's supplicant status (OID `0xFFFFFF21`)
+until the pairwise key is in use, and only then starts DHCP. A failure is
+reported with its cause (for example a MIC failure, almost always a wrong
+passphrase).
+
+Scope of the driver supplicant: WPA2 (RSN), PSK, CCMP pairwise and CCMP group
+keys. It answers group rekeys and PTK rekeys by itself for the life of the
+association; nothing stays running in ring 3. WPA1, TKIP (also a TKIP group
+cipher on a mixed-mode AP), WPA3-SAE, 802.1X/EAP and required management frame
+protection remain with `/WPA` and `WPA_SUPPLICANT.EXE`.
+
+`/IWPA` requires `/PSK`; `/WPA` may be omitted or given as `wpa2` or `auto`.
+It cannot be combined with `/WPACONF`, `/KEEPCONF`, `/SAE`, `/TKIP`,
+`/PMF required` or `/HIDDEN`. `/BSSID`, `/NOSCAN`, `/DHCP`, `/SD`,
+`/TIMEOUT` and `/POLL` work as in the other connect modes.
+
+The two supplicants are mutually exclusive in the driver: `/IWPA` switches the
+driver's 802.1X EAPOL queue off, and `WPA_SUPPLICANT.EXE` switching 802.1X on
+disables the driver supplicant and wipes its PMK. Stop a running
+`WPA_SUPPLICANT.EXE` before using `/IWPA`.
+
+The passphrase appears on the `SSIDCONNECT` command line as with `/WPA`; it is
+not written to any file and is never passed to the driver.
+
 ## Disassociate mode
 
 Disassociate from the currently connected SSID without starting DHCP or
@@ -242,8 +279,12 @@ build.cmd
 Equivalent command:
 
 ```text
-wcl386 -q -bt=os2 -l=os2v2 -d__OS2__ -fe=ssidconnect.exe ssidconnect.c
+wcl386 -q -bt=os2 -l=os2v2 -d__OS2__ -i=include -fe=ssidconnect.exe tools\ssidconnect.c core\iwm_crypto.c
 ```
+
+From 0.12 the program is built together with the driver's `core\iwm_crypto.c`
+(PBKDF2 for `/IWPA`) and needs `include\iwm_iwpa_oid.h`; `build-ring3.cmd` in
+the driver tree does this.
 
 The program uses only OS/2 system APIs and the GenMAC IOCTL contract; no XWLAN libraries are linked.
 
