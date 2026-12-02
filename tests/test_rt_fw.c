@@ -327,6 +327,25 @@ int main(void)
     struct iwm_blob blob;
     const uint8_t *css, *pg;
     uint32_t i;
+    {
+        /* x001: SOC_CONFIGURATION payload per 9560 PCI ID. */
+        static const uint8_t soc_650[8]  = {0, 0, 0, 0, 0x8a, 0x02, 0, 0};
+        static const uint8_t soc_2820[8] = {0, 0, 0, 0, 0x04, 0x0b, 0, 0};
+        static const uint8_t soc_670[8]  = {0, 0, 0, 0, 0x9e, 0x02, 0, 0};
+        uint8_t soc[8];
+        assert(iwm_rt_soc_config(NULL, soc) == IWM_EINVAL);
+        assert(iwm_rt_soc_config(iwm_lookup_device(0x8086, 0xa370), soc) ==
+               IWM_OK && memcmp(soc, soc_650, 8) == 0);
+        /* The generic path must still match the a370 capture byte for byte. */
+        assert(memcmp(soc, iwm_rt_post_cmds[1].data, 6) == 0 &&
+               iwm_rt_post_cmds[1].id == IWM_RT_CMD_SOC_CONFIG);
+        assert(iwm_rt_soc_config(iwm_lookup_device(0x8086, 0x9df0), soc) ==
+               IWM_OK && memcmp(soc, soc_650, 8) == 0);
+        assert(iwm_rt_soc_config(iwm_lookup_device(0x8086, 0x30dc), soc) ==
+               IWM_OK && memcmp(soc, soc_2820, 8) == 0);
+        assert(iwm_rt_soc_config(iwm_lookup_device(0x8086, 0x31dc), soc) ==
+               IWM_OK && memcmp(soc, soc_670, 8) == 0);
+    }
 
     /* Full sequence with paging and a PHY-DB that repeats PAPD group 0. */
     setup(&hw, &a, &q, &tx, &ms, &blob, &init, PAGE_LEN);

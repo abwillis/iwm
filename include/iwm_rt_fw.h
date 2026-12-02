@@ -207,4 +207,15 @@ int iwm_rt_fw_scan(struct iwm_rt_fw *rt);
 /* Build the FW_PAGING_BLOCK_CMD payload (IWM_PAGING_CMD_SIZE bytes);
  * exposed for host tests. */
 void iwm_rt_fw_paging_cmd(const struct iwm_rt_fw *rt, uint8_t *out);
+/* x001: SOC_CONFIGURATION_CMD (SYSTEM group 0x01, id 0x201), Linux
+ * fw/init.c iwl_send_soc_conf(): le32 flags (DISCRETE when the transport
+ * is not integrated), le32 latency = cfg->xtal_latency.  The captured
+ * payload in core/iwm_rt_seq.c is the 8086:a370 value (650 us); this
+ * replaces it with the value of the adapter actually probed.  out must
+ * hold IWM_RT_SOC_CMD_LEN bytes.  Returns IWM_EINVAL without a config. */
+#define IWM_RT_CMD_SOC_CONFIG         0x201U
+#define IWM_RT_SOC_CMD_LEN            8U
+#define IWM_RT_SOC_FLAG_DISCRETE      0x00000001UL
+int iwm_rt_soc_config(const struct iwm_device_config *cfg, uint8_t *out);
 #endif
+

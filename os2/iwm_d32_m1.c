@@ -6,7 +6,10 @@
 #include "iwm_d32.h"                                  /* M1 read-out */
 
 #define IWM_VENDOR       0x8086
-#define IWM_DEVICE       0xA370
+/* x001: the four Intel 9000-family CNVi (9560-class) PCI IDs, all of which
+ * have an entry in core/iwm_devices.c.  The first one found is used. */
+static const USHORT g_ids[] = { 0xA370, 0x9DF0, 0x30DC, 0x31DC };
+#define IWM_NIDS         (sizeof(g_ids) / sizeof(g_ids[0]))
 #define CSR_HW_IF_CONFIG 0x000
 #define CSR_INT          0x008
 #define CSR_INT_MASK     0x00C
@@ -22,9 +25,18 @@
 #define IWM_FH_INT_RX_MASK 0x40030000UL
 #define PCI_CMD          0x04
 #define PCI_CMD_INTX_DIS 0x0400
-/* MSI capability at 0xD0 on this 8086:a370 (lspci "Capabilities: [d0] MSI",
- * 64-bit): control at +2, address low +4, address high +8, data +0x0C. */
-#define PCI_MSI_CAP      0xD0
+#define PCI_STATUS       0x06
+#define PCI_STATUS_CAPS  0x0010
+#define PCI_CAP_PTR      0x34
+#define PCI_CAP_ID_MSI   0x05
+#define PCI_MSI_64BIT    0x0080
+/* x001: the MSI capability is found by walking the capability list instead
+ * of assuming 0xD0 (the 8086:a370 value, lspci "Capabilities: [d0] MSI").
+ * Layout: control +2, address low +4; 64-bit: address high +8, data +0x0C;
+ * 32-bit: data +8 and no high dword.  g_msi_data_off follows the layout. */
+static USHORT g_msi_cap;
+static USHORT g_msi_data_off;
+#define PCI_MSI_CAP      g_msi_cap
 /* Value iwm_msi_isr() returns for an interrupt it handled.  A/B test on the
  * 9560 (d7 logs): with 0 the kernel cleared MSI Enable after exactly 11
  * handler entries (msictl 0081 -> 0080, INT/FH latched, no more MSIs); with 1
@@ -44,6 +56,10 @@ volatile unsigned long iwm_m1_rc = 0xFFFFFFFFUL;
 volatile unsigned long iwm_m1_hwrev;
 volatile unsigned long iwm_m1_irq;
 volatile unsigned long iwm_m1_irq_count;
+volatile unsigned short iwm_m1_vendor;
+volatile unsigned short iwm_m1_device;
+volatile unsigned short iwm_m1_subvendor;
+volatile unsigned short iwm_m1_subdevice;
 
 static volatile ULONG *g_csr;
 static ULONG g_irq;
@@ -208,10 +224,13 @@ void iwm_d32_int_dump(const char *tag)
     ctl = data = cmd = 0;
     lo = hi = 0;
     PciReadConfig(g_bdf, PCI_CMD, 2, &cmd);
-    PciReadConfig(g_bdf, PCI_MSI_CAP + 2, 2, &ctl);
-    PciReadConfig(g_bdf, PCI_MSI_CAP + 4, 4, &lo);
-    PciReadConfig(g_bdf, PCI_MSI_CAP + 8, 4, &hi);
-    PciReadConfig(g_bdf, PCI_MSI_CAP + 0x0C, 2, &data);
+    if (g_msi_cap) {
+        PciReadConfig(g_bdf, PCI_MSI_CAP + 2, 2, &ctl);
+        PciReadConfig(g_bdf, PCI_MSI_CAP + 4, 4, &lo);
+        if (g_msi_data_off == 0x0C)
+            PciReadConfig(g_bdf, PCI_MSI_CAP + 8, 4, &hi);
+        PciReadConfig(g_bdf, PCI_MSI_CAP + g_msi_data_off, 2, &data);
+    }
     dprintf(0,
         "iwm: intdump %s isr %lu zero %lu gone %lu msi %lu int %08lx mask %08lx fh %08lx shadow %08lx cmd %04x msictl %04x addr %08lx:%08lx data %04x\n",
         tag, g_isr_entries, g_isr_zero, g_isr_gone, iwm_m1_irq_count,
@@ -222,7 +241,8 @@ unsigned iwm_d32_msi_ctl(void)
 {
     static USHORT ctl;   /* static: see W112 note */
     ctl = 0;
-    PciReadConfig(g_bdf, PCI_MSI_CAP + 2, 2, &ctl);
+    if (g_msi_cap)
+        PciReadConfig(g_bdf, PCI_MSI_CAP + 2, 2, &ctl);
     return ctl;
 }
 
@@ -230,6 +250,8 @@ int iwm_d32_msi_rearm(const char *tag)
 {
     static USHORT before, after;   /* static: see W112 note */
     before = after = 0;
+    if (!g_msi_cap)
+        return 0;   /* never write config space at an assumed offset */
     PciReadConfig(g_bdf, PCI_MSI_CAP + 2, 2, &before);
     if (before & 0x0001U)
         return 0;
@@ -242,26 +264,89 @@ int iwm_d32_msi_rearm(const char *tag)
     return 1;
 }
 
+/* x001: walk the PCI capability list for MSI (ID 0x05).  Returns the
+ * capability offset, or 0 when the list is absent, malformed or has no MSI.
+ * Config reads are 16-bit at even offsets: ID in the low byte, next pointer
+ * in the high byte.  Bounded to 48 entries against a looping list. */
+static USHORT find_msi_cap(USHORT bdf)
+{
+    static USHORT sts, w;   /* static: see W112 note */
+    USHORT ptr;
+    unsigned n;
+    sts = w = 0;
+    PciReadConfig(bdf, PCI_STATUS, 2, &sts);
+    if (!(sts & PCI_STATUS_CAPS))
+        return 0;
+    PciReadConfig(bdf, PCI_CAP_PTR, 2, &w);
+    ptr = (USHORT)(w & 0xFC);
+    for (n = 0; n < 48 && ptr >= 0x40; ++n) {
+        w = 0;
+        PciReadConfig(bdf, ptr, 2, &w);
+        if ((w & 0xFF) == PCI_CAP_ID_MSI)
+            return ptr;
+        if ((w & 0xFF) == 0xFF)
+            return 0;   /* function gone / all-ones read */
+        ptr = (USHORT)((w >> 8) & 0xFC);
+    }
+    return 0;
+}
+
+/* x001: first supported 9560-class function; *dev gets its device ID. */
+static USHORT find_9560(USHORT *dev)
+{
+    USHORT bdf;
+    unsigned i;
+    for (i = 0; i < IWM_NIDS; ++i) {
+        bdf = PciFindDevice(IWM_VENDOR, g_ids[i], 0);
+        if (bdf != 0xFFFF) {
+            *dev = g_ids[i];
+            return bdf;
+        }
+    }
+    return 0xFFFF;
+}
+
 int iwm_d32_m1(void)
 {
     PCI_DEVICEINFO di;
     USHORT bdf, cmd = 0;
     ULONG lo = 0, hi = 0, phys = 0, size = 0, nmsi = 0;
     UCHAR irq = 0;
+    USHORT dev = 0;
     int msi, rc;
 
-    bdf = PciFindDevice(IWM_VENDOR, IWM_DEVICE, 0);
-    if (bdf == 0xFFFF) { dprintf(0, "iwm: device not found\n"); return 1; }
+    bdf = find_9560(&dev);
+    if (bdf == 0xFFFF) {
+        dprintf(0, "iwm: no 8086:a370/9df0/30dc/31dc device found\n");
+        return 1;
+    }
     g_bdf = bdf;
     if (PciGetDeviceInfo(bdf, &di)) return 2;
-    dprintf(0, "iwm: bdf %x sub %x:%x rev %x pin %d line %d\n",
-            bdf, di.subsystem_vendor, di.subsystem_device,
+    iwm_m1_vendor = IWM_VENDOR;
+    iwm_m1_device = dev;
+    iwm_m1_subvendor = di.subsystem_vendor;
+    iwm_m1_subdevice = di.subsystem_device;
+    dprintf(0, "iwm: bdf %x id %x:%x sub %x:%x rev %x pin %d line %d\n",
+            bdf, IWM_VENDOR, dev, di.subsystem_vendor, di.subsystem_device,
             di.prog_if_rev_id & 0xFF, di.ipin, di.irq);
 
     /* 1. MSI before anything else. */
     msi = PsdMsiCount(bdf);
     dprintf(0, "iwm: PsdMsiCount %d\n", msi);
     if (msi == 0 || msi == -1) return 3;
+    {
+        static USHORT mctl;   /* static: see W112 note */
+        mctl = 0;
+        g_msi_cap = find_msi_cap(bdf);
+        if (!g_msi_cap) {
+            dprintf(0, "iwm: MSI capability not found\n");
+            return 3;
+        }
+        PciReadConfig(bdf, PCI_MSI_CAP + 2, 2, &mctl);
+        g_msi_data_off = (mctl & PCI_MSI_64BIT) ? 0x0C : 0x08;
+        dprintf(0, "iwm: MSI cap %x ctl %04x %s\n", g_msi_cap, mctl,
+                (mctl & PCI_MSI_64BIT) ? "64-bit" : "32-bit");
+    }
 
     /* 2. BAR0 from both dwords; refuse above 4 GiB. */
     PciReadConfig(bdf, 0x10, 4, &lo);
@@ -313,10 +398,12 @@ int iwm_d32_m1(void)
     {
         static USHORT msi_ctl, msi_data, pcmd;   /* static: see W112 note */
         static ULONG msi_lo, msi_hi;
+        msi_hi = 0;
         PciReadConfig(bdf, PCI_MSI_CAP + 2, 2, &msi_ctl);
         PciReadConfig(bdf, PCI_MSI_CAP + 4, 4, &msi_lo);
-        PciReadConfig(bdf, PCI_MSI_CAP + 8, 4, &msi_hi);
-        PciReadConfig(bdf, PCI_MSI_CAP + 0x0C, 2, &msi_data);
+        if (g_msi_data_off == 0x0C)
+            PciReadConfig(bdf, PCI_MSI_CAP + 8, 4, &msi_hi);
+        PciReadConfig(bdf, PCI_MSI_CAP + g_msi_data_off, 2, &msi_data);
         PciReadConfig(bdf, PCI_CMD, 2, &pcmd);
         dprintf(0, "iwm: msi ctl %04x addr %08lx:%08lx data %04x cmd %04x\n",
                 msi_ctl, msi_hi, msi_lo, msi_data, pcmd);

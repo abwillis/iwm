@@ -315,8 +315,22 @@ static int cmd_wait(struct iwm_rt_fw *rt, uint8_t cmd, uint8_t group,
                         (uint16_t)sizeof(rt->scratch));
 }
 
+int iwm_rt_soc_config(const struct iwm_device_config *cfg, uint8_t *out)
+{
+    uint32_t flags = 0;
+    if (!cfg || !out)
+        return IWM_EINVAL;
+    if (!cfg->integrated)
+        flags |= IWM_RT_SOC_FLAG_DISCRETE;
+    put_le32(out, flags);
+    put_le32(out + 4, (uint32_t)cfg->xtal_latency);
+    return IWM_OK;
+}
+
 /* Send one replayed command: payload from the table (zero-filled past the
- * stored bytes), adapter MAC patched in, result appended to cmd_log. */
+ * stored bytes), adapter MAC patched in, result appended to cmd_log.
+ * x001: SOC_CONFIGURATION is built from the probed device config instead
+ * of the captured a370 bytes. */
 static int send_seq(struct iwm_rt_fw *rt, const struct iwm_rt_seq_cmd *c)
 {
     struct iwm_rt_cmd_rec *r = NULL;
@@ -326,6 +340,13 @@ static int send_seq(struct iwm_rt_fw *rt, const struct iwm_rt_seq_cmd *c)
     memset(g_rt_cmd, 0, c->len ? c->len : 1U);
     if (c->data && c->len)
         memcpy(g_rt_cmd, c->data, c->len);
+    if (c->id == IWM_RT_CMD_SOC_CONFIG) {
+        if (c->len < IWM_RT_SOC_CMD_LEN)
+            return IWM_EINVAL;
+        rc = iwm_rt_soc_config(rt->adapter->cfg, g_rt_cmd);
+        if (rc != IWM_OK)
+            return rc;
+    }
     if (c->mac_off != IWM_RT_SEQ_NO_MAC) {
         if ((uint32_t)c->mac_off + 6U > c->len || !rt->adapter->mac_valid)
             return IWM_ESTATE;

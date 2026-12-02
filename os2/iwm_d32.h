@@ -86,7 +86,14 @@ extern volatile unsigned long iwm_m1_rc;
 extern volatile unsigned long iwm_m1_hwrev;
 extern volatile unsigned long iwm_m1_irq;
 extern volatile unsigned long iwm_m1_irq_count;
+/* x001: identity of the function iwm_d32_m1() selected; the firmware
+ * attach passes vendor/device to iwm_adapter_probe(). */
+extern volatile unsigned short iwm_m1_vendor;
+extern volatile unsigned short iwm_m1_device;
+extern volatile unsigned short iwm_m1_subvendor;
+extern volatile unsigned short iwm_m1_subdevice;
 
 #endif
+
 
 

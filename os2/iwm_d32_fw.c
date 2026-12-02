@@ -19,8 +19,6 @@
 #include "iwm_os2.h"
 #include "iwm_d32.h"
 
-#define IWM_VENDOR  0x8086
-#define IWM_DEVICE  0xA370
 /* Linux cfg/9000.c mac_addr_from_csr. */
 #define IWM_9000_MAC_CSR_BASE 0x380UL
 
@@ -455,10 +453,16 @@ int iwm_d32_fw_attach(void)
     }
     iwm_adapter_init(&g_ad, &g_ops, 0);
     iwm_genmac_bind_scan_cache(&g_ad, &g_scan);
-    rc = iwm_adapter_probe(&g_ad, IWM_VENDOR, IWM_DEVICE, 0,
-                           (uint8_t)iwm_m1_irq);
+    if (!iwm_m1_device)
+        return IWM_ESTATE;   /* iwm_d32_m1() did not select a device */
+    rc = iwm_adapter_probe(&g_ad, (uint16_t)iwm_m1_vendor,
+                           (uint16_t)iwm_m1_device, 0, (uint8_t)iwm_m1_irq);
     if (rc != IWM_OK)
         return rc;
+    dprintf(0, "iwm: cfg %04x %s xtal %u us shared-clk %u\n",
+            (unsigned)g_ad.cfg->device_id, g_ad.cfg->name,
+            (unsigned)g_ad.cfg->xtal_latency,
+            (unsigned)((g_ad.cfg->phy_flags & IWM_CFG_SHARED_CLK) != 0));
     {
         static uint32_t raw[4];   /* static: see W112 note */
         int mrc = iwm_adapter_read_csr_mac(&g_ad, IWM_9000_MAC_CSR_BASE, raw);
