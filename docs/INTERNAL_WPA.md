@@ -90,3 +90,36 @@ CCMP, 11 out of order.
 - Management-queue TX results since the association (`mq ok/fail`, last
   status, retries) in the `iwpa` line: whether the AP acknowledged the
   unencrypted handshake replies.
+
+## d115: WPA3-Personal (SAE)
+
+Why: LWEmp (a Catalyst 9800 WPA2/WPA3 transition WLAN) ends WPA2-PSK
+clients after the handshake with vendor reason codes (250, 108) for the OS/2
+driver *and* for Linux forced to WPA2-PSK, while Linux with SAE works.
+
+- `core/iwm_ecc.c`: NIST P-256 (16-bit limbs, Montgomery, Jacobian points),
+  checked against the `cryptography` library (166 cases incl. P+P, P+(-P), r*P).
+- `core/iwm_crypto.c`: SHA-256, HMAC-SHA256, KDF-SHA-256 (802.11 12.7.1.6.2),
+  AES-128-CMAC, checked against hashlib/hmac/cryptography.
+- `core/iwm_sae.c`: the SAE station side (commit, anti-clogging token, confirm,
+  retransmitted commit, failure cases); known answers from the independent
+  `tests/sae_ref.py`.
+- `core/iwm_assoc.c`: SAE authentication frames (algorithm 3), the RSN element
+  of a WPA3 association (28 bytes, 44 with the PMKID), status 30 (association
+  rejected temporarily): wait for the comeback time and ask again.
+- `core/iwm_supp.c`: AKM 8 (descriptor version 0, KDF-SHA-256 PTK, CMAC MIC),
+  IGTK key data element parsed.
+- Config: OID `0xFFFFFF22`; status OID dwords 18-19 (SAE state, error, AP status).
+- Log lines: `iwm: sae prepare ...`, `iwm: sae attempt state S err E ap status N
+  tx commit .. confirm .. rx commit .. confirm .. hnp N comebacks N`,
+  `iwm: iwpa start ... akm SAE`, `iwm: iwpa rx ... act 1x` (bit 0x10: IGTK seen).
+
+SAE `err`: 1 no password, 2 no password element, 3 malformed, 4 group, 5 scalar,
+6 element, 7 reflection, 8 confirm mismatch (wrong password), 9 AP refused
+(status code in `ap status`), 10 AP requires H2E (status 126), 11 token loop.
+
+Not implemented (next steps, each needs the firmware behaviour confirmed from a
+log): IGTK installation (firmware MGMT_MCAST_KEY command), the ADD_STA MFP flag,
+CCMP-protected unicast management frames (deauthentication, SA Query response,
+block-ack action frames), hash-to-element.
+

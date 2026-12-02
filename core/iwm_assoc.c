@@ -4,6 +4,7 @@
 #include <string.h>
 #endif
 #include "iwm_assoc.h"
+#include "iwm_sae.h"
 
 /* Legacy rates in 500 kb/s units, in the order a station lists them: the
  * 2.4 GHz band carries 1, 2, 5.5, 11 then 6..54 Mb/s; 5 GHz has no CCK. */
@@ -142,6 +143,11 @@ int iwm_assoc_parse_addba_response(const struct iwm_assoc *as,
 uint16_t iwm_assoc_build_auth(struct iwm_assoc *as)
 {
     uint8_t *b = put_hdr(as, IWM_FC0_AUTH);
+    if (as->sae) {                      /* d115: the SAE frame to send now */
+        memcpy(b, as->sae->tx, as->sae->tx_len);
+        as->frame_len = (uint16_t)(24U + as->sae->tx_len);
+        return as->frame_len;
+    }
     put_le16(b, IWM_80211_AUTH_ALGO_OPEN);
     put_le16(b + 2, 1);                            /* transaction 1 */
     put_le16(b + 4, IWM_80211_STATUS_SUCCESS);
@@ -381,6 +387,8 @@ static unsigned akm_code(const uint8_t *s, int rsn)
         return IWM_WPA_AKM_8021X;
     if (s[3] == 2)
         return IWM_WPA_AKM_PSK;
+    if (rsn && s[3] == 8)
+        return IWM_WPA_AKM_SAE;                  /* d115 */
     return IWM_WPA_AKM_OTHER;
 }
 
@@ -427,8 +435,23 @@ int iwm_wpa_parse_ie(const uint8_t *ie, unsigned len, struct iwm_wpa_info *out)
     for (i = 0; i < n; ++i)
         out->akm |= (uint8_t)akm_code(ie + pos + 4U * i, rsn);
     pos += 4U * n;
-    if (rsn && pos + 2U <= len)
+    if (rsn && pos + 2U <= len) {
         out->caps = iwm_get_le16(ie + pos);
+        pos += 2U;
+        out->gmgmt = 6;                           /* the default, d115 */
+        if (pos + 2U <= len) {
+            n = iwm_get_le16(ie + pos);
+            pos += 2U;
+            if (pos + 16U * n <= len) {
+                pos += 16U * n;                   /* PMKID list */
+                if (pos + 4U <= len)
+                    out->gmgmt = (uint8_t)(ie[pos] == 0x00 &&
+                                           ie[pos + 1U] == 0x0f &&
+                                           ie[pos + 2U] == 0xac ?
+                                           ie[pos + 3U] : 0xffU);
+            }
+        }
+    }
     return IWM_OK;
 }
 
@@ -537,6 +560,51 @@ int iwm_wpa_build_ie(const struct iwm_scan_result *bss, uint32_t auth_mode,
         *p++ = 0; *p++ = 0;                       /* capabilities: none */
     }
     return (int)(p - out);
+}
+
+int iwm_wpa_build_sae_ie(const struct iwm_scan_result *bss, uint8_t *out,
+                         unsigned cap)
+{
+    struct iwm_wpa_info info;
+    const uint8_t *ie;
+    unsigned len = 0;
+    uint8_t *p = out;
+    if (!bss || !out || cap < 28U)
+        return IWM_EINVAL;
+    ie = iwm_wpa_find_ie(bss, 1, &len);
+    if (!ie || iwm_wpa_parse_ie(ie, len, &info) != IWM_OK)
+        return IWM_ENOTSUP;
+    if (!(info.akm & IWM_WPA_AKM_SAE) || info.group != IWM_WPA_CIPHER_CCMP ||
+        !(info.pairwise & IWM_WPA_CIPHER_CCMP) ||
+        !(info.caps & IWM_RSN_CAP_MFPC) || info.gmgmt != 6U)
+        return IWM_ENOTSUP;
+    *p++ = 48;
+    *p++ = 26;
+    *p++ = 1; *p++ = 0;                           /* version */
+    memcpy(p, info.group_suite, 4); p += 4;
+    *p++ = 1; *p++ = 0;                           /* one pairwise cipher */
+    *p++ = 0x00; *p++ = 0x0f; *p++ = 0xac; *p++ = 4;
+    *p++ = 1; *p++ = 0;                           /* one AKM: SAE */
+    *p++ = 0x00; *p++ = 0x0f; *p++ = 0xac; *p++ = 8;
+    *p++ = 0xcc; *p++ = 0x00;     /* MFPC | MFPR | 16 PTKSA replay counters */
+    *p++ = 0; *p++ = 0;                           /* no PMKID yet */
+    *p++ = 0x00; *p++ = 0x0f; *p++ = 0xac; *p++ = 6;   /* BIP-CMAC-128 */
+    return (int)(p - out);
+}
+
+int iwm_assoc_set_pmkid(struct iwm_assoc *as, const uint8_t pmkid[16])
+{
+    if (!as || !pmkid)
+        return IWM_EINVAL;
+    if (as->sec_len != 28U || as->sec[0] != 48U || as->sec[1] != 26U)
+        return IWM_ESTATE;
+    memmove(as->sec + 40, as->sec + 24, 4);       /* group management suite */
+    as->sec[22] = 1;
+    as->sec[23] = 0;
+    memcpy(as->sec + 24, pmkid, 16);
+    as->sec[1] = 42;
+    as->sec_len = 44U;
+    return IWM_OK;
 }
 
 void iwm_assoc_set_security(struct iwm_assoc *as, const uint8_t *ie,
@@ -678,10 +746,16 @@ int iwm_assoc_start(struct iwm_assoc *as, const struct iwm_scan_result *bss,
     if (bss->privacy && !as->sec_len)
         return fail(as, IWM_AF_PRIVACY, IWM_ENOTSUP);
     as->state = IWM_AS_AUTH;
+    as->comebacks = 0;
     if (as->ops && as->ops->prepare) {
         rc = as->ops->prepare(as->ctx, &as->bss);
         if (rc != IWM_OK)
             return fail(as, IWM_AF_PREPARE, rc);
+    }
+    if (as->sae) {                      /* d115: password element and commit */
+        rc = iwm_sae_start(as->sae, as->adapter->mac, as->bss.bssid);
+        if (rc != IWM_OK)
+            return fail(as, IWM_AF_SAE, rc);
     }
     return send_auth(as, now_ms);
 }
@@ -721,6 +795,31 @@ void iwm_assoc_rx(struct iwm_assoc *as, const uint8_t *f, uint16_t len,
         (void)fail(as, IWM_AF_DEAUTH, IWM_OK);
         return;
     }
+    if (f[0] == IWM_FC0_AUTH && as->state == IWM_AS_AUTH && as->sae) {
+        unsigned act = iwm_sae_rx(as->sae, b, (unsigned)len - 24U);
+        if (!act) {
+            ++as->rx_ignored;
+            return;
+        }
+        as->tries = 0;                            /* the AP is answering */
+        if (act & IWM_SAE_ACT_FAIL) {
+            as->status = as->sae->status;
+            (void)fail(as, IWM_AF_SAE, IWM_OK);
+            return;
+        }
+        if (act & IWM_SAE_ACT_TX)
+            (void)send_auth(as, now_ms);
+        if ((act & IWM_SAE_ACT_DONE) && as->state == IWM_AS_AUTH) {
+            if (iwm_assoc_set_pmkid(as, as->sae->pmkid) != IWM_OK) {
+                (void)fail(as, IWM_AF_SAE, IWM_OK);
+                return;
+            }
+            as->state = IWM_AS_ASSOC;
+            as->tries = 0;
+            (void)send_assoc(as, now_ms);
+        }
+        return;
+    }
     if (f[0] == IWM_FC0_AUTH && as->state == IWM_AS_AUTH) {
         if (len < 30U || iwm_get_le16(b) != IWM_80211_AUTH_ALGO_OPEN ||
             iwm_get_le16(b + 2) != 2U) {
@@ -743,6 +842,32 @@ void iwm_assoc_rx(struct iwm_assoc *as, const uint8_t *f, uint16_t len,
             return;
         }
         as->status = iwm_get_le16(b + 2);
+        if (as->status == IWM_80211_STATUS_TEMPORARY &&
+            as->comebacks < IWM_ASSOC_COMEBACK_MAX) {
+            /* d115: the AP still holds the previous association (a PMF AP
+             * ignores our unprotected deauthentication) and runs its SA Query;
+             * ask again after the comeback time in the Timeout Interval
+             * element (type 3, time units of 1024 us). */
+            uint32_t wait = IWM_ASSOC_COMEBACK_MIN_MS;
+            unsigned pos = 6U;
+            while (pos + 2U <= (unsigned)len - 24U) {
+                unsigned el = b[pos + 1U];
+                if (pos + 2U + el > (unsigned)len - 24U)
+                    break;
+                if (b[pos] == IWM_80211_IE_TIMEOUT_INT && el >= 5U &&
+                    b[pos + 2U] == 3U)
+                    wait = (iwm_get_le32(b + pos + 3U) * 1024UL) / 1000UL;
+                pos += 2U + el;
+            }
+            if (wait < IWM_ASSOC_COMEBACK_MIN_MS)
+                wait = IWM_ASSOC_COMEBACK_MIN_MS;
+            if (wait > IWM_ASSOC_COMEBACK_MAX_MS)
+                wait = IWM_ASSOC_COMEBACK_MAX_MS;
+            ++as->comebacks;
+            as->tries = 0;
+            as->deadline_ms = now_ms + wait;
+            return;
+        }
         if (as->status != IWM_80211_STATUS_SUCCESS) {
             (void)fail(as, IWM_AF_ASSOC_REFUSED, IWM_OK);
             return;

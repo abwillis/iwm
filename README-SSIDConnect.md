@@ -141,6 +141,31 @@ disables the driver supplicant and wipes its PMK. Stop a running
 The passphrase appears on the `SSIDCONNECT` command line as with `/WPA`; it is
 not written to any file and is never passed to the driver.
 
+## WPA3-Personal with the driver supplicant (`/IWPA /SAE`, 0.15)
+
+```text
+ssidconnect.exe /SSID "SecureNet" /INT lan1 /IWPA /SAE "password"
+```
+
+The driver (d115 or later) authenticates with SAE (group 19, hunting-and-pecking
+password element), associates with AKM 00-0f-ac:8, CCMP, management frame
+protection capable and required and the SAE PMKID, and runs the 4-way
+handshake with the SAE variant (key descriptor version 0, PTK by KDF-SHA-256,
+MIC AES-128-CMAC). The access point must offer SAE with CCMP and management
+frame protection, and accept hunting-and-pecking (on a Cisco Catalyst 9800:
+SAE Password Element "Both H2E and HnP" or "Hunting-and-Pecking"; "H2E" alone
+is refused and reported). Transition-mode networks (WPA2-PSK + SAE) work: the
+station chooses SAE.
+
+Limits: no hash-to-element, no group other than 19, no password identifier,
+no FT. Management frame protection is negotiated but only partly implemented:
+the IGTK is received and not installed, protected unicast management frames are
+neither decrypted nor generated (the driver cannot answer an SA Query, and its
+deauthentication on disconnect is not accepted by the AP; the AP releases the
+station by its own timeout, and a reconnect is delayed by the AP's association
+comeback time), and TX block-ack is not used. WPA_SUPPLICANT.EXE cannot do SAE
+through NDIS; `/WPA wpa3` remains for drivers with their own support.
+
 ## Disassociate mode
 
 Disassociate from the currently connected SSID without starting DHCP or

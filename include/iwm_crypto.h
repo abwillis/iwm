@@ -64,6 +64,39 @@ int iwm_aes_unwrap(const uint8_t kek[16], const uint8_t *in, unsigned n_in,
 int iwm_aes_wrap(const uint8_t kek[16], const uint8_t *in, unsigned n_in,
                  uint8_t *out);
 
+/* ---- d115: WPA3 (SAE) primitives ---- */
+#define IWM_SHA256_LEN    32U
+#define IWM_SHA256_BLOCK  64U
+
+struct iwm_sha256 {
+    uint32_t h[8];
+    uint32_t lo, hi;          /* message length in bytes */
+    uint8_t buf[IWM_SHA256_BLOCK];
+    unsigned used;
+};
+
+void iwm_sha256_init(struct iwm_sha256 *c);
+void iwm_sha256_update(struct iwm_sha256 *c, const void *data, unsigned len);
+void iwm_sha256_final(struct iwm_sha256 *c, uint8_t out[IWM_SHA256_LEN]);
+
+void iwm_hmac_sha256_vec(const uint8_t *key, unsigned key_len, unsigned n,
+                         const uint8_t *const *data, const unsigned *len,
+                         uint8_t out[IWM_SHA256_LEN]);
+void iwm_hmac_sha256(const uint8_t *key, unsigned key_len, const void *data,
+                     unsigned data_len, uint8_t out[IWM_SHA256_LEN]);
+
+/* IEEE 802.11-2020 12.7.1.6.2 KDF-Hash-Length with SHA-256: out_bits bits of
+ * HMAC(key, i || label || context || out_bits), i and out_bits 16-bit little
+ * endian.  The PTK of AKM 8 (SAE) and the SAE key derivation use it.  A bit
+ * count that is no multiple of 8 is not supported (callers use 256/384/512). */
+void iwm_kdf_sha256(const uint8_t *key, unsigned key_len, const char *label,
+                    const uint8_t *context, unsigned context_len,
+                    uint8_t *out, unsigned out_bits);
+
+/* AES-128-CMAC (RFC 4493): the EAPOL-Key MIC of AKM 8. */
+void iwm_aes_cmac(const uint8_t key[16], const uint8_t *data, unsigned len,
+                  uint8_t out[16]);
+
 /* Compare without an early exit (MIC checks).  0 when equal. */
 int iwm_crypto_memcmp(const void *a, const void *b, unsigned n);
 /* Clear key material; not removed by the optimizer. */

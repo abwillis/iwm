@@ -26,7 +26,11 @@
 #define IWM_FC1_PROTECTED     0x40U
 
 #define IWM_80211_STATUS_SUCCESS     0U
+#define IWM_80211_STATUS_TEMPORARY   30U   /* d115: association rejected
+                                              temporarily (PMF comeback) */
 #define IWM_80211_AUTH_ALGO_OPEN     0U
+#define IWM_80211_AUTH_ALGO_SAE      3U
+#define IWM_80211_IE_TIMEOUT_INT     56U   /* timeout interval */
 #define IWM_80211_REASON_LEAVING     3U    /* deauthenticated: STA is leaving */
 
 #define IWM_80211_CAP_SHORT_PREAMBLE 0x0020U
@@ -43,6 +47,9 @@
 #define IWM_ASSOC_MAX_TRIES          3U
 #define IWM_ASSOC_FRAME_MAX          192U   /* was 160; 5 GHz + RSN + HT: 155 */
 #define IWM_ASSOC_SEC_MAX            48U
+#define IWM_ASSOC_COMEBACK_MAX       3U     /* d115: status 30 retries */
+#define IWM_ASSOC_COMEBACK_MIN_MS    200UL
+#define IWM_ASSOC_COMEBACK_MAX_MS    3000UL
 #define IWM_ASSOC_AID_MASK           0x3fffU
 
 /* HT capabilities announced in the association request.  1: exactly what Linux
@@ -85,7 +92,8 @@ enum iwm_assoc_fail {
     IWM_AF_AUTH_REFUSED,    /* status in struct iwm_assoc.status */
     IWM_AF_ASSOC_TIMEOUT,
     IWM_AF_ASSOC_REFUSED,   /* status in struct iwm_assoc.status */
-    IWM_AF_DEAUTH           /* AP deauthenticated or disassociated us */
+    IWM_AF_DEAUTH,          /* AP deauthenticated or disassociated us */
+    IWM_AF_SAE              /* d115: SAE failed (iwm_sae.h last_err/status) */
 };
 
 struct iwm_assoc_ops {
@@ -99,6 +107,8 @@ struct iwm_assoc_ops {
     /* Association ended after having been up (E2 tears down the station). */
     void (*down)(void *ctx);
 };
+
+struct iwm_sae;
 
 struct iwm_assoc {
     struct iwm_adapter *adapter;
@@ -129,6 +139,12 @@ struct iwm_assoc {
     uint8_t sec_len;
     uint8_t sec[IWM_ASSOC_SEC_MAX];
     uint16_t req_cap;         /* capability field of the last association request */
+    /* d115: WPA3-Personal.  Set by the OS layer after iwm_assoc_init() when
+     * this association authenticates with SAE (the security element is then
+     * the one from iwm_wpa_build_sae_ie()): the authentication is the SAE
+     * exchange of iwm_sae.c, the PMKID it yields goes into the request. */
+    struct iwm_sae *sae;
+    uint8_t comebacks;        /* status 30 answers waited out */
 };
 
 /* ---- WPA / WPA2 (PSK and 802.1X): the association side only.  The 4-way
@@ -144,8 +160,10 @@ struct iwm_assoc {
 #define IWM_WPA_CIPHER_OTHER   0x80U
 #define IWM_WPA_AKM_8021X      0x01U
 #define IWM_WPA_AKM_PSK        0x02U
-#define IWM_WPA_AKM_OTHER      0x80U   /* FT, SHA-256, SAE and the rest */
+#define IWM_WPA_AKM_SAE        0x04U   /* d115: 00-0f-ac:8 */
+#define IWM_WPA_AKM_OTHER      0x80U   /* FT, SHA-256 and the rest */
 #define IWM_RSN_CAP_MFPR       0x0040U /* management frame protection required */
+#define IWM_RSN_CAP_MFPC       0x0080U /* management frame protection capable */
 
 struct iwm_wpa_info {
     uint8_t rsn;              /* 1: RSN element, 0: WPA vendor element */
@@ -154,6 +172,8 @@ struct iwm_wpa_info {
     uint8_t pairwise;         /* IWM_WPA_CIPHER_* mask of the pairwise ciphers */
     uint8_t akm;              /* IWM_WPA_AKM_* mask */
     uint16_t caps;            /* RSN capabilities (0 for WPA) */
+    uint8_t gmgmt;            /* d115: group management cipher suite type
+                                 (6 = BIP-CMAC-128, also when absent) */
 };
 
 /* Parse a whole element (id and length included).  IWM_OK, or IWM_EFORMAT. */
@@ -172,6 +192,15 @@ const uint8_t *iwm_wpa_find_ie(const struct iwm_scan_result *bss, int rsn,
 int iwm_wpa_build_ie(const struct iwm_scan_result *bss, uint32_t auth_mode,
                      uint32_t enc_status, uint8_t *out, unsigned cap);
 /* Set the element the next iwm_assoc_start() announces (len 0 clears it). */
+/* d115: the RSN element of a WPA3-Personal (SAE) association: CCMP, AKM 8,
+ * management frame protection capable and required, no PMKID yet (a count of
+ * zero, 28 bytes), BIP-CMAC-128.  The BSS must offer SAE, CCMP, and be
+ * management frame protection capable with BIP-CMAC-128.  IWM_ENOTSUP
+ * otherwise. */
+int iwm_wpa_build_sae_ie(const struct iwm_scan_result *bss, uint8_t *out,
+                         unsigned cap);
+/* Put the PMKID of the SAE exchange into that element (grows to 44 bytes). */
+int iwm_assoc_set_pmkid(struct iwm_assoc *as, const uint8_t pmkid[16]);
 void iwm_assoc_set_security(struct iwm_assoc *as, const uint8_t *ie,
                             unsigned len);
 

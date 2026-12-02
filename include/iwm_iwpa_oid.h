@@ -23,6 +23,10 @@
  *   10 PTK installs  11 GTK installs  12 failures
  *   13 firmware key commands accepted  14 rejected or lost
  *   15 flags: IWM_IWPA_S_*
+ * d115: with a buffer of IWM_IWPA_STATUS_LEN3 bytes two more dwords follow:
+ *   18 WPA3 (SAE): state | last error << 8 | 1 << 16 when configured
+ *      (iwm_sae.h IWM_SAE_* / IWM_SAE_E_*)
+ *   19 the status code the AP gave in an SAE Authentication frame
  * d112: with a buffer of IWM_IWPA_STATUS_LEN2 bytes two more dwords follow
  * (a d111 driver fills only the first 64 bytes):
  *   16 the AP's last disconnect: frame control byte << 16 | reason code
@@ -32,11 +36,27 @@
  *   17 AP disconnects since the driver was loaded */
 #define OID_IWM_IWPA_CONFIG     0xFFFFFF20UL
 #define OID_IWM_IWPA_STATUS     0xFFFFFF21UL
+/* d115: SET OID_IWM_IWPA_CONFIG2 (IWM_IWPA_CFG2_LEN bytes): WPA3-Personal
+ * (SAE).  The password goes to the driver, because the SAE password element
+ * depends on both MAC addresses.
+ *   +0   version   2
+ *   +4   flags     IWM_IWPA_F_ENABLE; 0: disable and wipe the password
+ *   +8   ssid_len  1-32
+ *   +12  ssid[32]
+ *   +44  pwd_len   1-128
+ *   +48  pwd[128]
+ *   +176 seed[32]  caller entropy for the random pool
+ * Mutually exclusive with OID_IWM_IWPA_CONFIG (WPA2-PSK) and with
+ * WPA_SUPPLICANT.EXE, like it. */
+#define OID_IWM_IWPA_CONFIG2    0xFFFFFF22UL
+#define IWM_IWPA_VERSION2       2UL
+#define IWM_IWPA_CFG2_LEN       208U
 #define IWM_IWPA_VERSION        1UL
 #define IWM_IWPA_F_ENABLE       0x00000001UL
 #define IWM_IWPA_CFG_LEN        108U
 #define IWM_IWPA_STATUS_LEN     64U
 #define IWM_IWPA_STATUS_LEN2    72U
+#define IWM_IWPA_STATUS_LEN3    80U
 #define IWM_IWPA_S_ACTIVE       0x00000001UL  /* runs this association */
 #define IWM_IWPA_S_PTK_IN_USE   0x00000002UL  /* data path encrypts */
 #define IWM_IWPA_S_PENDING      0x00000004UL  /* key/TX work queued */

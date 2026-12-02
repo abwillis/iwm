@@ -13,6 +13,7 @@
 #include "iwm_data.h"
 #include "iwm_crypto.h"
 #include "iwm_supp.h"
+#include "iwm_sae.h"
 #include "iwm_iwpa_oid.h"
 #include "iwm_ndis.h"
 #include "iwm_os2.h"
@@ -619,6 +620,12 @@ static ULONG g_isr_drains;
 static int g_rx_owner;
 static int g_rx_again;
 static ULONG g_rx_deferred;
+/* d116: passes of the isr_drain() loop per call (g_rx_again repeats it,
+ * with no bound) and how many calls needed more than one.  Diagnostic for
+ * an interrupt-time drain that keeps itself running before Dev32Help_EOI. */
+static ULONG g_isr_pass_max;
+static ULONG g_isr_repeat;
+static ULONG g_data_lock_waits;     /* d116: data_locked() yields */
 static volatile int g_deauth_pending;
 static uint16_t g_deauth_reason;
 static uint8_t g_deauth_fc;
@@ -1590,8 +1597,12 @@ int iwm_d32_data_tx(const void *eth, unsigned short len)
      * indicates frames to the protocol, which may transmit again -> lock
      * taken twice by one context.  See rate_adapt_service(). */
     rc = iwm_data_tx(&g_data, (const uint8_t *)eth, (uint16_t)len);
-    if (rc == IWM_OK)
-        txba_maybe_start();
+    /* d116: txba_maybe_start() is no longer called here.  It queues an ADDBA
+     * request on the management queue (5) with the shared g_sta_tx buffer,
+     * and this function runs under g_tx_lock on any processor, while the
+     * RX drain owner queues ADDBA responses and EAPOL frames on the same
+     * queue without that lock.  It now runs from isr_drain() as the drain
+     * owner (see there), like rate_adapt_service() since d104. */
 #if IWM_DIAG
     if (rc == IWM_OK && g_data.ptk_valid && enc_dumped < 2U) {
         ++enc_dumped;
@@ -1637,6 +1648,7 @@ static void rate_adapt_service(void)
 static void isr_drain(void)
 {
     int arm = 0;
+    ULONG passes = 0;                   /* d116 */
 
     if (g_ad.firmware.state != IWM_FW_RUNNING || !g_rxq.programmed)
         return;
@@ -1659,6 +1671,7 @@ static void isr_drain(void)
     g_rx_again = 0;
     iwm_d32_unlock();
     for (;;) {
+        ++passes;                       /* d116 */
         g_in_isr = 1;
         ++g_isr_drains;
         (void)iwm_rx_drain(&g_rxq);
@@ -1667,6 +1680,7 @@ static void isr_drain(void)
         if (iwm_d32_ndis_tx_pending())
             arm = 1;
         rate_adapt_service();           /* d104: not from the TX path */
+        txba_maybe_start();             /* d116: not from the TX path */
         iwpa_service();                 /* d111: still the drain owner */
         g_in_isr = 0;
         iwm_d32_lock();
@@ -1678,6 +1692,10 @@ static void isr_drain(void)
         g_rx_again = 0;
         iwm_d32_unlock();
     }
+    if (passes > g_isr_pass_max)        /* d116 */
+        g_isr_pass_max = passes;
+    if (passes > 1UL)
+        ++g_isr_repeat;
     /* d109: send queued frames directly, no context hook.  The hook was
      * needed only while this drain ran under g_lock (d106: g_lock ->
      * g_tx_lock nesting); since d108 no spinlock is held here, and taking
@@ -1783,11 +1801,12 @@ static void log_data(const char *why)
         (ULONG)g_data.eapol_tx[5], (ULONG)g_data.eapol_tx[6],
         (ULONG)g_data.eapol_tx[7], (unsigned)g_data.eapol_tx_info,
         (ULONG)g_ad.key_oids);
-    dprintf(0, "iwm: txq stale data %lu mgmt %lu nested rx drains %lu drain max %lu capped %lu deferred %lu\n",
+    dprintf(0, "iwm: txq stale data %lu mgmt %lu nested rx drains %lu drain max %lu capped %lu deferred %lu passes max %lu repeat %lu lockwait %lu\n",
             (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->stale,
             (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_MGMT_QUEUE)->stale,
             (ULONG)g_rxq.nested_drains, (ULONG)g_rxq.drain_iter_max,
-            (ULONG)g_rxq.drain_capped, g_rx_deferred);
+            (ULONG)g_rxq.drain_capped, g_rx_deferred, g_isr_pass_max,
+            g_isr_repeat, g_data_lock_waits);
     log_rxdiag(why);
     iwm_d32_isr_log(why);
     iwm_d32_ndis_log(why);
@@ -2624,6 +2643,12 @@ static void pre_deauth(void)
 }
 #endif
 
+/* d115: WPA3-Personal.  The password is configured through
+ * OID_IWM_IWPA_CONFIG2; an association to that SSID authenticates with the
+ * SAE exchange of core/iwm_sae.c and then runs the supplicant's 4-way
+ * handshake with AKM 8 (see the iwpa block below). */
+static struct iwm_sae g_sae;
+
 /* The security element of this association, from the BSS's RSN or WPA element
  * and the modes WPA_SUPPLICANT.EXE set through OID_802_11_AUTHENTICATION_MODE
  * and OID_802_11_ENCRYPTION_STATUS before OID_802_11_SSID. */
@@ -2633,8 +2658,26 @@ static void wpa_prepare(void)
     static char hex[2U * IWM_ASSOC_SEC_MAX + 1U];
     char *o = hex;
     unsigned i;
-    int n = iwm_wpa_build_ie(&g_as_bss, g_ad.authentication_mode,
-                             g_ad.encryption_status, sie, sizeof(sie));
+    int n;
+    g_as.sae = 0;
+    if (iwm_sae_wants(&g_sae, g_ad.ssid, g_ad.ssid_length)) {
+        ULONG t = iwm_d32_tsc();
+        iwm_sae_mix(&g_sae, &t, sizeof(t));
+        n = iwm_wpa_build_sae_ie(&g_as_bss, sie, sizeof(sie));
+        if (n > 0) {
+            iwm_assoc_set_security(&g_as, sie, (unsigned)n);
+            g_as.sae = &g_sae;
+        }
+        for (i = 0; n > 0 && i < (unsigned)n; ++i)
+            o = put_hex(o, (unsigned long)sie[i], 2);
+        *o = 0;
+        dprintf(0, "iwm: sae prepare bss privacy %u ie %d %s%s\n",
+                (unsigned)g_as_bss.privacy, n, hex,
+                n == IWM_ENOTSUP ? " (the BSS offers no WPA3: SAE with CCMP and management frame protection)" : "");
+        return;
+    }
+    n = iwm_wpa_build_ie(&g_as_bss, g_ad.authentication_mode,
+                         g_ad.encryption_status, sie, sizeof(sie));
     if (n > 0)
         iwm_assoc_set_security(&g_as, sie, (unsigned)n);
     if (n <= 0 && !g_as_bss.privacy && g_ad.authentication_mode < IWM_AUTH_WPA)
@@ -2652,6 +2695,19 @@ static void wpa_prepare(void)
 static int sta_is_up(void)
 {
     return g_sta.phase == IWM_STP_UP;
+}
+
+/* d115: what the SAE exchange of this attempt did. */
+static void sae_report(const char *why)
+{
+    if (!g_as.sae)
+        return;
+    dprintf(0,
+        "iwm: sae %s state %u err %u ap status %u tx commit %lu confirm %lu rx commit %lu confirm %lu drops %lu hnp %lu comebacks %u\n",
+        why, (unsigned)g_sae.state, (unsigned)g_sae.last_err,
+        (unsigned)g_sae.status, (ULONG)g_sae.tx_commit, (ULONG)g_sae.tx_confirm,
+        (ULONG)g_sae.rx_commit, (ULONG)g_sae.rx_confirm, (ULONG)g_sae.drops,
+        (ULONG)g_sae.hnp_iter, (unsigned)g_as.comebacks);
 }
 
 static int as_prepare(void *c, const struct iwm_scan_result *bss)
@@ -2767,6 +2823,7 @@ static ULONG g_iwpa_foreign, g_iwpa_key_rc_err;
 static uint8_t g_iwpa_fw_keys;
 static ULONG g_iwpa_key_removed, g_iwpa_key_remove_err;
 static ULONG g_iwpa_tx_deferred;   /* d114: replies held for station up */
+static ULONG g_iwpa_igtk;          /* d115: IGTKs received (not installed) */
 static ULONG g_iwpa_mq_ok0, g_iwpa_mq_fail0;  /* mgmt TX counts at link up */
 
 static int iwpa_active(void)
@@ -2806,6 +2863,13 @@ static void iwpa_link_up(void)
             dprintf(0, "iwm: iwpa idle: configured for another SSID\n");
         return;
     }
+    if (g_supp.akm_sae) {                /* d115: the PMK is the SAE result */
+        if (g_as.sae != &g_sae || g_sae.state != IWM_SAE_ACCEPTED) {
+            dprintf(0, "iwm: iwpa idle: SAE did not complete\n");
+            return;
+        }
+        iwm_supp_set_pmk(&g_supp, g_sae.pmk);
+    }
     if (!g_as.sec_len) {
         dprintf(0, "iwm: iwpa idle: association carries no security element\n");
         return;
@@ -2816,8 +2880,9 @@ static void iwpa_link_up(void)
                         g_as.sec_len, ap_ie, ap_ie ? ap_len : 0U);
     g_iwpa_on = rc == IWM_OK;
     g_iwpa_initial = 1;
-    dprintf(0, "iwm: iwpa start rc %d ie %u ap-ie %u%s\n", rc,
+    dprintf(0, "iwm: iwpa start rc %d ie %u ap-ie %u akm %s%s\n", rc,
             (unsigned)g_as.sec_len, ap_ie ? ap_len : 0U,
+            g_supp.akm_sae ? "SAE" : "PSK",
             rc == IWM_EINVAL ? " (internal WPA is WPA2/RSN only)" : "");
 }
 
@@ -2849,8 +2914,13 @@ static void iwpa_link_down(void)
     unsigned i;
     int rc;
 
-    if (!g_iwpa_on)
+    if (!g_iwpa_on) {
+        if (g_supp.akm_sae) {            /* d115: no PMK outlives its link */
+            iwm_supp_set_pmk(&g_supp, NULL);
+            iwm_sae_stop(&g_sae);
+        }
         return;
+    }
     g_iwpa_on = 0;
     iwpa_drop_pending();
     /* d112: remove what this association installed, while the firmware
@@ -2875,6 +2945,10 @@ static void iwpa_link_down(void)
     g_iwpa_fw_keys = 0;
     iwpa_log("down");
     iwm_supp_stop(&g_supp);
+    if (g_supp.akm_sae) {                /* d115: the PMK is per association */
+        iwm_supp_set_pmk(&g_supp, NULL);
+        iwm_sae_stop(&g_sae);
+    }
 }
 
 static void iwpa_flush_txq(void);
@@ -2889,6 +2963,43 @@ static int iwpa_ptk_fn(void *c)
 {
     (void)c;
     return iwm_data_set_ptk(&g_data, g_iwpa_tk, 0U);
+}
+
+/* d116: data-path state changes made at task time (IOCTL) go through the
+ * NDIS transmit lock, as the in-driver supplicant's do (iwpa_ptk_fn), so a
+ * transmit on another processor never sees a half-written PTK, a PN reset
+ * under its feet, or a link taken down in the middle of iwm_data_tx().
+ * Task time only: the caller yields while another context owns the lock.
+ * g_data_lock_waits is declared with the d116 isr_drain() counters. */
+
+static int data_unlink_fn(void *c)
+{
+    (void)c;
+    iwm_data_unlink(&g_data);
+    return IWM_OK;
+}
+
+static int data_set_ptk_fn(void *c)
+{
+    return iwm_data_set_ptk(&g_data, (const uint8_t *)c, 0U);
+}
+
+static int data_clear_ptk_fn(void *c)
+{
+    (void)c;
+    iwm_data_clear_ptk(&g_data);
+    return IWM_OK;
+}
+
+static int data_locked(int (*fn)(void *), void *ctx)
+{
+    int rc;
+    /* fn never returns IWM_EBUSY itself: EBUSY means the lock was owned */
+    while ((rc = iwm_d32_ndis_try_locked(fn, ctx)) == IWM_EBUSY) {
+        ++g_data_lock_waits;
+        Dev32Help_Yield();
+    }
+    return rc;
 }
 
 static void iwpa_rx(const uint8_t *eth, uint16_t n)
@@ -2948,6 +3059,13 @@ static void iwpa_rx(const uint8_t *eth, uint16_t n)
         memcpy(g_iwpa_gtk, g_supp.gtk, 16);
         g_iwpa_gtk_idx = g_supp.gtk_idx;
         g_iwpa_pend |= IWPA_P_GTK_FW;
+    }
+    if (act & IWM_SUPP_ACT_IGTK) {
+        /* The IGTK (BIP-CMAC-128) of a management-frame-protection
+         * association.  Not given to the firmware yet: broadcast management
+         * frames of the AP stay unchecked, and unicast ones are neither
+         * encrypted nor decrypted here. */
+        ++g_iwpa_igtk;
     }
     iwm_supp_wipe_keys(&g_supp);
     dprintf(0, "iwm: iwpa rx len %u info %02x%02x act %x state %u err %u pend %x\n",
@@ -3059,16 +3177,17 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
     int set = r->function == GENMAC_WRAPPER_OID_SET;
     uint8_t *d = (uint8_t *)r->data;
     ULONG room = r->data_length;
-    ULONG v[18];
+    ULONG v[20];
     unsigned i, nv;
 
-    if (oid != OID_IWM_IWPA_CONFIG && oid != OID_IWM_IWPA_STATUS)
+    if (oid != OID_IWM_IWPA_CONFIG && oid != OID_IWM_IWPA_STATUS &&
+        oid != OID_IWM_IWPA_CONFIG2)
         return 0;
     r->parameters[2] = 0;
     r->parameters[3] = 0;
     r->data_actual = 0;
     *rc = IWM_OK;
-    if (set != (oid == OID_IWM_IWPA_CONFIG)) {
+    if (set != (oid != OID_IWM_IWPA_STATUS)) {
         r->parameters[3] = IWM_NDIS_STATUS_NOT_SUPPORTED;
         *rc = IWM_ENOTSUP;
         return 1;
@@ -3101,7 +3220,12 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
                 (g_ap_lost_now ? IWM_IWPA_S_LINK_LOST : 0UL);
         v[16] = g_ap_lost_info;
         v[17] = g_ap_lost_count;
-        nv = room >= IWM_IWPA_STATUS_LEN2 ? 18U : 16U;   /* d112 */
+        v[18] = g_supp.akm_sae ?
+                ((ULONG)g_sae.state | ((ULONG)g_sae.last_err << 8) | (1UL << 16)) :
+                0UL;
+        v[19] = g_sae.status;
+        nv = room >= IWM_IWPA_STATUS_LEN3 ? 20U :
+             room >= IWM_IWPA_STATUS_LEN2 ? 18U : 16U;   /* d112, d115 */
         for (i = 0; i < nv; ++i) {
             d[4U * i] = (uint8_t)v[i];
             d[4U * i + 1U] = (uint8_t)(v[i] >> 8);
@@ -3110,6 +3234,46 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
         }
         r->parameters[2] = 4UL * nv;
         r->data_actual = 4UL * nv;
+        return 1;
+    }
+    if (oid == OID_IWM_IWPA_CONFIG2) {       /* d115: WPA3-Personal (SAE) */
+        ULONG n, pl;
+        if (!d || room < IWM_IWPA_CFG2_LEN ||
+            iwm_get_le32(d) != IWM_IWPA_VERSION2) {
+            r->parameters[2] = IWM_IWPA_CFG2_LEN;
+            r->parameters[3] = IWM_NDIS_STATUS_INVALID_DATA;
+            *rc = IWM_EINVAL;
+            return 1;
+        }
+        iwpa_mix_tsc();
+        iwm_supp_mix(&g_supp, d + 176, 32U);
+        iwm_sae_mix(&g_sae, d + 176, 32U);
+        iwm_sae_mix(&g_sae, &g_isr_drains, sizeof(g_isr_drains));
+        if (iwm_get_le32(d + 4) & IWM_IWPA_F_ENABLE) {
+            n = iwm_get_le32(d + 8);
+            pl = iwm_get_le32(d + 44);
+            if (n < 1UL || n > 32UL || pl < 1UL || pl > IWM_SAE_PWD_MAX ||
+                iwm_sae_configure(&g_sae, d + 12, (unsigned)n, d + 48,
+                                  (unsigned)pl) != IWM_OK ||
+                iwm_supp_configure_sae(&g_supp, d + 12, (unsigned)n) != IWM_OK) {
+                (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);
+                r->parameters[3] = IWM_NDIS_STATUS_INVALID_DATA;
+                *rc = IWM_EINVAL;
+                return 1;
+            }
+            g_ap_lost_now = 0;
+            if (g_eapol_on) {             /* WPA_SUPPLICANT.EXE path off */
+                g_eapol_on = 0;
+                g_eapolq_count = 0;
+            }
+            dprintf(0, "iwm: iwpa config on WPA3 (SAE) ssid len %lu password len %lu (802.1X queue off)\n",
+                    n, pl);
+        } else {
+            (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);
+            (void)iwm_supp_configure(&g_supp, 0, 0, 0);
+            dprintf(0, "iwm: iwpa config off\n");
+        }
+        r->parameters[2] = IWM_IWPA_CFG2_LEN;
         return 1;
     }
     if (!d || room < IWM_IWPA_CFG_LEN ||
@@ -3129,6 +3293,7 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
             *rc = IWM_EINVAL;
             return 1;
         }
+        (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);   /* d115: not both */
         g_ap_lost_now = 0;                /* d112: a new connect */
         if (g_eapol_on) {                 /* WPA_SUPPLICANT.EXE path off */
             g_eapol_on = 0;
@@ -3137,6 +3302,7 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
         dprintf(0, "iwm: iwpa config on ssid len %lu (802.1X queue off)\n", n);
     } else {
         (void)iwm_supp_configure(&g_supp, 0, 0, 0);
+        (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);
         dprintf(0, "iwm: iwpa config off\n");
     }
     r->parameters[2] = IWM_IWPA_CFG_LEN;
@@ -3185,6 +3351,10 @@ static void as_up(void *c, uint16_t aid)
     g_txba_next = g_data.tx_ok + IWM_TX_BA_TRIGGER_FRAMES;
     iwm_data_set_secure(&g_data, g_as.sec_len != 0U);
     iwpa_link_up();                      /* d111: before message 1 can arrive */
+    if (g_iwpa_on && g_supp.akm_sae)
+        g_txba_tries = IWM_TX_BA_MAX_TRIES;   /* d115: no TX block-ack: the
+                                         AP drops unprotected robust action
+                                         frames of a PMF station */
     /* EAPOL at the lowest basic rate on antenna B, as Linux sends it before
      * the port is authorized (CCK 1M on 2.4 GHz APs with CCK basic rates). */
     g_data.eapol_rate = g_sta.rate_base ?
@@ -3232,8 +3402,8 @@ static void as_up(void *c, uint16_t aid)
                                       iwm_get_le16(g_as_resp + 24) : 0U,
                                   0U, (uint16_t)(aid | 0xc000U));
     } else {
+        (void)data_locked(data_unlink_fn, 0);   /* d116: before the waits */
         iwpa_link_down();                /* d111 */
-        iwm_data_unlink(&g_data);
     }
 }
 
@@ -3245,6 +3415,10 @@ static void as_down(void *c)
     crash_probe("down", 1);              /* deauth queued, nothing torn down */
     if (g_data.secure)
         log_wpa("down");
+    /* d116: stop the data path first.  iwpa_link_down() sends synchronous
+     * key-removal commands; transmits on other processors kept going into
+     * the station meanwhile. */
+    (void)data_locked(data_unlink_fn, 0);
     iwpa_link_down();
     /* d77: data path and NDIS indications of the whole association (home,
      * l2n: 60+ frames decrypted, nothing showed what TCP/IP did with them) */
@@ -3286,7 +3460,6 @@ static void as_down(void *c)
         (ULONG)g_sta.lq_lost);
     g_txba_wait = 0;
     g_txba_fw_pending = 0;
-    iwm_data_unlink(&g_data);
     g_phase = PH_TEARDOWN;
     iwm_sta_teardown(&g_sta);
     log_sta_cmds(first);
@@ -3325,7 +3498,7 @@ static void run_key_request(uint32_t *ndis_status)
                      : (k->pairwise ? "add pairwise" : "add group");
     if (g_as.state != IWM_AS_UP || !sta_is_up()) {
         if (k->remove) {                       /* nothing left to remove */
-            iwm_data_clear_ptk(&g_data);
+            (void)data_locked(data_clear_ptk_fn, 0);   /* d116 */
             rc = IWM_OK;
         } else {
             rc = IWM_ESTATE;
@@ -3338,9 +3511,9 @@ static void run_key_request(uint32_t *ndis_status)
     } else {
         rc = iwm_sta_set_key(&g_sta, &sk, k->remove, &st);
         if (rc == IWM_OK && !k->remove && k->pairwise)
-            rc = iwm_data_set_ptk(&g_data, sk.key, 0U);
+            rc = data_locked(data_set_ptk_fn, sk.key);      /* d116 */
         if (rc == IWM_OK && k->remove && k->pairwise)
-            iwm_data_clear_ptk(&g_data);
+            (void)data_locked(data_clear_ptk_fn, 0);        /* d116 */
         if (rc != IWM_OK)
             *ndis_status = IWM_NDIS_STATUS_FAILURE;
     }
@@ -3491,7 +3664,9 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
         ++g_deauth_frames;
         if (!g_deauth_pending) {          /* d112: keep the first */
             g_deauth_fc = f[0];
-            g_deauth_reason = (uint16_t)(f[24] | (f[25] << 8));
+            /* d115: a protected one (PMF) has its reason encrypted */
+            g_deauth_reason = (f[1] & IWM_FC1_PROTECTED) ? 0xffffU :
+                              (uint16_t)(f[24] | (f[25] << 8));
             g_deauth_pending = 1;
         }
     }
@@ -3520,6 +3695,10 @@ static void handle_deauth(void)
     g_tx_after_lost = 0;
     if (g_data.secure)
         log_wpa("lost");
+    /* d116: g_deauth_pending is clear again, so the data path must be down
+     * before the synchronous key removal in iwpa_link_down(); otherwise
+     * every processor transmits to the AP that just left until it ends. */
+    (void)data_locked(data_unlink_fn, 0);
     iwpa_link_down();
     dprintf(0,
         "iwm: txba lost req %lu ok %lu reject %lu active %u lq start %u updates %lu\n",
@@ -3531,7 +3710,6 @@ static void handle_deauth(void)
     g_as.state = IWM_AS_FAILED;
     g_as.fail = IWM_AF_DEAUTH;
     g_as.status = g_deauth_reason;
-    iwm_data_unlink(&g_data);
     iwm_sta_teardown(&g_sta);
     log_sta_cmds(first);
     iwm_genmac_link_down(&g_ad);
@@ -3679,6 +3857,7 @@ static void run_associate(void)
             (unsigned)g_as.aid, (unsigned)g_as.tries, (ULONG)g_as.tx_auth,
             (ULONG)g_as.tx_assoc, (ULONG)g_as.rx_ignored, g_as_ms,
             (ULONG)g_rt.mgmt_frames);
+        sae_report("attempt");
         log_txresp();
         if (g_as_resp_len)
             log_frame("assocresp", g_as_resp, g_as_resp_len);
@@ -3695,6 +3874,8 @@ static void run_associate(void)
             iwm_sta_teardown(&g_sta);
             log_sta_cmds(first);
             dprintf(0, "iwm: sta torn down after failed attempt\n");
+            if (g_as.sae)
+                iwm_sae_wipe(&g_sae);        /* keep the diagnostics */
         }
         cmdx_epoch_end();
         assoc_fail_report();
@@ -4093,6 +4274,7 @@ static int wrapper_oid(struct iwm_os2_ioctl *r, int *rc)
             /* d111: WPA_SUPPLICANT.EXE takes over; the internal one stops
              * after the current association and forgets its PMK. */
             (void)iwm_supp_configure(&g_supp, 0, 0, 0);
+            (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);
             dprintf(0, "iwm: iwpa config off (WPA_SUPPLICANT.EXE started 802.1X)\n");
         }
         dprintf(0, "iwm: 8021x state %u\n", (unsigned)g_eapol_on);

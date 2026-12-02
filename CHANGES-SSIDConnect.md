@@ -1,5 +1,12 @@
 # Changes
 
+## 0.15
+
+- `/IWPA /SAE password`: WPA3-Personal (SAE, group 19, CCMP, management frame protection) handled by the IWM driver itself (driver d115 or later); `/WPA` may be omitted or `wpa3`. The password goes to the driver with private OID `0xFFFFFF22` because the SAE password element depends on both MAC addresses (unlike the WPA2 PMK, which is derived here). `/IWPA /PSK` is unchanged.
+- After an association that did not complete, the driver's SAE state is read back and explained: wrong password (the AP's confirm does not verify), an AP that requires hash-to-element, an AP that does not answer the commit, and so on.
+- A deauthentication whose reason is encrypted (management frame protection) is reported as such instead of a made-up reason code.
+- Simulator: `SSIDCONNECT_SIM_BADSAE=1`.
+
 ## 0.14
 
 - `/SD` stops the DHCP client SSIDCONNECT started on the interface: `dhclient -r lanN` for DHCLIENT.EXE, `dhcpmon -r`/`-t` for DHCPSTRT.EXE (recorded in `%ETC%\SCD_lanN.DHC`); both when nothing is recorded.

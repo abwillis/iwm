@@ -289,6 +289,37 @@ static ULONG g_swq_kicks;
 static ULONG g_swq_kick_skip;
 static ULONG g_swq_max_drain;
 static unsigned g_swq_high;
+/* d116: lost-wakeup fix for the transmit kick.  d109-d115 skipped the kick
+ * when another processor owned g_tx_lock (g_swq_kick_skip), on the theory
+ * that "this transmit drains on its own".  The owner drains the queue only
+ * at the start of NdisDriverStartXmit(); a block-ack notification that
+ * frees the window after that point was lost, and with nothing left in
+ * flight no further interrupt came to kick again (upload stall until TCP
+ * retransmits).  The kicker now leaves a request, and every owner checks
+ * it while giving up the lock.  Store-then-load on both sides, so each
+ * side needs a full barrier (x86 may reorder a store with a later load). */
+static volatile int g_kick_req;
+static ULONG g_swq_kick_late;          /* drains done for a skipped kick */
+void iwm_ndis_mb(void);
+#pragma aux iwm_ndis_mb = 0xf0 0x83 0x04 0x24 0x00 modify exact [];
+
+/* Give up g_tx_lock (held, g_tx_owned set).  A kick that arrived while it
+ * was held is served first. */
+static void swq_drain(void);
+static void tx_release(void)
+{
+    for (;;) {
+        g_tx_owned = 0;
+        iwm_ndis_mb();                 /* g_tx_owned store before req load */
+        if (!g_kick_req || !g_swq_n)
+            break;
+        g_kick_req = 0;
+        g_tx_owned = 1;
+        ++g_swq_kick_late;
+        swq_drain();
+    }
+    KernReleaseSpinLock(&g_tx_lock);
+}
 
 static int register_mac(void *context, struct iwm_adapter *adapter)
 {
@@ -702,7 +733,9 @@ void iwm_d32_ndis_tx_kick(void)
 
     if (!g_swq_n || !g_lock_ready)
         return;
-    if (g_tx_owned) {               /* this transmit drains on its own */
+    g_kick_req = 1;                 /* d116: request first, then look */
+    iwm_ndis_mb();
+    if (g_tx_owned) {               /* the owner serves it in tx_release() */
         ++g_swq_kick_skip;
         return;
     }
@@ -710,11 +743,11 @@ void iwm_d32_ndis_tx_kick(void)
     KernAcquireSpinLock(&g_tx_lock);
     t1 = iwm_d32_tsc();
     g_tx_owned = 1;
+    g_kick_req = 0;
     ++g_swq_kicks;
     swq_drain();
-    g_tx_owned = 0;
     t2 = iwm_d32_tsc();
-    KernReleaseSpinLock(&g_tx_lock);
+    tx_release();
     if (t1 - t0 > g_tx_wait_max)
         g_tx_wait_max = t1 - t0;
     if (t2 - t1 > g_tx_hold_max)
@@ -748,8 +781,7 @@ int iwm_d32_ndis_tx_locked(const void *eth, unsigned short len)
     KernAcquireSpinLock(&g_tx_lock);
     g_tx_owned = 1;
     rc = iwm_d32_data_tx(eth, len);
-    g_tx_owned = 0;
-    KernReleaseSpinLock(&g_tx_lock);
+    tx_release();                   /* d116 */
     return rc;
 }
 
@@ -768,8 +800,7 @@ int iwm_d32_ndis_try_locked(int (*fn)(void *), void *ctx)
     KernAcquireSpinLock(&g_tx_lock);
     g_tx_owned = 1;
     rc = fn(ctx);
-    g_tx_owned = 0;
-    KernReleaseSpinLock(&g_tx_lock);
+    tx_release();                   /* d116 */
     return rc;
 }
 
@@ -810,8 +841,7 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
         source = Far16ToFlat((void FAR16DATA *)descriptor->TxImmedPtr);
         if (!append_bytes(g_tx_frame, &used, source,
                           descriptor->TxImmedLen)) {
-            g_tx_owned = 0;
-            KernReleaseSpinLock(&g_tx_lock);
+            tx_release();           /* d116 */
             return INVALID_PARAMETER;
         }
     }
@@ -823,14 +853,12 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
                               descriptor->TxDataBlk[i].TxDataLen);
         if (!append_bytes(g_tx_frame, &used, source,
                           descriptor->TxDataBlk[i].TxDataLen)) {
-            g_tx_owned = 0;
-            KernReleaseSpinLock(&g_tx_lock);
+            tx_release();           /* d116 */
             return INVALID_PARAMETER;
         }
     }
     if (used < ETH_HLEN) {
-        g_tx_owned = 0;
-        KernReleaseSpinLock(&g_tx_lock);
+        tx_release();               /* d116 */
         return INVALID_PARAMETER;
     }
 
@@ -924,9 +952,8 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
     } else {
         ++AdapterSS.MssSFHW;
     }
-    g_tx_owned = 0;
     t2 = iwm_d32_tsc();
-    KernReleaseSpinLock(&g_tx_lock);
+    tx_release();                   /* d116 */
     if (t1 - t0 > g_tx_wait_max)
         g_tx_wait_max = t1 - t0;
     if (t2 - t1 > g_tx_hold_max)
@@ -1036,9 +1063,10 @@ void iwm_d32_ndis_log(const char *why)
         g_nd_next_ok_hist[3], g_nd_next_ok_hist[4], g_nd_next_ok_hist[5],
         g_nd_next_ok_hist[6], g_nd_next_ok_hist[7], g_nd_next_ok_hist[8]);
     dprintf(0,
-        "iwm: ndis swq %s cap %u queued %lu behind %lu sent %lu drop %lu full %lu high %u cur %u | kicks %lu skip %lu maxdrain %lu reent %lu txwait %lu txhold %lu\n",
+        "iwm: ndis swq %s cap %u queued %lu behind %lu sent %lu drop %lu full %lu high %u cur %u | kicks %lu skip %lu late %lu maxdrain %lu reent %lu txwait %lu txhold %lu\n",
         why, g_swq_cap, g_swq_queued, g_swq_behind, g_swq_sent, g_swq_drop,
         g_swq_full, g_swq_high, (unsigned)g_swq_n, g_swq_kicks,
-        g_swq_kick_skip, g_swq_max_drain, g_tx_reent, g_tx_wait_max,
-        g_tx_hold_max);
+        g_swq_kick_skip, g_swq_kick_late, g_swq_max_drain, g_tx_reent,
+        g_tx_wait_max, g_tx_hold_max);
 }
+

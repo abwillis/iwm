@@ -26,6 +26,7 @@
 
 #define KI_VER_MASK   0x0007U
 #define KI_VER_AES    0x0002U  /* HMAC-SHA1-128 MIC, AES key wrap */
+#define KI_VER_AKM    0x0000U  /* d115: defined by the AKM (SAE: CMAC) */
 #define KI_PAIRWISE   0x0008U
 #define KI_INSTALL    0x0040U
 #define KI_ACK        0x0080U
@@ -36,6 +37,12 @@
 #define KI_ENC_KD     0x1000U
 
 #define DESC_RSN      2U
+
+/* The descriptor version this association uses (d115: 0 for AKM 8). */
+static uint16_t kver(const struct iwm_supp *s)
+{
+    return s->akm_sae ? KI_VER_AKM : KI_VER_AES;
+}
 
 static uint16_t be16(const uint8_t *p)
 {
@@ -98,6 +105,7 @@ int iwm_supp_configure(struct iwm_supp *s, const uint8_t *ssid,
     iwm_crypto_wipe(s->pmk, sizeof(s->pmk));
     s->pmk_valid = 0;
     s->enabled = 0;
+    s->akm_sae = 0;
     s->ssid_len = 0;
     if (!pmk)
         return IWM_OK;
@@ -111,10 +119,38 @@ int iwm_supp_configure(struct iwm_supp *s, const uint8_t *ssid,
     return IWM_OK;
 }
 
+int iwm_supp_configure_sae(struct iwm_supp *s, const uint8_t *ssid,
+                           unsigned ssid_len)
+{
+    if (!s)
+        return IWM_EINVAL;
+    (void)iwm_supp_configure(s, 0, 0, 0);
+    if (!ssid || !ssid_len || ssid_len > 32U)
+        return IWM_EINVAL;
+    memcpy(s->ssid, ssid, ssid_len);
+    s->ssid_len = (uint8_t)ssid_len;
+    s->akm_sae = 1;
+    s->enabled = 1;
+    return IWM_OK;
+}
+
+void iwm_supp_set_pmk(struct iwm_supp *s, const uint8_t pmk[32])
+{
+    if (!s)
+        return;
+    if (!pmk) {
+        iwm_crypto_wipe(s->pmk, sizeof(s->pmk));
+        s->pmk_valid = 0;
+        return;
+    }
+    memcpy(s->pmk, pmk, 32);
+    s->pmk_valid = 1;
+}
+
 int iwm_supp_wants(const struct iwm_supp *s, const uint8_t *ssid,
                    unsigned ssid_len)
 {
-    return s && s->enabled && s->pmk_valid && ssid &&
+    return s && s->enabled && (s->pmk_valid || s->akm_sae) && ssid &&
            ssid_len == s->ssid_len && memcmp(ssid, s->ssid, ssid_len) == 0;
 }
 
@@ -136,6 +172,7 @@ int iwm_supp_start(struct iwm_supp *s, const uint8_t own[6],
         s->ap_ie_len = (uint8_t)ap_ie_len;
     }
     s->last_err = IWM_SUPP_E_NONE;
+    s->igtk_found = 0;
     if (!s->pmk_valid) {
         s->state = IWM_SUPP_FAILED;
         s->last_err = IWM_SUPP_E_NOPMK;
@@ -173,6 +210,8 @@ void iwm_supp_wipe_keys(struct iwm_supp *s)
         return;
     iwm_crypto_wipe(s->tk, sizeof(s->tk));
     iwm_crypto_wipe(s->gtk, sizeof(s->gtk));
+    iwm_crypto_wipe(s->igtk, sizeof(s->igtk));
+    s->igtk_found = 0;
 }
 
 /* PTK = PRF-384(PMK, "Pairwise key expansion", Min(AA,SPA) || Max(AA,SPA) ||
@@ -186,8 +225,12 @@ static void derive_ptk(struct iwm_supp *s, uint8_t out[48])
     memcpy(data + 6, a_first ? s->own : s->aa, 6);
     memcpy(data + 12, an_first ? s->anonce : s->snonce, 32);
     memcpy(data + 44, an_first ? s->snonce : s->anonce, 32);
-    iwm_prf_sha1(s->pmk, 32U, "Pairwise key expansion", data, sizeof(data),
-                 out, 48U);
+    if (s->akm_sae)                      /* KDF-SHA-256 (AKM 8) */
+        iwm_kdf_sha256(s->pmk, 32U, "Pairwise key expansion", data,
+                       sizeof(data), out, 384U);
+    else
+        iwm_prf_sha1(s->pmk, 32U, "Pairwise key expansion", data,
+                     sizeof(data), out, 48U);
     iwm_crypto_wipe(data, sizeof(data));
 }
 
@@ -196,7 +239,11 @@ static void derive_ptk(struct iwm_supp *s, uint8_t out[48])
 static void calc_mic(struct iwm_supp *s, const uint8_t kck[16],
                      const uint8_t *frame, unsigned len, uint8_t out[16])
 {
-    iwm_hmac_sha1(kck, 16U, frame, len, s->mic);
+    if (s->akm_sae) {
+        iwm_aes_cmac(kck, frame, len, s->mic);
+    } else {
+        iwm_hmac_sha1(kck, 16U, frame, len, s->mic);
+    }
     memcpy(out, s->mic, 16);
     iwm_crypto_wipe(s->mic, sizeof(s->mic));
 }
@@ -210,6 +257,17 @@ static int check_mic(struct iwm_supp *s, const uint8_t kck[16],
     const uint8_t *d[3];
     unsigned l[3];
     int bad;
+    if (s->akm_sae) {                     /* CMAC over the frame, MIC zeroed */
+        if (len > sizeof(s->cm))
+            return 0;
+        memcpy(s->cm, frame, len);
+        memset(s->cm + EK_MIC, 0, 16);
+        iwm_aes_cmac(kck, s->cm, len, s->mic);
+        bad = iwm_crypto_memcmp(s->mic, frame + EK_MIC, 16U);
+        iwm_crypto_wipe(s->mic, sizeof(s->mic));
+        iwm_crypto_wipe(s->cm, len);
+        return !bad;
+    }
     d[0] = frame;              l[0] = EK_MIC;
     d[1] = zero;               l[1] = 16U;
     d[2] = frame + EK_MIC + 16U; l[2] = len - EK_MIC - 16U;
@@ -269,6 +327,7 @@ static int parse_kd(struct iwm_supp *s, unsigned n, const uint8_t **rsn_ie,
     const uint8_t *p = s->kd;
     unsigned pos = 0, len;
     int found = 0;
+    s->igtk_found = 0;
     if (rsn_ie)
         *rsn_ie = 0;
     while (pos + 2U <= n) {
@@ -282,6 +341,14 @@ static int parse_kd(struct iwm_supp *s, unsigned n, const uint8_t **rsn_ie,
         if (p[pos] == 48U && rsn_ie && !*rsn_ie) {
             *rsn_ie = p + pos;
             *rsn_len = len + 2U;
+        } else if (p[pos] == 0xddU && len == 28U && p[pos + 2U] == 0x00 &&
+                   p[pos + 3U] == 0x0f && p[pos + 4U] == 0xac &&
+                   p[pos + 5U] == 0x09) {
+            /* d115: IGTK KDE: key id (2), IPN (6), key (16) */
+            s->igtk_id = iwm_get_le16(p + pos + 6U);
+            memcpy(s->igtk_ipn, p + pos + 8U, 6);
+            memcpy(s->igtk, p + pos + 14U, 16);
+            s->igtk_found = 1;
         } else if (p[pos] == 0xddU && len >= 6U && p[pos + 2U] == 0x00 &&
                    p[pos + 3U] == 0x0f && p[pos + 4U] == 0xac &&
                    p[pos + 5U] == 0x01) {
@@ -313,6 +380,11 @@ static int ie_matches(const struct iwm_supp *s, const uint8_t *ie,
     if (!ie || iwm_wpa_parse_ie(ie, len, &a) != IWM_OK ||
         iwm_wpa_parse_ie(s->ap_ie, s->ap_ie_len, &b) != IWM_OK)
         return 0;
+    if (s->akm_sae)                     /* d115: a transition-mode AP lists
+                                           PSK and SAE; both must offer SAE */
+        return a.group == b.group && a.pairwise == b.pairwise &&
+               (a.akm & IWM_WPA_AKM_SAE) && (b.akm & IWM_WPA_AKM_SAE) &&
+               (a.caps & 0x00c0U) == (b.caps & 0x00c0U);
     return a.group == b.group && a.pairwise == b.pairwise && a.akm == b.akm &&
            (a.caps & 0x00c0U) == (b.caps & 0x00c0U);
 }
@@ -329,7 +401,7 @@ static unsigned rx_m1(struct iwm_supp *s, const uint8_t *f)
     memcpy(s->anonce, f + EK_NONCE, 32);
     derive_ptk(s, s->tptk);
     s->tptk_valid = 1;
-    build_reply(s, (uint16_t)(KI_VER_AES | KI_PAIRWISE | KI_MIC),
+    build_reply(s, (uint16_t)(kver(s) | KI_PAIRWISE | KI_MIC),
                 f + EK_REPLAY, s->snonce, s->ie, s->ie_len, s->tptk);
     ++s->tx_m2;
     s->state = IWM_SUPP_WAIT_M3;        /* on a rekey the old PTK stays */
@@ -353,7 +425,7 @@ static unsigned rx_m3(struct iwm_supp *s, const uint8_t *f, unsigned len)
         }
         memcpy(s->replay, f + EK_REPLAY, 8);
         s->replay_valid = 1;
-        build_reply(s, (uint16_t)(KI_VER_AES | KI_PAIRWISE | KI_MIC |
+        build_reply(s, (uint16_t)(kver(s) | KI_PAIRWISE | KI_MIC |
                                   KI_SECURE), f + EK_REPLAY, 0, 0, 0, s->ptk);
         ++s->tx_m4;
         ++s->m3_retrans;
@@ -395,7 +467,7 @@ static unsigned rx_m3(struct iwm_supp *s, const uint8_t *f, unsigned len)
         return IWM_SUPP_ACT_FAIL;
     }
     iwm_crypto_wipe(s->kd, sizeof(s->kd));
-    build_reply(s, (uint16_t)(KI_VER_AES | KI_PAIRWISE | KI_MIC | KI_SECURE),
+    build_reply(s, (uint16_t)(kver(s) | KI_PAIRWISE | KI_MIC | KI_SECURE),
                 f + EK_REPLAY, 0, 0, 0, s->tptk);
     ++s->tx_m4;
     memcpy(s->ptk, s->tptk, 48);
@@ -405,6 +477,10 @@ static unsigned rx_m3(struct iwm_supp *s, const uint8_t *f, unsigned len)
     memcpy(s->tk, s->ptk + 32, 16);
     ++s->ptk_installs;
     act = IWM_SUPP_ACT_TX | IWM_SUPP_ACT_PTK;
+    if (s->igtk_found) {
+        act |= IWM_SUPP_ACT_IGTK;
+        ++s->igtk_seen;
+    }
     /* A PTK rekey usually carries the GTK already installed: keep it. */
     if (!s->gtk_set || s->gtk_cur_idx != s->gtk_idx ||
         iwm_crypto_memcmp(s->gtk_cur, s->gtk, 16) != 0) {
@@ -445,21 +521,24 @@ static unsigned rx_g1(struct iwm_supp *s, const uint8_t *f, unsigned len)
         return 0;
     }
     iwm_crypto_wipe(s->kd, sizeof(s->kd));
-    build_reply(s, (uint16_t)(KI_VER_AES | KI_MIC | KI_SECURE),
+    build_reply(s, (uint16_t)(kver(s) | KI_MIC | KI_SECURE),
                 f + EK_REPLAY, 0, 0, 0, s->ptk);
     ++s->tx_g2;
+    if (s->igtk_found)
+        ++s->igtk_seen;
     /* The installed key in the same slot again (a retransmitted group
      * message 1): reply, never reinstall. */
     if (s->gtk_set && s->gtk_cur_idx == s->gtk_idx &&
         iwm_crypto_memcmp(s->gtk_cur, s->gtk, 16) == 0) {
         iwm_crypto_wipe(s->gtk, sizeof(s->gtk));
-        return IWM_SUPP_ACT_TX;
+        return IWM_SUPP_ACT_TX | (s->igtk_found ? IWM_SUPP_ACT_IGTK : 0U);
     }
     memcpy(s->gtk_cur, s->gtk, 16);
     s->gtk_cur_idx = s->gtk_idx;
     s->gtk_set = 1;
     ++s->gtk_installs;
-    return IWM_SUPP_ACT_TX | IWM_SUPP_ACT_GTK;
+    return IWM_SUPP_ACT_TX | IWM_SUPP_ACT_GTK |
+           (s->igtk_found ? IWM_SUPP_ACT_IGTK : 0U);
 }
 
 unsigned iwm_supp_rx(struct iwm_supp *s, const uint8_t *eapol, unsigned len)
@@ -482,7 +561,7 @@ unsigned iwm_supp_rx(struct iwm_supp *s, const uint8_t *eapol, unsigned len)
     }
     len = body + 4U;                               /* ignore padding */
     info = be16(eapol + EK_INFO);
-    if (eapol[EK_DESC] != DESC_RSN || (info & KI_VER_MASK) != KI_VER_AES) {
+    if (eapol[EK_DESC] != DESC_RSN || (info & KI_VER_MASK) != kver(s)) {
         s->last_err = IWM_SUPP_E_VERSION;
         ++s->drops;
         return 0;

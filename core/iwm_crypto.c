@@ -435,6 +435,253 @@ int iwm_aes_wrap(const uint8_t kek[16], const uint8_t *in, unsigned n_in,
     return IWM_OK;
 }
 
+
+/* ---- SHA-256 (FIPS 180-4) ---- */
+
+static const uint32_t sha256_k[64] = {
+    0x428a2f98UL, 0x71374491UL, 0xb5c0fbcfUL, 0xe9b5dba5UL,
+    0x3956c25bUL, 0x59f111f1UL, 0x923f82a4UL, 0xab1c5ed5UL,
+    0xd807aa98UL, 0x12835b01UL, 0x243185beUL, 0x550c7dc3UL,
+    0x72be5d74UL, 0x80deb1feUL, 0x9bdc06a7UL, 0xc19bf174UL,
+    0xe49b69c1UL, 0xefbe4786UL, 0x0fc19dc6UL, 0x240ca1ccUL,
+    0x2de92c6fUL, 0x4a7484aaUL, 0x5cb0a9dcUL, 0x76f988daUL,
+    0x983e5152UL, 0xa831c66dUL, 0xb00327c8UL, 0xbf597fc7UL,
+    0xc6e00bf3UL, 0xd5a79147UL, 0x06ca6351UL, 0x14292967UL,
+    0x27b70a85UL, 0x2e1b2138UL, 0x4d2c6dfcUL, 0x53380d13UL,
+    0x650a7354UL, 0x766a0abbUL, 0x81c2c92eUL, 0x92722c85UL,
+    0xa2bfe8a1UL, 0xa81a664bUL, 0xc24b8b70UL, 0xc76c51a3UL,
+    0xd192e819UL, 0xd6990624UL, 0xf40e3585UL, 0x106aa070UL,
+    0x19a4c116UL, 0x1e376c08UL, 0x2748774cUL, 0x34b0bcb5UL,
+    0x391c0cb3UL, 0x4ed8aa4aUL, 0x5b9cca4fUL, 0x682e6ff3UL,
+    0x748f82eeUL, 0x78a5636fUL, 0x84c87814UL, 0x8cc70208UL,
+    0x90befffaUL, 0xa4506cebUL, 0xbef9a3f7UL, 0xc67178f2UL
+};
+static const uint32_t sha256_h0[8] = {
+    0x6a09e667UL, 0xbb67ae85UL, 0x3c6ef372UL, 0xa54ff53aUL, 0x510e527fUL, 0x9b05688cUL, 0x1f83d9abUL, 0x5be0cd19UL
+};
+
+#define ROR32(x, n) (((x) >> (n)) | ((x) << (32U - (n))))
+
+static void sha256_block(uint32_t h[8], const uint8_t *p)
+{
+    uint32_t w[16];
+    uint32_t a, b, c, d, e, f, g, hh, t1, t2, s0, s1;
+    unsigned i;
+    for (i = 0; i < 16U; ++i)
+        w[i] = ((uint32_t)p[4U * i] << 24) | ((uint32_t)p[4U * i + 1U] << 16) |
+               ((uint32_t)p[4U * i + 2U] << 8) | (uint32_t)p[4U * i + 3U];
+    a = h[0]; b = h[1]; c = h[2]; d = h[3];
+    e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+    for (i = 0; i < 64U; ++i) {
+        if (i >= 16U) {
+            s0 = w[(i + 1U) & 15U];
+            s0 = ROR32(s0, 7U) ^ ROR32(s0, 18U) ^ (s0 >> 3);
+            s1 = w[(i + 14U) & 15U];
+            s1 = ROR32(s1, 17U) ^ ROR32(s1, 19U) ^ (s1 >> 10);
+            w[i & 15U] = w[i & 15U] + s0 + w[(i + 9U) & 15U] + s1;
+        }
+        s1 = ROR32(e, 6U) ^ ROR32(e, 11U) ^ ROR32(e, 25U);
+        t1 = hh + s1 + ((e & f) ^ (~e & g)) + sha256_k[i] + w[i & 15U];
+        s0 = ROR32(a, 2U) ^ ROR32(a, 13U) ^ ROR32(a, 22U);
+        t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    memset(w, 0, sizeof(w));
+}
+
+void iwm_sha256_init(struct iwm_sha256 *c)
+{
+    unsigned i;
+    for (i = 0; i < 8U; ++i)
+        c->h[i] = sha256_h0[i];
+    c->lo = 0;
+    c->hi = 0;
+    c->used = 0;
+}
+
+void iwm_sha256_update(struct iwm_sha256 *c, const void *data, unsigned len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t old = c->lo;
+    c->lo += (uint32_t)len;
+    if (c->lo < old)
+        ++c->hi;
+    while (len) {
+        unsigned n = IWM_SHA256_BLOCK - c->used;
+        if (n > len)
+            n = len;
+        memcpy(c->buf + c->used, p, n);
+        c->used += n;
+        p += n;
+        len -= n;
+        if (c->used == IWM_SHA256_BLOCK) {
+            sha256_block(c->h, c->buf);
+            c->used = 0;
+        }
+    }
+}
+
+void iwm_sha256_final(struct iwm_sha256 *c, uint8_t out[IWM_SHA256_LEN])
+{
+    uint32_t bits_hi = (c->hi << 3) | (c->lo >> 29);
+    uint32_t bits_lo = c->lo << 3;
+    unsigned i;
+    c->buf[c->used++] = 0x80;
+    if (c->used > 56U) {
+        memset(c->buf + c->used, 0, IWM_SHA256_BLOCK - c->used);
+        sha256_block(c->h, c->buf);
+        c->used = 0;
+    }
+    memset(c->buf + c->used, 0, 56U - c->used);
+    for (i = 0; i < 4U; ++i) {
+        c->buf[56U + i] = (uint8_t)(bits_hi >> (24U - 8U * i));
+        c->buf[60U + i] = (uint8_t)(bits_lo >> (24U - 8U * i));
+    }
+    sha256_block(c->h, c->buf);
+    for (i = 0; i < 8U; ++i) {
+        out[4U * i] = (uint8_t)(c->h[i] >> 24);
+        out[4U * i + 1U] = (uint8_t)(c->h[i] >> 16);
+        out[4U * i + 2U] = (uint8_t)(c->h[i] >> 8);
+        out[4U * i + 3U] = (uint8_t)c->h[i];
+    }
+    iwm_crypto_wipe(c, sizeof(*c));
+}
+
+void iwm_hmac_sha256_vec(const uint8_t *key, unsigned key_len, unsigned n,
+                         const uint8_t *const *data, const unsigned *len,
+                         uint8_t out[IWM_SHA256_LEN])
+{
+    static struct iwm_sha256 c;           /* static: ring-0 stack is small */
+    static uint8_t pad[IWM_SHA256_BLOCK];
+    static uint8_t kh[IWM_SHA256_LEN];
+    unsigned i;
+    if (key_len > IWM_SHA256_BLOCK) {
+        iwm_sha256_init(&c);
+        iwm_sha256_update(&c, key, key_len);
+        iwm_sha256_final(&c, kh);
+        key = kh;
+        key_len = IWM_SHA256_LEN;
+    }
+    memset(pad, 0, sizeof(pad));
+    memcpy(pad, key, key_len);
+    for (i = 0; i < IWM_SHA256_BLOCK; ++i)
+        pad[i] ^= 0x36;
+    iwm_sha256_init(&c);
+    iwm_sha256_update(&c, pad, IWM_SHA256_BLOCK);
+    for (i = 0; i < n; ++i)
+        iwm_sha256_update(&c, data[i], len[i]);
+    iwm_sha256_final(&c, out);
+    for (i = 0; i < IWM_SHA256_BLOCK; ++i)
+        pad[i] ^= 0x36 ^ 0x5c;
+    iwm_sha256_init(&c);
+    iwm_sha256_update(&c, pad, IWM_SHA256_BLOCK);
+    iwm_sha256_update(&c, out, IWM_SHA256_LEN);
+    iwm_sha256_final(&c, out);
+    iwm_crypto_wipe(pad, sizeof(pad));
+    iwm_crypto_wipe(kh, sizeof(kh));
+}
+
+void iwm_hmac_sha256(const uint8_t *key, unsigned key_len, const void *data,
+                     unsigned data_len, uint8_t out[IWM_SHA256_LEN])
+{
+    const uint8_t *d[1];
+    unsigned l[1];
+    d[0] = (const uint8_t *)data;
+    l[0] = data_len;
+    iwm_hmac_sha256_vec(key, key_len, 1U, d, l, out);
+}
+
+void iwm_kdf_sha256(const uint8_t *key, unsigned key_len, const char *label,
+                    const uint8_t *context, unsigned context_len,
+                    uint8_t *out, unsigned out_bits)
+{
+    const uint8_t *d[4];
+    unsigned l[4];
+    uint8_t ctr[2], bits[2];
+    uint8_t h[IWM_SHA256_LEN];
+    unsigned label_len = 0, pos = 0, n, out_len = out_bits / 8U;
+    uint16_t i = 1;
+    while (label[label_len])
+        ++label_len;
+    bits[0] = (uint8_t)out_bits;
+    bits[1] = (uint8_t)(out_bits >> 8);
+    d[0] = ctr;                          l[0] = 2U;
+    d[1] = (const uint8_t *)label;       l[1] = label_len;
+    d[2] = context;                      l[2] = context_len;
+    d[3] = bits;                         l[3] = 2U;
+    while (pos < out_len) {
+        ctr[0] = (uint8_t)i;
+        ctr[1] = (uint8_t)(i >> 8);
+        iwm_hmac_sha256_vec(key, key_len, 4U, d, l, h);
+        n = out_len - pos;
+        if (n > IWM_SHA256_LEN)
+            n = IWM_SHA256_LEN;
+        memcpy(out + pos, h, n);
+        pos += n;
+        ++i;
+    }
+    iwm_crypto_wipe(h, sizeof(h));
+}
+
+/* ---- AES-128-CMAC (RFC 4493) ---- */
+
+static void cmac_dbl(uint8_t b[16])
+{
+    unsigned i;
+    uint8_t carry = (uint8_t)(b[0] >> 7), next;
+    for (i = 0; i < 15U; ++i) {
+        next = (uint8_t)(b[i + 1U] >> 7);
+        b[i] = (uint8_t)((b[i] << 1) | next);
+    }
+    b[15] = (uint8_t)(b[15] << 1);
+    if (carry)
+        b[15] ^= 0x87;
+}
+
+void iwm_aes_cmac(const uint8_t key[16], const uint8_t *data, unsigned len,
+                  uint8_t out[16])
+{
+    static struct iwm_aes128 c;
+    static uint8_t k[16], x[16], y[16];
+    unsigned i, blocks, rem, j;
+    iwm_aes128_setkey(&c, key);
+    memset(k, 0, 16);
+    iwm_aes128_encrypt(&c, k, k);
+    cmac_dbl(k);                                   /* K1 */
+    blocks = (len + 15U) / 16U;
+    if (blocks == 0)
+        blocks = 1;
+    rem = len - (blocks - 1U) * 16U;               /* bytes in the last block */
+    if (len == 0)
+        rem = 0;
+    memset(x, 0, 16);
+    for (i = 0; i + 1U < blocks; ++i) {
+        for (j = 0; j < 16U; ++j)
+            y[j] = (uint8_t)(x[j] ^ data[16U * i + j]);
+        iwm_aes128_encrypt(&c, y, x);
+    }
+    memset(y, 0, 16);
+    if (len && rem == 16U) {
+        for (j = 0; j < 16U; ++j)
+            y[j] = (uint8_t)(x[j] ^ data[16U * (blocks - 1U) + j] ^ k[j]);
+    } else {
+        cmac_dbl(k);                               /* K2 */
+        for (j = 0; j < rem; ++j)
+            y[j] = data[16U * (blocks - 1U) + j];
+        y[rem] = 0x80;
+        for (j = 0; j < 16U; ++j)
+            y[j] = (uint8_t)(y[j] ^ x[j] ^ k[j]);
+    }
+    iwm_aes128_encrypt(&c, y, out);
+    iwm_crypto_wipe(&c, sizeof(c));
+    iwm_crypto_wipe(k, sizeof(k));
+    iwm_crypto_wipe(x, sizeof(x));
+    iwm_crypto_wipe(y, sizeof(y));
+}
+
 int iwm_crypto_memcmp(const void *a, const void *b, unsigned n)
 {
     const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;

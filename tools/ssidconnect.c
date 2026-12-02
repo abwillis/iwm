@@ -50,7 +50,7 @@ void iwm_pbkdf2_sha1(const unsigned char *pass, unsigned pass_len,
 void iwm_crypto_wipe(void *p, unsigned n);
 
 #define PROGRAM_NAME "ssidconnect"
-#define PROGRAM_VERSION "0.14"
+#define PROGRAM_VERSION "0.15"
 #define DEFAULT_DEVICE "\\DEV\\WRND32$"
 #define DEFAULT_TIMEOUT_SECONDS 30UL
 #define DEFAULT_POLL_MS 250UL
@@ -207,6 +207,7 @@ static void usage(FILE *stream)
         "  ssidconnect.exe /SSID \"name\" /INT lanN /WPA mode /PSK key\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /WPACONF file\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /IWPA /PSK key\n"
+        "  ssidconnect.exe /SSID \"name\" /INT lanN /IWPA /SAE password\n"
         "  ssidconnect.exe /SSID \"name\" /DISC [options]\n"
         "  ssidconnect.exe /SSID \"name\" /DISC /INT lanN /SD [options]\n"
         "  ssidconnect.exe /SCAN [/NOSCAN] [options]\n"
@@ -238,9 +239,10 @@ static void usage(FILE *stream)
         "                           may be omitted: SSID and bssid= come from the file\n"
         "  /KEEPCONF               Keep the generated /WPA config file and print its\n"
         "                           path (it holds the PSK in clear text)\n"
-        "  /IWPA                   WPA2-PSK (CCMP) by the driver itself, without\n"
-        "                           WPA_SUPPLICANT.EXE; needs /PSK; /WPA optional\n"
-        "                           (wpa2 or auto)\n"
+        "  /IWPA                   WPA2-PSK (CCMP) or, with /SAE, WPA3-Personal by the\n"
+        "                           driver itself, without WPA_SUPPLICANT.EXE; needs\n"
+        "                           /PSK (/WPA optional: wpa2 or auto) or /SAE (/WPA\n"
+        "                           optional: wpa3).  WPA3: SAE group 19, CCMP, PMF\n"
         "  /SD                     Stop old DHCP/delete lanN; connect restarts it\n"
         "                           (stops the client SSIDCONNECT started: dhclient -r,\n"
         "                           or dhcpmon -r/-t; both if none is recorded)\n"
@@ -600,23 +602,48 @@ static int parse_options(int argc, char **argv, struct options *opt)
                   stderr);
             return -1;
         }
-        if (opt->wpa != WPA_MODE_NONE && opt->wpa != WPA_MODE_WPA2 &&
-            opt->wpa != WPA_MODE_AUTO) {
-            fputs("SSIDCONNECT: /IWPA supports WPA2-PSK only (/WPA wpa2 or auto).\n",
-                  stderr);
-            return -1;
+        if (opt->sae[0]) {              /* 0.15: WPA3-Personal (SAE) */
+            if (opt->psk[0]) {
+                fputs("SSIDCONNECT: /IWPA takes /SAE (WPA3) or /PSK (WPA2), not both.\n",
+                      stderr);
+                return -1;
+            }
+            if (opt->wpa != WPA_MODE_NONE && opt->wpa != WPA_MODE_WPA3) {
+                fputs("SSIDCONNECT: /IWPA with /SAE is WPA3 (/WPA wpa3 or omitted).\n",
+                      stderr);
+                return -1;
+            }
+            if (opt->cipher_tkip || opt->hidden_ssid ||
+                (opt->pmf != PMF_DEFAULT && opt->pmf != PMF_REQUIRED)) {
+                fputs("SSIDCONNECT: /IWPA with /SAE cannot be combined with /TKIP, /HIDDEN, or /PMF optional.\n",
+                      stderr);
+                return -1;
+            }
+            if (strlen(opt->sae) > 128U) {
+                fputs("SSIDCONNECT: the /IWPA SAE password is at most 128 characters.\n",
+                      stderr);
+                return -1;
+            }
+            opt->wpa = WPA_MODE_WPA3;
+        } else {
+            if (opt->wpa != WPA_MODE_NONE && opt->wpa != WPA_MODE_WPA2 &&
+                opt->wpa != WPA_MODE_AUTO) {
+                fputs("SSIDCONNECT: /IWPA supports WPA2-PSK (/WPA wpa2 or auto) or WPA3 (/SAE).\n",
+                      stderr);
+                return -1;
+            }
+            if (opt->cipher_tkip || opt->pmf == PMF_REQUIRED ||
+                opt->hidden_ssid) {
+                fputs("SSIDCONNECT: /IWPA cannot be combined with /TKIP, /PMF required, or /HIDDEN.\n",
+                      stderr);
+                return -1;
+            }
+            if (!opt->psk[0]) {
+                fputs("SSIDCONNECT: /IWPA requires /PSK or /SAE.\n", stderr);
+                return -1;
+            }
+            opt->wpa = WPA_MODE_WPA2;
         }
-        if (opt->sae[0] || opt->cipher_tkip || opt->pmf == PMF_REQUIRED ||
-            opt->hidden_ssid) {
-            fputs("SSIDCONNECT: /IWPA cannot be combined with /SAE, /TKIP, /PMF required, or /HIDDEN.\n",
-                  stderr);
-            return -1;
-        }
-        if (!opt->psk[0]) {
-            fputs("SSIDCONNECT: /IWPA requires /PSK.\n", stderr);
-            return -1;
-        }
-        opt->wpa = WPA_MODE_WPA2;
     }
     if (opt->wpa_conf_existing) {
         if (opt->wpa != WPA_MODE_NONE || opt->psk[0] || opt->sae[0] ||
@@ -1237,6 +1264,7 @@ static struct ndis_ssid simulated_ssid;
 static unsigned simulated_polls;
 static int simulated_connected;
 static int simulated_iwpa;
+static int simulated_sae;
 static unsigned simulated_iwpa_polls;
 
 static int platform_open_driver(const char *device, DRIVER_HANDLE *handle,
@@ -1278,6 +1306,15 @@ static int platform_oid_ex(DRIVER_HANDLE handle, unsigned long function,
         simulated_connected = 0;
         return 1;
     }
+    if (function == GENMAC_WRAPPER_OID_SET && oid == OID_IWM_IWPA_CONFIG2) {
+        const unsigned char *c = (const unsigned char *)data;
+        if (data_length < IWM_IWPA_CFG2_LEN || c[0] != 2U)
+            return 0;
+        simulated_iwpa = (c[4] & 1U) != 0;
+        simulated_sae = simulated_iwpa;
+        simulated_iwpa_polls = 0;
+        return 1;
+    }
     if (function == GENMAC_WRAPPER_OID_SET && oid == OID_IWM_IWPA_CONFIG) {
         const unsigned char *c = (const unsigned char *)data;
         if (data_length < IWM_IWPA_CFG_LEN || c[0] != 1U)
@@ -1292,7 +1329,17 @@ static int platform_oid_ex(DRIVER_HANDLE handle, unsigned long function,
                    ++simulated_iwpa_polls >= 2U;
         if (data_length < IWM_IWPA_STATUS_LEN)
             return 0;
-        memset(o, 0, IWM_IWPA_STATUS_LEN);
+        memset(o, 0, data_length < IWM_IWPA_STATUS_LEN3 ?
+                     IWM_IWPA_STATUS_LEN : IWM_IWPA_STATUS_LEN3);
+        if (simulated_sae && data_length >= IWM_IWPA_STATUS_LEN3) {
+            o[72] = done ? 3U : 2U;      /* SAE state */
+            o[74] = 1;                   /* SAE configured */
+            /* 0.15: SSIDCONNECT_SIM_BADSAE=1 - the AP's confirm fails */
+            if (getenv("SSIDCONNECT_SIM_BADSAE")) {
+                o[72] = 2;
+                o[73] = 8;               /* IWM_SAE_E_CONFIRM */
+            }
+        }
         o[0] = 1;
         o[4] = (unsigned char)simulated_iwpa;
         o[8] = done ? 3U : (simulated_iwpa ? 2U : 0U);
@@ -1334,6 +1381,7 @@ static int platform_oid_ex(DRIVER_HANDLE handle, unsigned long function,
     if (function == GENMAC_WRAPPER_OID_GET &&
         oid == OID_PRIVATE_WRAPPER_LINKSTATUS) {
         if (!simulated_connected && simulated_ssid.length != 0 &&
+            !(simulated_sae && getenv("SSIDCONNECT_SIM_BADSAE")) &&
             ++simulated_polls >= 3U)
             simulated_connected = 1;
         value = simulated_connected ? NDIS_LINK_CONNECTED : 0UL;
@@ -2097,6 +2145,34 @@ static int prepare_iwpa_network(DRIVER_HANDLE handle, const struct options *opt)
                  NDIS_802_11_PRIVACY_ACCEPT_ALL, "set privacy filter"))
         return 0;
 
+    if (opt->sae[0]) {                   /* 0.15: the password goes to the driver */
+        unsigned char cfg2[IWM_IWPA_CFG2_LEN];
+        memset(cfg2, 0, sizeof(cfg2));
+        put_le32(cfg2, IWM_IWPA_VERSION2);
+        put_le32(cfg2 + 4, IWM_IWPA_F_ENABLE);
+        put_le32(cfg2 + 8, (unsigned long)strlen(opt->ssid));
+        memcpy(cfg2 + 12, opt->ssid, strlen(opt->ssid));
+        put_le32(cfg2 + 44, (unsigned long)strlen(opt->sae));
+        memcpy(cfg2 + 48, opt->sae, strlen(opt->sae));
+        fill_seed(cfg2 + 176);
+        ok = oid_set(handle, OID_IWM_IWPA_CONFIG2, cfg2, sizeof(cfg2), &error);
+        iwm_crypto_wipe(cfg2, sizeof(cfg2));
+        if (!ok) {
+            report_oid_failure("configure the driver's WPA3 supplicant",
+                               OID_IWM_IWPA_CONFIG2, &error);
+            if (error.ndis_status == 0xC00000BBUL)
+                fputs("SSIDCONNECT: this driver has no WPA3 (SAE) support (driver d115 or later); use /WPA wpa3 /SAE with WPA_SUPPLICANT.EXE.\n",
+                      stderr);
+            return 0;
+        }
+        if (opt->scan) {
+            value = 0;
+            if (!set_u32(handle, OID_802_11_BSSID_LIST_SCAN, value,
+                         "request scan"))
+                return 0;
+        }
+        return 1;
+    }
     if (!opt->quiet)
         printf("SSIDCONNECT: deriving the WPA2 key for \"%s\".\n", opt->ssid);
     derive_pmk(opt, pmk);
@@ -2147,11 +2223,63 @@ static const char *iwpa_error_text(unsigned long e)
     }
 }
 
+/* 0.15: what the driver's SAE (WPA3) exchange did, after an association that
+ * did not complete. */
+static const char *sae_error_text(unsigned long e)
+{
+    switch (e) {
+    case 1: return "no password is configured for this SSID";
+    case 2: return "no SAE password element found";
+    case 3: return "malformed SAE frame from the AP";
+    case 4: return "the AP wants an SAE group other than 19 (P-256)";
+    case 5: return "the AP's SAE commit scalar is invalid";
+    case 6: return "the AP's SAE commit element is invalid";
+    case 7: return "the AP reflected this station's own SAE commit";
+    case 8: return "the AP's SAE confirm did not verify: the WPA3 password is probably wrong";
+    case 9: return "the AP refused SAE authentication";
+    case 10: return "the AP requires SAE hash-to-element (H2E); the driver offers hunting-and-pecking only";
+    case 11: return "too many anti-clogging token requests";
+    default: return "SAE failed";
+    }
+}
+
+static void report_sae_state(DRIVER_HANDLE handle)
+{
+    unsigned char st[IWM_IWPA_STATUS_LEN3];
+    struct oid_error error;
+    unsigned long s, state, err, status;
+    memset(st, 0, sizeof(st));
+    if (!oid_get(handle, OID_IWM_IWPA_STATUS, st, sizeof(st), &error))
+        return;
+    s = get_le32(st + 72);
+    if (!((s >> 16) & 1UL))
+        return;                         /* not a WPA3 association, or d114 */
+    state = s & 0xffUL;
+    err = (s >> 8) & 0xffUL;
+    status = get_le32(st + 76);
+    if (err) {
+        fprintf(stderr, "SSIDCONNECT: WPA3 (SAE) failed: %s", sae_error_text(err));
+        if (status)
+            fprintf(stderr, " (AP status code %lu)", status);
+        fputs(".\n", stderr);
+    } else if (state == 1UL) {
+        fputs("SSIDCONNECT: WPA3 (SAE): the AP did not answer the commit (does the BSS offer SAE with CCMP and PMF, and accept this station?).\n",
+              stderr);
+    } else if (state == 2UL) {
+        fputs("SSIDCONNECT: WPA3 (SAE): the AP's confirm never arrived.\n",
+              stderr);
+    } else if (state == 3UL) {
+        fputs("SSIDCONNECT: WPA3 (SAE) authentication succeeded, but the association was not completed (see the driver log: assoc status).\n",
+              stderr);
+    }
+}
+
 /* 0.13: IEEE 802.11 reason codes an AP gives when it ends an association
  * (Table 9-49).  Others are printed as numbers. */
 static const char *reason_text(unsigned long r)
 {
     switch (r) {
+    case 0xffffUL: return "protected frame: the reason is encrypted";
     case 1: return "unspecified";
     case 2: return "previous authentication no longer valid";
     case 3: return "station left";
@@ -2176,6 +2304,8 @@ static const char *reason_text(unsigned long r)
 static void report_ap_loss(const unsigned char *st)
 {
     unsigned long info = get_le32(st + 64);
+    int sae = st[74] != 0;              /* 0.15: WPA3: the password was
+                                           verified by SAE already */
     unsigned long r = info & 0xffffUL;
     if (!info) {
         fputs("SSIDCONNECT: the AP ended the association.\n", stderr);
@@ -2191,7 +2321,8 @@ static void report_ap_loss(const unsigned char *st)
      * message 2 (wrong passphrase) just repeats message 1 and gives up with
      * reason 15; the driver never sees a MIC failure itself (LW1.log). */
     if (((info >> 24) & 0x0fUL) == 2UL && (r == 15UL || r == 2UL))
-        fputs("SSIDCONNECT: the AP never answered message 2 of the handshake: the passphrase is probably wrong.\n",
+        fputs(sae ? "SSIDCONNECT: the AP never answered message 2 of the handshake (the WPA3 password was verified by SAE; see the AP's log).\n" :
+                    "SSIDCONNECT: the AP never answered message 2 of the handshake: the passphrase is probably wrong.\n",
               stderr);
 }
 
@@ -2204,7 +2335,8 @@ static void report_ap_loss(const unsigned char *st)
 #endif
 static int wait_for_iwpa(DRIVER_HANDLE handle, const struct options *opt)
 {
-    unsigned char st[IWM_IWPA_STATUS_LEN2];
+    unsigned char st[IWM_IWPA_STATUS_LEN3];
+    const char *gen = opt->sae[0] ? "WPA3" : "WPA2";
     unsigned long elapsed = 0, settled = 0, got = 0;
     unsigned long state = 0, err = 0, flags = 0;
     unsigned long limit = opt->timeout_seconds * 1000UL;
@@ -2233,16 +2365,17 @@ static int wait_for_iwpa(DRIVER_HANDLE handle, const struct options *opt)
                           sizeof(media), &error) ||
                  !(link & NDIS_LINK_CONNECTED) ||
                  media != NDIS_MEDIA_CONNECTED || state != 3UL)) {
-                fputs("SSIDCONNECT: the link went down right after the WPA2 handshake.\n",
-                      stderr);
+                fprintf(stderr,
+                        "SSIDCONNECT: the link went down right after the %s handshake.\n",
+                        gen);
                 return 0;
             }
             if (!done && state == 3UL && (flags & IWM_IWPA_S_PTK_IN_USE) &&
                 !(flags & IWM_IWPA_S_PENDING)) {
                 done = 1;
                 if (!opt->quiet)
-                    printf("SSIDCONNECT: WPA2 keys installed by the driver (m1 %lu m3 %lu, group %lu); checking the link for %lu ms.\n",
-                           get_le32(st + 16), get_le32(st + 24),
+                    printf("SSIDCONNECT: %s keys installed by the driver (m1 %lu m3 %lu, group %lu); checking the link for %lu ms.\n",
+                           gen, get_le32(st + 16), get_le32(st + 24),
                            get_le32(st + 44), IWPA_SETTLE_MS);
             }
         }
@@ -2257,15 +2390,17 @@ static int wait_for_iwpa(DRIVER_HANDLE handle, const struct options *opt)
             elapsed += opt->poll_ms;
     }
     if (!have)
-        fputs("SSIDCONNECT: the driver did not report its WPA2 supplicant status.\n",
-              stderr);
+        fprintf(stderr, "SSIDCONNECT: the driver did not report its %s supplicant status.\n",
+                gen);
     else {
         fprintf(stderr,
-            "SSIDCONNECT: WPA2 handshake not completed: state %lu, %s%s.\n",
-            state, iwpa_error_text(err),
+            "SSIDCONNECT: %s handshake not completed: state %lu, %s%s.\n",
+            gen, state, iwpa_error_text(err),
             (flags & IWM_IWPA_S_ACTIVE) ? "" : " (supplicant not active on this association)");
         if (state == 2UL)          /* message 2 sent, no message 3 */
-            fputs("SSIDCONNECT: the AP never answered message 2 of the handshake: the passphrase is probably wrong.\n",
+            fputs(opt->sae[0] ?
+                  "SSIDCONNECT: the AP never answered message 2 of the handshake (the WPA3 password was verified by SAE; see the AP's log).\n" :
+                  "SSIDCONNECT: the AP never answered message 2 of the handshake: the passphrase is probably wrong.\n",
                   stderr);
     }
     return 0;
@@ -2327,7 +2462,7 @@ int main(int argc, char **argv)
         if (target == 2) {
             /* 0.13: already disassociated (a.log: the AP had ended it).
              * Nothing to send; /SD still cleans up the interface. */
-            unsigned char st[IWM_IWPA_STATUS_LEN2];
+            unsigned char st[IWM_IWPA_STATUS_LEN3];
             memset(st, 0, sizeof(st));
             if (!opt.quiet) {
                 printf("SSIDCONNECT: adapter is not associated; no disassociate needed.\n");
@@ -2488,7 +2623,9 @@ int main(int argc, char **argv)
     } else {
         if (!opt.quiet)
             printf("SSIDCONNECT: requesting %s association with \"%s\" via %s.\n",
-                   opt.iwpa ? "WPA2-PSK (driver supplicant)" : "open-network",
+                   opt.iwpa ? (opt.sae[0] ? "WPA3-Personal (driver supplicant)" :
+                                            "WPA2-PSK (driver supplicant)") :
+                              "open-network",
                    opt.ssid, opt.device);
 
         if (opt.iwpa ? !prepare_iwpa_network(driver, &opt)
@@ -2523,6 +2660,8 @@ int main(int argc, char **argv)
         fprintf(stderr,
             "SSIDCONNECT: no confirmed association with \"%s\" within %lu seconds; DHCP not started.\n",
             opt.ssid, opt.timeout_seconds);
+        if (opt.iwpa)
+            report_sae_state(driver);
         platform_close_driver(driver);
         return EXIT_TIMEOUT;
     }
