@@ -424,6 +424,9 @@ int iwm_sta_rate_adapt_poll(struct iwm_sta *sta);
 /* d100: nominal PHY rate of a rate_n_flags word in kbit/s (legacy, HT,
  * VHT; width, NSS, short GI); 0 if it cannot be decoded. */
 uint32_t iwm_rate_kbps(uint32_t rate_n_flags);
+/* d119: initial TX rate in use (kbit/s): the base-table entry host rate
+ * adaptation starts at, else the fixed rate_base; 0 when not up or unknown. */
+uint32_t iwm_sta_tx_rate_kbps(const struct iwm_sta *sta);
 /* The management TX command for a frame whose first byte is fc0: the replayed
  * template with the PM timeout and, when rate_base is set, the rate. */
 void iwm_sta_mgmt_txcmd_build(const struct iwm_sta *sta, uint8_t fc0,

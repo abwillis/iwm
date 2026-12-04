@@ -208,7 +208,9 @@ int main(void)
     status = (struct iwm_rx_status *)q.status.vaddr;
     used[0] = 43U;              /* ID 43 = buffer 42 */
     status->closed_rb_num = 1U;
+    assert(iwm_rx_pending(&q));                       /* d117a */
     assert(iwm_rx_drain(&q) == IWM_OK);
+    assert(!iwm_rx_pending(&q));
     assert(q.alive_seen && q.alive.valid);
     assert(q.alive.status == IWM_RX_ALIVE_STATUS_OK);
     assert(q.alive.flags == 1U);

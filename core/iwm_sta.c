@@ -560,6 +560,17 @@ uint32_t iwm_rate_kbps(uint32_t r)
            (6UL * ((r & IWM_RATE_SGI) ? 36UL : 40UL));
 }
 
+uint32_t iwm_sta_tx_rate_kbps(const struct iwm_sta *sta)
+{
+    if (!sta || sta->phase != IWM_STP_UP)
+        return 0;
+    if (sta->lq_use && sta->lq_valid && sta->lq_start < IWM_STA_LQ_RATES)
+        return iwm_rate_kbps(sta->lq[sta->lq_start]);
+    if (sta->rate_base)
+        return iwm_rate_kbps(sta->rate_base);
+    return iwm_rate_kbps(IWM_RATE_PLCP_9M);   /* replayed OFDM 9M table */
+}
+
 /* Base-table entry that carries rate r, or IWM_STA_LQ_RATES. */
 static unsigned lq_index(const struct iwm_sta *sta, uint32_t r)
 {

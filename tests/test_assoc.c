@@ -733,6 +733,49 @@ int main(void)
         iwm_genmac_link_down(&a);
         assert(!a.connected && a.state == IWM_ADAPTER_READY &&
                a.bssid[0] == 0);
+        /* d119: signal and speed follow the AP while associated and are
+         * cleared on link down and on DISASSOCIATE. */
+        {
+            uint8_t fr[24];
+            uint32_t v = 0;
+            struct iwm_oid_request g;
+            assert(a.rssi_dbm == -200 && a.link_speed_kbps == 0);
+            iwm_genmac_link_up(&a, AP1, -60);
+            iwm_genmac_link_info(&a, IWM_NETWORK_TYPE_OFDM5, 400000UL);
+            memset(fr, 0, sizeof(fr));
+            fr[0] = 0x88;                       /* QoS data */
+            memcpy(fr + 10, AP1, 6);            /* from the AP */
+            iwm_genmac_link_rssi(&a, fr, sizeof(fr), -40);
+            assert(a.rssi_dbm == -55);
+            fr[10] ^= 1;                        /* another transmitter */
+            iwm_genmac_link_rssi(&a, fr, sizeof(fr), -90);
+            assert(a.rssi_dbm == -55);
+            fr[10] ^= 1;
+            fr[0] = 0xd4;                       /* ACK (control): ignored */
+            iwm_genmac_link_rssi(&a, fr, sizeof(fr), -90);
+            assert(a.rssi_dbm == -55);
+            memset(&g, 0, sizeof(g));
+            g.oid = OID_GEN_LINK_SPEED;
+            g.data = &v;
+            g.data_length = 4;
+            assert(iwm_genmac_oid_get(&a, &g) == IWM_OK && v == 4000000UL);
+            g.oid = OID_802_11_NETWORK_TYPE_IN_USE;
+            assert(iwm_genmac_oid_get(&a, &g) == IWM_OK &&
+                   v == IWM_NETWORK_TYPE_OFDM5);
+            /* SET while associated is accepted but does not override */
+            v = IWM_NETWORK_TYPE_DS;
+            oid_set(&a, OID_802_11_NETWORK_TYPE_IN_USE, &v, 4, IWM_OK);
+            assert(a.network_type == IWM_NETWORK_TYPE_OFDM5);
+            v = 9;
+            oid_set(&a, OID_802_11_NETWORK_TYPE_IN_USE, &v, 4, IWM_EINVAL);
+            oid_set(&a, OID_802_11_DISASSOCIATE, &ns, 4, IWM_OK);
+            assert(a.rssi_dbm == -200 && a.link_speed_kbps == 0);
+            iwm_genmac_link_rssi(&a, fr, sizeof(fr), -40);   /* not up */
+            assert(a.rssi_dbm == -200);
+            v = IWM_NETWORK_TYPE_OFDM24;
+            oid_set(&a, OID_802_11_NETWORK_TYPE_IN_USE, &v, 4, IWM_OK);
+            assert(a.network_type == IWM_NETWORK_TYPE_OFDM24);
+        }
     }
 
     puts("association tests passed");

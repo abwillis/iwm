@@ -266,6 +266,10 @@ static ULONG g_yields;
 static int g_ioctl_busy;
 static ULONG g_ioctl_queued;     /* IOCTLs that had to wait for another */
 static ULONG g_ioctl_queue_yields;
+/* Set by the RX drain owner while it drains (isr_drain()).  d117a: defined
+ * here (was further down) because d_delay() tests it. */
+static int g_in_isr;
+static ULONG g_isr_delay_noyield;   /* d117a: see d_delay() */
 
 static void d_delay(void *c, uint32_t us)
 {
@@ -274,6 +278,14 @@ static void d_delay(void *c, uint32_t us)
     udelay((ULONG)us);
     if (!g_task_time)
         return;
+    /* d117a: g_task_time is global.  ioctl_body() sets it before it waits
+     * for an interrupt-time drain on another processor to finish, so a
+     * delay inside that drain would see it and yield from interrupt
+     * context.  Only the IOCTL thread may yield; the drain owner never. */
+    if (g_in_isr) {
+        ++g_isr_delay_noyield;
+        return;
+    }
     g_ioctl_wait_us += us;
     g_wait_us += us;
     if (g_wait_us >= IWM_YIELD_US) {
@@ -615,7 +627,6 @@ void iwm_d32_irq_notify(unsigned long cause)
  * protocol; iwm_d32_data_tx() is its transmit entry point. */
 static uint8_t g_rx_eth[IWM_DATA_ETH_MAX];
 static struct iwm_dma_block g_reorder_pool;
-static int g_in_isr;
 static ULONG g_isr_drains;
 /* d108: RX drain ownership.  The drain indicates frames to the protocol
  * (NdisRcvLkAhead / NdisIndicationsComplete), so it must not run under the
@@ -630,6 +641,20 @@ static ULONG g_rx_deferred;
 static ULONG g_isr_pass_max;
 static ULONG g_isr_repeat;
 static ULONG g_data_lock_waits;     /* d116: data_locked() yields */
+/* d117a: bounded drain passes.  The d116 loop has no bound: every interrupt
+ * that arrives while a drain runs sets g_rx_again and the owner goes round
+ * again, so under steady traffic one call can run for as long as the
+ * traffic lasts - in the interrupt handler before Dev32Help_EOI(), or (the
+ * IOCTL's closing drain) in the thread of whatever process made the IOCTL.
+ * A drain now stops after IWM_ISR_MAX_PASSES passes (one pass for the
+ * IOCTL's closing drain) and arms the one-shot RX periodic interrupt if
+ * buffers are left, so the rest is taken at interrupt time about 8 ms later
+ * (Linux uses the same interrupt to catch dangling RX). */
+#ifndef IWM_ISR_MAX_PASSES
+#define IWM_ISR_MAX_PASSES 4UL
+#endif
+static ULONG g_rx_pass_limit;       /* drains stopped by the pass bound */
+static ULONG g_rx_periodic_arms;
 static volatile int g_deauth_pending;
 static uint16_t g_deauth_reason;
 static uint8_t g_deauth_fc;
@@ -1648,10 +1673,12 @@ static void rate_adapt_service(void)
 }
 
 /* From the interrupt handler: drain RX when the runtime firmware is up and
- * no IOCTL owns the queue.  g_task_time changes only under the same lock. */
-static void isr_drain(void)
+ * no IOCTL owns the queue.  g_task_time changes only under the same lock.
+ * d117a: at most max_passes passes; see IWM_ISR_MAX_PASSES. */
+static void isr_drain_n(ULONG max_passes)
 {
     int arm = 0;
+    int bounded = 0;                    /* d117a */
     ULONG passes = 0;                   /* d116 */
 
     if (g_ad.firmware.state != IWM_FW_RUNNING || !g_rxq.programmed)
@@ -1688,7 +1715,8 @@ static void isr_drain(void)
         iwpa_service();                 /* d111: still the drain owner */
         g_in_isr = 0;
         iwm_d32_lock();
-        if (!g_rx_again || g_task_time) {
+        if (!g_rx_again || g_task_time || passes >= max_passes) {
+            bounded = g_rx_again && !g_task_time;   /* d117a */
             g_rx_owner = 0;
             iwm_d32_unlock();
             break;
@@ -1696,6 +1724,8 @@ static void isr_drain(void)
         g_rx_again = 0;
         iwm_d32_unlock();
     }
+    if (bounded)                        /* d117a */
+        ++g_rx_pass_limit;
     if (passes > g_isr_pass_max)        /* d116 */
         g_isr_pass_max = passes;
     if (passes > 1UL)
@@ -1711,6 +1741,18 @@ static void isr_drain(void)
      * below.  It ran only with frames queued, i.e. only during uploads. */
     if (arm)
         iwm_d32_ndis_tx_kick();
+    /* d117a: buffers left behind (pass bound, IWM_RX_DRAIN_CAP, or frames
+     * that closed after the last pass) are taken by the next interrupt.  An
+     * IOCTL in progress drains them itself and is not counted on here. */
+    if (!g_task_time && iwm_rx_pending(&g_rxq)) {
+        ++g_rx_periodic_arms;
+        iwm_d32_rx_periodic_arm();
+    }
+}
+
+static void isr_drain(void)
+{
+    isr_drain_n(IWM_ISR_MAX_PASSES);
 }
 
 /* d51: the first data-queue TX commands and 802.11 frames exactly as queued,
@@ -1811,6 +1853,8 @@ static void log_data(const char *why)
             (ULONG)g_rxq.nested_drains, (ULONG)g_rxq.drain_iter_max,
             (ULONG)g_rxq.drain_capped, g_rx_deferred, g_isr_pass_max,
             g_isr_repeat, g_data_lock_waits);
+    dprintf(0, "iwm: d117a passlimit %lu periodic arms %lu isr-delay %lu\n",
+            g_rx_pass_limit, g_rx_periodic_arms, g_isr_delay_noyield);
     log_rxdiag(why);
     iwm_d32_isr_log(why);
     iwm_d32_ndis_log(why);
@@ -3397,6 +3441,10 @@ static void as_up(void *c, uint16_t aid)
     if (rc == IWM_OK) {
         iwpa_flush_txq();                /* d114 */
         iwm_genmac_link_up(&g_ad, g_as_bss.bssid, g_as_bss.rssi_dbm);
+        /* d119: band and TX rate for OID_802_11_NETWORK_TYPE_IN_USE and
+         * OID_GEN_LINK_SPEED (XWLAN tooltip "x MBit"); was 0 and OFDM24. */
+        iwm_genmac_link_info(&g_ad, g_as_bss.network_type,
+                             iwm_sta_tx_rate_kbps(&g_sta));
         /* OID_802_11_ASSOCIATION_INFORMATION: what the request announced and
          * what the response said (the supplicant repeats the element in
          * message 2). */
@@ -4538,6 +4586,11 @@ static void ioctl_body(REQPACKET *prp)
     g_wait_us = 0;
     g_ioctl_wait_us = 0;
     handle_deauth();
+    /* d119: host rate adaptation moves the start of the rate table; report
+     * the current one (XWLAN polls OID_GEN_LINK_SPEED every 500 ms). */
+    if (g_ad.connected)
+        iwm_genmac_link_info(&g_ad, g_ad.network_type,
+                             iwm_sta_tx_rate_kbps(&g_sta));
     if (cat != GENMAC_CATEGORY ||
         (!iwpa_oid(&req, &rc) && !wrapper_oid(&req, &rc)))
         rc = iwm_os2_ioctl_dispatch(&g_ad, &req);
@@ -4639,8 +4692,10 @@ static void ioctl_body(REQPACKET *prp)
     g_task_time = 0;
     iwm_d32_unlock();
     /* Frames that arrived while this IOCTL ran and were not drained by it
-     * would otherwise wait for the next interrupt. */
-    isr_drain();
+     * would otherwise wait for the next interrupt.  d117a: one pass in this
+     * (the caller's) thread; anything after that goes to the interrupt
+     * path through the RX periodic interrupt (isr_drain_n()). */
+    isr_drain_n(1UL);
     fw_health();
     crash_probe("ioctl", 0);
     if (g_ioctl_wait_us >= 100000UL)

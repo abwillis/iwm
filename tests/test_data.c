@@ -526,6 +526,19 @@ int main(void)
     a.firmware.state = IWM_FW_RUNNING;
     cache.count = 3;
     iwm_genmac_link_up(&a, AP, -30);
+    /* d118: LINKSTATUS carries both the SSIDCONNECT bit (0x1) and the XWLAN
+     * bit (0x2) while associated, neither after link down (checked below). */
+    {
+        struct iwm_oid_request r;
+        uint32_t v = 0;
+        memset(&r, 0, sizeof(r));
+        r.oid = OID_PRIVATE_WRAPPER_LINKSTATUS;
+        r.data = &v;
+        r.data_length = 4;
+        assert(iwm_genmac_oid_get(&a, &r) == IWM_OK && r.bytes_done == 4);
+        assert((v & IWM_LINKSTATUS_CONNECTED) &&
+               (v & IWM_LINKSTATUS_80211_CONNECTED));
+    }
     {
         struct iwm_oid_request r;
         uint32_t v = 0, gen = a.status_generation;
@@ -541,6 +554,15 @@ int main(void)
         iwm_genmac_scan_complete(&a, IWM_ETIMEDOUT);
         assert(a.state == IWM_ADAPTER_ASSOCIATED);
         iwm_genmac_link_down(&a);
+        {
+            struct iwm_oid_request g;
+            uint32_t ls = 0xffffffffUL;
+            memset(&g, 0, sizeof(g));
+            g.oid = OID_PRIVATE_WRAPPER_LINKSTATUS;
+            g.data = &ls;
+            g.data_length = 4;
+            assert(iwm_genmac_oid_get(&a, &g) == IWM_OK && ls == 0);
+        }
         assert(iwm_genmac_oid_set(&a, &r) == IWM_OK);
         assert(cache.count == 0 && a.state == IWM_ADAPTER_SCANNING);
         iwm_genmac_scan_complete(&a, IWM_OK);

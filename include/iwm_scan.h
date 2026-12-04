@@ -56,6 +56,11 @@ int iwm_beacon_tim(const uint8_t *frame, uint32_t len, uint16_t aid,
 int iwm_rx_mpdu_frame(const uint8_t *payload, uint32_t length,
                       const uint8_t **frame, uint32_t *frame_length);
 
+/* d119: signal of an RX MPDU in dBm, the stronger of the two chains (as the
+ * scan parser reports it).  IWM_ENOTSUP when neither chain has an energy
+ * value; IWM_EFORMAT for a truncated descriptor. */
+int iwm_rx_mpdu_rssi(const uint8_t *payload, uint32_t length, int32_t *dbm);
+
 /* Parse one RX MPDU payload into an NDIS-ready scan result.  The IE copy is
  * NDIS_802_11_FIXED_IEs (12 bytes) followed by whole IEs, cut at an IE
  * boundary to fit IWM_SCAN_MAX_IE.

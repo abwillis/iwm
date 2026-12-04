@@ -170,7 +170,12 @@ int iwm_genmac_oid_get(struct iwm_adapter *a, struct iwm_oid_request *r)
         return put(r, a->mac, sizeof(a->mac));
     case OID_PRIVATE_WRAPPER_LANNUMBER: return put_u32(r, a->lan_number);
     case OID_PRIVATE_WRAPPER_ISWIRELESS: return put_u32(r, 1);
-    case OID_PRIVATE_WRAPPER_LINKSTATUS: return put_u32(r, a->connected ? 1 : 0);
+    case OID_PRIVATE_WRAPPER_LINKSTATUS:
+        /* d118: d117 and earlier returned 1 only; XWLAN tests bit 1 and so
+         * never saw the link up (status SEARCHING: profile scan, periodic
+         * scans and wpa_cli REASSOCIATE continued and DHCP never started). */
+        return put_u32(r, a->connected ? (IWM_LINKSTATUS_CONNECTED |
+                                          IWM_LINKSTATUS_80211_CONNECTED) : 0UL);
     case OID_PRIVATE_WRAPPER_STATUSCHANGE: return put_u32(r, a->status_generation);
     case OID_PRIVATE_WRAPPER_GENMAC_VERSION: return put_u32(r, IWM_GENMAC_VERSION);
     case OID_PRIVATE_WRAPPER_WINDRIVER_NIFNAME:
@@ -294,6 +299,8 @@ static int key_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
     return IWM_OK;
 }
 
+static void link_values_clear(struct iwm_adapter *a);
+
 int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
 {
     const struct iwm_ndis_ssid *ssid;
@@ -356,6 +363,7 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
         if (a->connected || a->assoc_request == 1)
             a->assoc_request = 2;
         a->connected = 0;
+        link_values_clear(a);             /* d119 */
         a->state = IWM_ADAPTER_READY;
         memset(a->bssid, 0, sizeof(a->bssid));
         ++a->status_generation;
@@ -368,6 +376,19 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
             a->infrastructure_mode = value;
             ++a->status_generation;
         }
+        r->bytes_done = sizeof(value);
+        return IWM_OK;
+    case OID_802_11_NETWORK_TYPE_IN_USE:
+        /* d119: XWLAN (genmac.dim DimSetDriverMode WLAN_DRVMODE_NETWORKINUSE,
+         * profile activation with network selection tracing on) sets DS,
+         * OFDM5 or OFDM24.  The band is chosen by the scan, so the request is
+         * accepted; it is reported back only until an association reports
+         * the band actually in use. */
+        if (get_u32(r, &value) != IWM_OK || value < IWM_NETWORK_TYPE_DS ||
+            value > IWM_NETWORK_TYPE_OFDM24)
+            return IWM_EINVAL;
+        if (!a->connected)
+            a->network_type = value;
         r->bytes_done = sizeof(value);
         return IWM_OK;
     case OID_802_11_POWER_MODE:
@@ -519,10 +540,43 @@ void iwm_genmac_set_assoc_info(struct iwm_adapter *a, uint16_t req_cap,
     a->ai_aid = aid;
 }
 
+void iwm_genmac_link_rssi(struct iwm_adapter *a, const uint8_t *f,
+                          uint32_t n, int32_t dbm)
+{
+    if (!a || !f || !a->connected || n < 16U || dbm >= 0 || dbm < -127)
+        return;
+    if (((f[0] >> 2) & 3U) == 1U)         /* control frames: no A2 to trust */
+        return;
+    if (memcmp(f + 10, a->bssid, 6) != 0)
+        return;
+    a->rssi_dbm = (a->rssi_dbm * 3 + dbm) / 4;
+}
+
+void iwm_genmac_link_info(struct iwm_adapter *a, uint32_t network_type,
+                          uint32_t speed_kbps)
+{
+    if (!a)
+        return;
+    if (network_type >= IWM_NETWORK_TYPE_DS &&
+        network_type <= IWM_NETWORK_TYPE_OFDM24)
+        a->network_type = network_type;
+    a->link_speed_kbps = speed_kbps;
+}
+
+/* d119: what a GenMAC driver reports while not associated: no signal, no
+ * speed.  XWLAN computes the signal quality from OID_802_11_RSSI and showed
+ * the last association's level (and its "x MBit" tooltip) after a drop. */
+static void link_values_clear(struct iwm_adapter *a)
+{
+    a->rssi_dbm = -200;
+    a->link_speed_kbps = 0;
+}
+
 void iwm_genmac_link_down(struct iwm_adapter *a)
 {
     if (!a)
         return;
+    link_values_clear(a);
     a->connected = 0;
     a->ai_valid = 0;
     a->pairwise_key = 0;

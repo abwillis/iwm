@@ -105,6 +105,10 @@ int iwm_rx_alloc(struct iwm_rx_queue *queue);
 void iwm_rx_free(struct iwm_rx_queue *queue);
 int iwm_rx_program(struct iwm_rx_queue *queue);
 int iwm_rx_drain(struct iwm_rx_queue *queue);
+/* d117a: nonzero when the hardware has closed buffers that no drain has
+ * taken yet (closed_rb_num != read).  Read without ownership: a hint for
+ * arming a follow-up interrupt, not a guarantee. */
+int iwm_rx_pending(const struct iwm_rx_queue *queue);
 int iwm_rx_wait_alive(struct iwm_rx_queue *queue, uint32_t timeout_us);
 /* Drain until a response whose sequence equals seq arrives.  The first
  * IWM_RX_RESP_COPY payload bytes are kept in queue->resp. */

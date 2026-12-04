@@ -84,6 +84,10 @@ static void on_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         const uint8_t *frame;
         uint32_t frame_len;
         if (iwm_rx_mpdu_frame(payload, len, &frame, &frame_len) == IWM_OK) {
+            int32_t dbm;
+            if (rt->adapter && rt->adapter->connected &&
+                iwm_rx_mpdu_rssi(payload, len, &dbm) == IWM_OK)
+                iwm_genmac_link_rssi(rt->adapter, frame, frame_len, dbm);
             ++rt->mgmt_frames;
             rt->mgmt_cb(rt->mgmt_ctx, frame, frame_len);
         }

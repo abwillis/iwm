@@ -23,6 +23,14 @@ static const USHORT g_ids[] = { 0xA370, 0x9DF0, 0x30DC, 0x31DC };
 #define IWM_INT_FH_RX    0x80000000UL
 #define IWM_INT_SW_RX    0x00000008UL
 #define IWM_FH_INT_RX_MASK 0x40030000UL
+/* d117a: Linux iwl-csr.h CSR_INT_PERIODIC_REG (8-bit register) and
+ * CSR_INT_BIT_RX_PERIODIC.  ENA = 255 x 32 us, about 8 ms, one-shot as
+ * Linux uses it: the handler disables it again when it fires.  The bit is
+ * in IWM_CSR_INI_SET_MASK, which the firmware loader programs. */
+#define CSR_INT_PERIODIC_REG 0x005
+#define CSR_INT_PERIODIC_DIS 0x00
+#define CSR_INT_PERIODIC_ENA 0xFF
+#define IWM_INT_RX_PERIODIC  0x10000000UL
 #define PCI_CMD          0x04
 #define PCI_CMD_INTX_DIS 0x0400
 #define PCI_STATUS       0x06
@@ -77,6 +85,7 @@ static SpinLock_t g_lock;
  * 3 GHz wraps.  g_tsc_ms is measured against udelay() at probe time. */
 ULONG iwm_tsc(void);
 #pragma aux iwm_tsc = 0x0f 0x31 value [eax] modify [edx];
+static ULONG g_rx_periodic_fired;   /* d117a */
 static ULONG g_tsc_ms;
 static ULONG g_isr_max;
 static ULONG g_isr_n1, g_isr_n10, g_isr_n100;
@@ -93,6 +102,14 @@ static ULONG g_isr_cause_or, g_isr_wait_max;
 ULONG iwm_d32_tsc(void)
 {
     return iwm_tsc();
+}
+
+void iwm_d32_rx_periodic_arm(void)
+{
+    KernAcquireSpinLock(&g_lock);
+    if (g_csr)
+        ((volatile UCHAR *)g_csr)[CSR_INT_PERIODIC_REG] = CSR_INT_PERIODIC_ENA;
+    KernReleaseSpinLock(&g_lock);
 }
 
 volatile unsigned long *iwm_d32_csr(void)
@@ -152,6 +169,14 @@ static int iwm_msi_isr(ULONG data)
              * int 80000001) and no further MSI is generated. */
             if (cause & (IWM_INT_FH_RX | IWM_INT_SW_RX))
                 g_csr[CSR_FH_INT_STATUS / 4] = IWM_FH_INT_RX_MASK;
+            /* d117a: the periodic RX interrupt is a one-shot (see
+             * iwm_d32_rx_periodic_arm()); left enabled it repeats every
+             * 8 ms.  A drain that leaves work behind arms it again. */
+            if (cause & IWM_INT_RX_PERIODIC) {
+                ((volatile UCHAR *)g_csr)[CSR_INT_PERIODIC_REG] =
+                    CSR_INT_PERIODIC_DIS;
+                ++g_rx_periodic_fired;
+            }
         }
         if (cause == 0)
             ++g_isr_zero;
@@ -197,9 +222,9 @@ void iwm_d32_isr_log(const char *why)
         why, g_isr_max, per_us ? g_isr_max / per_us : 0UL, g_isr_n1,
         g_isr_n10, g_isr_n100, g_tsc_ms);
     dprintf(0,
-        "iwm: isr storm %s b2b %lu maxrun %lu mingap %lu causes %08lx lockwait %lu\n",
+        "iwm: isr storm %s b2b %lu maxrun %lu mingap %lu causes %08lx lockwait %lu periodic %lu mask %08lx\n",
         why, g_isr_b2b, g_isr_run_max, g_isr_gap_min, g_isr_cause_or,
-        g_isr_wait_max);
+        g_isr_wait_max, g_rx_periodic_fired, g_mask_shadow);
 }
 
 void iwm_d32_set_int_mask(unsigned long mask)

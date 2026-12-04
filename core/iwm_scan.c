@@ -42,6 +42,21 @@ int iwm_rx_mpdu_frame(const uint8_t *p, uint32_t len,
     return IWM_OK;
 }
 
+int iwm_rx_mpdu_rssi(const uint8_t *p, uint32_t len, int32_t *dbm)
+{
+    uint8_t ea, eb;
+    if (!p || !dbm)
+        return IWM_EINVAL;
+    if (len < IWM_RX_MPDU_DESC_SIZE)
+        return IWM_EFORMAT;
+    ea = p[IWM_RX_MPDU_ENERGY_A_OFF];
+    eb = p[IWM_RX_MPDU_ENERGY_B_OFF];
+    if (!ea && !eb)
+        return IWM_ENOTSUP;
+    *dbm = chain_dbm(ea) > chain_dbm(eb) ? chain_dbm(ea) : chain_dbm(eb);
+    return IWM_OK;
+}
+
 int iwm_beacon_tim(const uint8_t *f, uint32_t len, uint16_t aid,
                    struct iwm_tim_info *t)
 {

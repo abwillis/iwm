@@ -420,6 +420,15 @@ int iwm_rx_drain(struct iwm_rx_queue *q)
     return first_error;
 }
 
+int iwm_rx_pending(const struct iwm_rx_queue *q)
+{
+    const volatile struct iwm_rx_status *s;
+    if (!q || !q->programmed || !q->status.vaddr)
+        return 0;
+    s = (const volatile struct iwm_rx_status *)q->status.vaddr;
+    return (uint16_t)(s->closed_rb_num & IWM_RX_QUEUE_MASK) != q->read;
+}
+
 int iwm_rx_wait_resp(struct iwm_rx_queue *q, uint16_t seq,
                      uint32_t timeout_us)
 {

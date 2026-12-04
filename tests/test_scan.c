@@ -270,6 +270,20 @@ int main(void)
         assert(found == 1 && cache.result[0].rssi_dbm == -40);
     }
 
+    /* d119: per-frame signal from the RX MPDU descriptor */
+    {
+        static uint8_t d[IWM_RX_MPDU_DESC_SIZE];
+        int32_t dbm = 0;
+        memset(d, 0, sizeof(d));
+        assert(iwm_rx_mpdu_rssi(d, sizeof(d), &dbm) == IWM_ENOTSUP);
+        d[IWM_RX_MPDU_ENERGY_A_OFF] = 61;
+        d[IWM_RX_MPDU_ENERGY_B_OFF] = 0;
+        assert(iwm_rx_mpdu_rssi(d, sizeof(d), &dbm) == IWM_OK && dbm == -61);
+        d[IWM_RX_MPDU_ENERGY_B_OFF] = 55;
+        assert(iwm_rx_mpdu_rssi(d, sizeof(d), &dbm) == IWM_OK && dbm == -55);
+        assert(iwm_rx_mpdu_rssi(d, 20U, &dbm) == IWM_EFORMAT);
+    }
     puts("scan parser tests passed");
     return 0;
 }
+

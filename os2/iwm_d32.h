@@ -69,6 +69,11 @@ void iwm_d32_set_int_mask(unsigned long mask);
 void iwm_d32_isr_log(const char *why);
 /* d106: cycle counter (rdtsc, low 32 bits) for hold/wait measurements. */
 unsigned long iwm_d32_tsc(void);
+/* d117a: one-shot RX periodic interrupt in about 8 ms (Linux
+ * iwl_pcie_irq_handler(): CSR_INT_PERIODIC_REG = CSR_INT_PERIODIC_ENA).
+ * Used when an RX drain leaves buffers behind, so the next interrupt-time
+ * drain picks them up instead of the caller's thread. */
+void iwm_d32_rx_periodic_arm(void);
 /* One log line: ISR entries (all / zero cause / all-ones), MSI count,
  * CSR_INT, CSR_INT_MASK, CSR_FH_INT_STATUS, shadow mask, PCI command and
  * MSI capability (control, address, data). */

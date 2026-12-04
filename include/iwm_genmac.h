@@ -43,6 +43,11 @@
 #define IWM_GENMAC_VERSION 0x00030000UL
 #define IWM_NDIS_HARDWARE_READY 0UL
 #define IWM_MEDIA_CONNECTED 0UL
+/* d118: OID_PRIVATE_WRAPPER_LINKSTATUS bits.  XWLAN genmac.dim (_getStatus,
+ * DimEnableRadio) tests 0x0002 (its FLAG_NDIS_802_11_CONNECTED); SSIDCONNECT
+ * tests 0x0001 (NDIS_LINK_CONNECTED).  Both are set while associated. */
+#define IWM_LINKSTATUS_CONNECTED       0x00000001UL
+#define IWM_LINKSTATUS_80211_CONNECTED 0x00000002UL
 #define IWM_MEDIA_DISCONNECTED 1UL
 
 #define IWM_INFRASTRUCTURE_IBSS 0UL
@@ -168,6 +173,16 @@ void iwm_genmac_scan_complete(struct iwm_adapter *adapter, int status);
 void iwm_genmac_link_up(struct iwm_adapter *adapter, const uint8_t bssid[6],
                         int32_t rssi_dbm);
 void iwm_genmac_link_down(struct iwm_adapter *adapter);
+/* d119: OID_802_11_RSSI while associated.  An 802.11 frame received with
+ * signal dbm updates the reported value when it was sent by the associated
+ * AP (transmitter address = BSSID): average of 3 parts old, 1 part new.
+ * Ignored while not associated. */
+void iwm_genmac_link_rssi(struct iwm_adapter *adapter, const uint8_t *frame,
+                          uint32_t frame_length, int32_t dbm);
+/* d119: OID_GEN_LINK_SPEED (kbit/s, 0 = unknown) and
+ * OID_802_11_NETWORK_TYPE_IN_USE (IWM_NETWORK_TYPE_*) of the association. */
+void iwm_genmac_link_info(struct iwm_adapter *adapter, uint32_t network_type,
+                          uint32_t speed_kbps);
 /* What OID_802_11_ASSOCIATION_INFORMATION returns after an association: the
  * association request's capability and listen interval, the AP, the request's
  * security element (the supplicant copies it into message 2 of the 4-way
