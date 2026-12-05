@@ -698,3 +698,161 @@ void iwm_crypto_wipe(void *p, unsigned n)
     while (n--)
         *v++ = 0;
 }
+
+
+/* ---- d120: CCMP-128 for individually addressed robust management frames ----
+ * IEEE 802.11-2020 12.5.3.3 as Linux net/mac80211/wpa.c ccmp_gcmp_aad() and
+ * ccmp_special_blocks() build it for a 24-byte management header: AAD = FC
+ * (Retry, PwrMgt and MoreData cleared, Protected set; subtype kept), A1, A2,
+ * A3, SC with the sequence number masked (fragment number kept); nonce =
+ * flags (priority 0, Management bit 4) | A2 | PN5..PN0.  CCM with M = 8,
+ * L = 2 (RFC 3610). */
+
+static void ccmp_mgmt_blocks(const uint8_t *hdr, const uint8_t pn[6],
+                             uint8_t nonce[13], uint8_t aad[32])
+{
+    unsigned i;
+    nonce[0] = 0x10;                         /* Management, priority 0 */
+    memcpy(nonce + 1, hdr + 10, 6);          /* A2 */
+    for (i = 0; i < 6U; ++i)
+        nonce[7U + i] = pn[5U - i];          /* PN5 first */
+    memset(aad, 0, 32);
+    aad[0] = 0;                              /* l(a) = 22, big endian */
+    aad[1] = 22;
+    aad[2] = hdr[0];
+    aad[3] = (uint8_t)((hdr[1] & (uint8_t)~0x38U) | 0x40U);
+    memcpy(aad + 4, hdr + 4, 18);            /* A1, A2, A3 */
+    aad[22] = (uint8_t)(hdr[22] & 0x0fU);    /* fragment number only */
+    aad[23] = 0;
+}
+
+/* CBC-MAC tag T (8 bytes, before the counter-0 mask) over B0, the AAD and
+ * the plaintext p[0..n). */
+static void ccmp_mac(const struct iwm_aes128 *c, const uint8_t nonce[13],
+                     const uint8_t aad[32], const uint8_t *p, unsigned n,
+                     uint8_t t[16])
+{
+    uint8_t b[16];
+    unsigned i, j, k;
+    b[0] = 0x59;                             /* Adata, M = 8, L = 2 */
+    memcpy(b + 1, nonce, 13);
+    b[14] = (uint8_t)(n >> 8);
+    b[15] = (uint8_t)n;
+    iwm_aes128_encrypt(c, b, t);
+    for (k = 0; k < 2U; ++k) {               /* 2 + 22 AAD bytes, padded */
+        for (j = 0; j < 16U; ++j)
+            b[j] = (uint8_t)(t[j] ^ aad[16U * k + j]);
+        iwm_aes128_encrypt(c, b, t);
+    }
+    for (i = 0; i < n; i += 16U) {
+        for (j = 0; j < 16U; ++j)
+            b[j] = (uint8_t)(t[j] ^ (i + j < n ? p[i + j] : 0U));
+        iwm_aes128_encrypt(c, b, t);
+    }
+    iwm_crypto_wipe(b, sizeof(b));
+}
+
+/* Counter block i (A_i) encrypted into s. */
+static void ccmp_ctr(const struct iwm_aes128 *c, const uint8_t nonce[13],
+                     unsigned i, uint8_t s[16])
+{
+    uint8_t a[16];
+    a[0] = 0x01;                             /* L = 2 */
+    memcpy(a + 1, nonce, 13);
+    a[14] = (uint8_t)(i >> 8);
+    a[15] = (uint8_t)i;
+    iwm_aes128_encrypt(c, a, s);
+}
+
+/* XOR p[0..n) with the key stream from counter 1 into out (may equal p). */
+static void ccmp_crypt(const struct iwm_aes128 *c, const uint8_t nonce[13],
+                       const uint8_t *p, unsigned n, uint8_t *out)
+{
+    uint8_t s[16];
+    unsigned i, j;
+    for (i = 0; i < n; i += 16U) {
+        ccmp_ctr(c, nonce, 1U + i / 16U, s);
+        for (j = 0; j < 16U && i + j < n; ++j)
+            out[i + j] = (uint8_t)(p[i + j] ^ s[j]);
+    }
+    iwm_crypto_wipe(s, sizeof(s));
+}
+
+uint16_t iwm_ccmp_mgmt_encrypt(const uint8_t tk[16], const uint8_t pn[6],
+                               uint8_t keyid, const uint8_t *in,
+                               uint16_t in_len, uint8_t *out, uint16_t cap)
+{
+    struct iwm_aes128 c;
+    uint8_t nonce[13], aad[32], t[16], s[16];
+    unsigned n, i;
+    if (!tk || !pn || !in || !out || in_len < IWM_CCMP_MGMT_HDR ||
+        (in[0] & 0x0cU) != 0U || keyid > 3U ||
+        (uint32_t)in_len + IWM_CCMP_MGMT_OVERHEAD > cap)
+        return 0;
+    n = (unsigned)in_len - IWM_CCMP_MGMT_HDR;
+    ccmp_mgmt_blocks(in, pn, nonce, aad);
+    iwm_aes128_setkey(&c, tk);
+    ccmp_mac(&c, nonce, aad, in + IWM_CCMP_MGMT_HDR, n, t);
+    ccmp_ctr(&c, nonce, 0U, s);
+    memcpy(out, in, IWM_CCMP_MGMT_HDR);
+    out[1] = (uint8_t)(out[1] | 0x40U);       /* Protected */
+    out[24] = pn[0];
+    out[25] = pn[1];
+    out[26] = 0;
+    out[27] = (uint8_t)(0x20U | (keyid << 6)); /* ExtIV, key id */
+    out[28] = pn[2];
+    out[29] = pn[3];
+    out[30] = pn[4];
+    out[31] = pn[5];
+    ccmp_crypt(&c, nonce, in + IWM_CCMP_MGMT_HDR, n, out + 32);
+    for (i = 0; i < 8U; ++i)
+        out[32U + n + i] = (uint8_t)(t[i] ^ s[i]);
+    iwm_crypto_wipe(&c, sizeof(c));
+    iwm_crypto_wipe(t, sizeof(t));
+    iwm_crypto_wipe(s, sizeof(s));
+    return (uint16_t)(in_len + IWM_CCMP_MGMT_OVERHEAD);
+}
+
+int iwm_ccmp_mgmt_decrypt(const uint8_t tk[16], const uint8_t *in,
+                          uint16_t in_len, uint8_t *out, uint16_t cap,
+                          uint16_t *out_len, uint8_t pn[6])
+{
+    struct iwm_aes128 c;
+    uint8_t nonce[13], aad[32], t[16], s[16], mic[8];
+    unsigned n, i;
+    int rc;
+    if (!tk || !in || !out || !out_len || !pn)
+        return IWM_EINVAL;
+    *out_len = 0;
+    if (in_len < IWM_CCMP_MGMT_HDR + IWM_CCMP_MGMT_OVERHEAD ||
+        (in[0] & 0x0cU) != 0U || !(in[1] & 0x40U) || !(in[27] & 0x20U))
+        return IWM_EFORMAT;
+    n = (unsigned)in_len - IWM_CCMP_MGMT_HDR - IWM_CCMP_MGMT_OVERHEAD;
+    if (IWM_CCMP_MGMT_HDR + n > cap)
+        return IWM_EOVERFLOW;
+    pn[0] = in[24];
+    pn[1] = in[25];
+    pn[2] = in[28];
+    pn[3] = in[29];
+    pn[4] = in[30];
+    pn[5] = in[31];
+    ccmp_mgmt_blocks(in, pn, nonce, aad);
+    iwm_aes128_setkey(&c, tk);
+    memcpy(out, in, IWM_CCMP_MGMT_HDR);
+    ccmp_crypt(&c, nonce, in + 32, n, out + IWM_CCMP_MGMT_HDR);
+    ccmp_mac(&c, nonce, aad, out + IWM_CCMP_MGMT_HDR, n, t);
+    ccmp_ctr(&c, nonce, 0U, s);
+    for (i = 0; i < 8U; ++i)
+        mic[i] = (uint8_t)(t[i] ^ s[i]);
+    rc = iwm_crypto_memcmp(mic, in + 32U + n, 8U) ? IWM_EFORMAT : IWM_OK;
+    if (rc == IWM_OK) {
+        out[1] = (uint8_t)(out[1] & (uint8_t)~0x40U);
+        *out_len = (uint16_t)(IWM_CCMP_MGMT_HDR + n);
+    } else {
+        iwm_crypto_wipe(out, IWM_CCMP_MGMT_HDR + n);
+    }
+    iwm_crypto_wipe(&c, sizeof(c));
+    iwm_crypto_wipe(t, sizeof(t));
+    iwm_crypto_wipe(s, sizeof(s));
+    return rc;
+}

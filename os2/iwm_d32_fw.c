@@ -1398,9 +1398,266 @@ static void ba_dump(const char *why)
 #define ba_dump(w)             ((void)0)
 #endif
 
+/* d120: management frame protection for block-ack action frames.
+ *
+ * A WPA3 (SAE) association negotiates MFP required (RSN capabilities 0x00cc,
+ * iwm_wpa_build_sae_ie()).  The AP then sends every ADDBA request and DELBA
+ * as a CCMP-protected robust action frame (slow.log: "mgmtrx 8-11 fc d040
+ * len 49", CCMP header with ExtIV, PN 3/5/6/7).  Up to d119 the ADDBA parser
+ * dropped every protected frame (iwm_assoc_build_addba_response()), so no
+ * receive block-ack agreement was ever made ("addba req 0", "reorder queued
+ * 0") and the AP had to send each MPDU on its own, without A-MPDU.  WPA2-PSK
+ * associations advertise no MFP, so their ADDBA requests arrive unprotected
+ * and were accepted.
+ *
+ * Receive: os2_notif() records the RX descriptor status word and the packet
+ * flags before the runtime layer hands the frame to as_mgmt_rx().  A frame
+ * the firmware reports decrypted (security CCM, MIC ok; Linux relies on that
+ * for keys added with STA_KEY_MFP) loses its CCMP header and MIC here; any
+ * other protected action frame is decrypted in software with the pairwise
+ * key (iwm_ccmp_mgmt_decrypt()).  The log line says which path was taken.  Management frames have their own replay
+ * counter.  The plaintext copy, Protected bit cleared, goes through the
+ * existing ADDBA/DELBA code.  While MFP is in use an unprotected block-ack
+ * action frame is discarded (802.11w: robust action frame).
+ *
+ * Transmit: ADDBA responses (and, with IWM_PMF_TXBA, ADDBA requests) are
+ * encrypted in software with a packet number from a block taken out of the
+ * data path's sequence when the pairwise key is installed
+ * (iwm_data_reserve_pn()), so a PN is never used twice with one key.  The
+ * firmware sends the finished frame as it sends any management frame.
+ *
+ * Everything here runs as the RX drain owner (as_mgmt_rx(), os2_notif(),
+ * iwpa_service(), txba_maybe_start()), except pmf_reset() and pmf_log(),
+ * which run at task time after the association is down. */
+#ifndef IWM_PMF_KEY_FLAG
+#define IWM_PMF_KEY_FLAG 1      /* STA_KEY_MFP on the keys of an MFP link */
+#endif
+/* d122: on by default.  naslow.log: the AP accepted the encrypted ADDBA
+ * response (pmf tx ok 1, reorder queued 3840245), so encrypted block-ack
+ * action frames work; without a transmit agreement every data frame of an
+ * SAE link went out alone (txba req 0, ba-notif 0, 802396 single TX
+ * responses).  -dIWM_PMF_TXBA=0 restores the d115-d121 behaviour. */
+#ifndef IWM_PMF_TXBA
+#define IWM_PMF_TXBA 1          /* 1: also request transmit BA under MFP */
+#endif
+#define IWM_PMF_PN_BLOCK 4096UL /* management PNs per pairwise key */
+#define IWM_PMF_LOG 8U
+static uint8_t g_pmf_assoc;     /* this association uses MFP (SAE) */
+static uint8_t g_pmf_on;        /* ... and its pairwise key is installed */
+static uint8_t g_pmf_tk[16];
+static uint8_t g_pmf_pn[6];     /* next transmit PN, PN0 first */
+static ULONG g_pmf_pn_left;
+static uint32_t g_pmf_rx_pn_lo; /* last accepted receive PN */
+static uint16_t g_pmf_rx_pn_hi;
+static uint8_t g_pmf_rx_pn_valid;
+static uint16_t g_mgmt_rx_status;   /* RX descriptor status of this MPDU */
+static uint32_t g_mgmt_rx_flags;    /* its packet header word */
+static uint8_t g_pmf_rx[96];        /* decrypted action frame */
+static uint8_t g_pmf_tx[96];        /* encrypted action frame */
+static ULONG g_pmf_rx_n, g_pmf_rx_fw, g_pmf_rx_sw, g_pmf_rx_mic;
+static ULONG g_pmf_rx_replay, g_pmf_rx_nokey, g_pmf_rx_bad;
+static ULONG g_pmf_unprot_drop, g_pmf_tx_ok, g_pmf_tx_err, g_pmf_installs;
+static unsigned g_pmf_log_n;
+static struct {
+    uint16_t status;            /* RX descriptor status word */
+    uint16_t len;               /* protected length */
+    uint8_t path;               /* 1 firmware, 2 software, 0 dropped */
+    uint8_t cat, act;
+} g_pmf_logs[IWM_PMF_LOG];
+
+static void pmf_note(uint16_t len, uint8_t path, const uint8_t *plain)
+{
+    if (g_pmf_log_n >= IWM_PMF_LOG)
+        return;
+    g_pmf_logs[g_pmf_log_n].status = g_mgmt_rx_status;
+    g_pmf_logs[g_pmf_log_n].len = len;
+    g_pmf_logs[g_pmf_log_n].path = path;
+    g_pmf_logs[g_pmf_log_n].cat = plain ? plain[24] : 0;
+    g_pmf_logs[g_pmf_log_n].act = plain ? plain[25] : 0;
+    ++g_pmf_log_n;
+}
+
+/* New association: counters and log start again. */
+static void pmf_start(int pmf)
+{
+    g_pmf_assoc = (uint8_t)(pmf != 0);
+    g_pmf_on = 0;
+    g_pmf_pn_left = 0;
+    g_pmf_rx_pn_valid = 0;
+    g_pmf_rx_n = g_pmf_rx_fw = g_pmf_rx_sw = g_pmf_rx_mic = 0;
+    g_pmf_rx_replay = g_pmf_rx_nokey = g_pmf_rx_bad = 0;
+    g_pmf_unprot_drop = g_pmf_tx_ok = g_pmf_tx_err = g_pmf_installs = 0;
+    g_pmf_log_n = 0;
+}
+
+/* Pairwise key installed (iwpa_ptk_fn(), under the transmit lock). */
+static void pmf_key_install(const uint8_t tk[16])
+{
+    g_pmf_on = 0;
+    if (!g_pmf_assoc)
+        return;
+    memcpy(g_pmf_tk, tk, 16);
+    g_pmf_rx_pn_valid = 0;               /* a new key: new replay counter */
+    if (iwm_data_reserve_pn(&g_data, IWM_PMF_PN_BLOCK, g_pmf_pn) == IWM_OK) {
+        g_pmf_pn_left = IWM_PMF_PN_BLOCK;
+        g_pmf_on = 1;
+        ++g_pmf_installs;
+    } else {
+        g_pmf_pn_left = 0;
+    }
+}
+
+/* Association down (iwpa_link_down()).  g_pmf_assoc stays for the "down"
+ * summary; pmf_start() of the next association sets it again, and nothing
+ * here runs before that while the association is not up. */
+static void pmf_reset(void)
+{
+    g_pmf_on = 0;
+    g_pmf_pn_left = 0;
+    iwm_crypto_wipe(g_pmf_tk, sizeof(g_pmf_tk));
+    iwm_crypto_wipe(g_pmf_rx, sizeof(g_pmf_rx));
+    iwm_crypto_wipe(g_pmf_tx, sizeof(g_pmf_tx));
+}
+
+/* A protected action frame f[0..n) from the RX path: returns the length of
+ * its plaintext copy in g_pmf_rx (Protected cleared), or 0 to drop it. */
+static uint16_t pmf_rx_unprotect(const uint8_t *f, uint32_t n)
+{
+    uint16_t st = g_mgmt_rx_status, out = 0;
+    uint32_t lo;
+    uint16_t hi;
+    uint8_t pn[6];
+    uint8_t path;
+    ++g_pmf_rx_n;
+    if (!g_pmf_on) {
+        ++g_pmf_rx_nokey;
+        pmf_note((uint16_t)n, 0, 0);
+        return 0;
+    }
+    if (n < 24U + IWM_CCMP_MGMT_OVERHEAD ||
+        n > sizeof(g_pmf_rx) + IWM_CCMP_MGMT_OVERHEAD ||
+        !(f[27] & 0x20U) || memcmp(f + 4, g_ad.mac, 6) != 0 ||
+        memcmp(f + 10, g_as.bss.bssid, 6) != 0 ||
+        memcmp(f + 16, g_as.bss.bssid, 6) != 0) {
+        ++g_pmf_rx_bad;
+        pmf_note((uint16_t)n, 0, 0);
+        return 0;
+    }
+    if ((st & IWM_RX_MPDU_STATUS_SEC_MASK) == IWM_RX_MPDU_STATUS_SEC_CCM &&
+        (st & IWM_RX_MPDU_STATUS_MIC_OK)) {
+        /* Decrypted by the firmware: header, CCMP header, body, MIC (unless
+         * the packet flags say it was stripped), as in data_rx_convert(). */
+        uint32_t body = n - 24U - IWM_CCMP_HDR_LEN;
+        if (!(g_mgmt_rx_flags & IWM_RX_PKT_RADA))
+            body -= IWM_CCMP_MIC_LEN;
+        if (body < 2U || 24U + body > sizeof(g_pmf_rx)) {
+            ++g_pmf_rx_bad;
+            pmf_note((uint16_t)n, 0, 0);
+            return 0;
+        }
+        pn[0] = f[24];
+        pn[1] = f[25];
+        pn[2] = f[28];
+        pn[3] = f[29];
+        pn[4] = f[30];
+        pn[5] = f[31];
+        memcpy(g_pmf_rx, f, 24);
+        g_pmf_rx[1] = (uint8_t)(g_pmf_rx[1] & (uint8_t)~IWM_FC1_PROTECTED);
+        memcpy(g_pmf_rx + 24, f + 24U + IWM_CCMP_HDR_LEN, body);
+        out = (uint16_t)(24U + body);
+        path = 1;
+    } else if (iwm_ccmp_mgmt_decrypt(g_pmf_tk, f, (uint16_t)n, g_pmf_rx,
+                                     (uint16_t)sizeof(g_pmf_rx), &out,
+                                     pn) == IWM_OK) {
+        path = 2;                         /* left encrypted by the firmware */
+    } else {
+        ++g_pmf_rx_mic;
+        pmf_note((uint16_t)n, 0, 0);
+        return 0;
+    }
+    lo = (uint32_t)pn[0] | ((uint32_t)pn[1] << 8) | ((uint32_t)pn[2] << 16) |
+         ((uint32_t)pn[3] << 24);
+    hi = (uint16_t)(pn[4] | (pn[5] << 8));
+    if (g_pmf_rx_pn_valid &&
+        (hi < g_pmf_rx_pn_hi ||
+         (hi == g_pmf_rx_pn_hi && lo <= g_pmf_rx_pn_lo))) {
+        ++g_pmf_rx_replay;
+        pmf_note((uint16_t)n, 0, 0);
+        return 0;
+    }
+    if (out < 26U) {                      /* no category/action */
+        ++g_pmf_rx_bad;
+        pmf_note((uint16_t)n, 0, 0);
+        return 0;
+    }
+    g_pmf_rx_pn_lo = lo;
+    g_pmf_rx_pn_hi = hi;
+    g_pmf_rx_pn_valid = 1;
+    if (path == 1)
+        ++g_pmf_rx_fw;
+    else
+        ++g_pmf_rx_sw;
+    pmf_note((uint16_t)n, path, g_pmf_rx);
+    return out;
+}
+
+/* Send a block-ack action frame (24-byte header, Protected clear); under MFP
+ * encrypted first.  Drain owner only (g_pmf_tx, g_pmf_pn). */
+static int ba_action_send(const uint8_t *frame, uint16_t len)
+{
+    uint16_t pl;
+    unsigned i;
+    int rc;
+    if (!g_pmf_assoc)
+        return iwm_sta_tx_mgmt(&g_sta, frame, len);
+    if (!g_pmf_on || !g_pmf_pn_left) {
+        ++g_pmf_tx_err;
+        return IWM_ESTATE;
+    }
+    pl = iwm_ccmp_mgmt_encrypt(g_pmf_tk, g_pmf_pn, 0, frame, len, g_pmf_tx,
+                               (uint16_t)sizeof(g_pmf_tx));
+    if (!pl) {
+        ++g_pmf_tx_err;
+        return IWM_EINVAL;
+    }
+    for (i = 0; i < 6U; ++i)              /* the PN is used up either way */
+        if (++g_pmf_pn[i] != 0)
+            break;
+    --g_pmf_pn_left;
+    rc = iwm_sta_tx_mgmt(&g_sta, g_pmf_tx, pl);
+    if (rc == IWM_OK)
+        ++g_pmf_tx_ok;
+    else
+        ++g_pmf_tx_err;
+    return rc;
+}
+
+static void pmf_log(const char *why)
+{
+    unsigned i;
+    dprintf(0,
+        "iwm: pmf %s assoc %u on %u installs %lu | rx %lu fw %lu sw %lu mic %lu replay %lu nokey %lu bad %lu unprot-drop %lu | tx ok %lu err %lu pn-left %lu\n",
+        why, (unsigned)g_pmf_assoc, (unsigned)g_pmf_on, g_pmf_installs,
+        g_pmf_rx_n, g_pmf_rx_fw, g_pmf_rx_sw, g_pmf_rx_mic, g_pmf_rx_replay,
+        g_pmf_rx_nokey, g_pmf_rx_bad, g_pmf_unprot_drop, g_pmf_tx_ok,
+        g_pmf_tx_err, g_pmf_pn_left);
+    for (i = 0; i < g_pmf_log_n; ++i)
+        dprintf(0, "iwm: pmf rx %u len %u status %04x path %u cat %u act %u\n",
+                i, (unsigned)g_pmf_logs[i].len,
+                (unsigned)g_pmf_logs[i].status, (unsigned)g_pmf_logs[i].path,
+                (unsigned)g_pmf_logs[i].cat, (unsigned)g_pmf_logs[i].act);
+}
+
 static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
                       const uint8_t *payload, uint32_t len)
 {
+    /* d120: for as_mgmt_rx(), which the runtime layer calls after this hook
+     * with the frame alone */
+    if (group <= 1U && cmd == IWM_CMD_RX_MPDU) {
+        g_mgmt_rx_status = len >= IWM_RX_MPDU_DESC_SIZE ?
+                           iwm_get_le16(payload + IWM_RX_MPDU_STATUS_OFF) : 0;
+        g_mgmt_rx_flags = g_rxq.last_flags;
+    }
     ba_note(cmd, group, seq, payload, len);
 #if IWM_DIAG
     rxraw_note(cmd, group, seq, payload, len);
@@ -1416,7 +1673,7 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
             g_addba_frame[28] = 0;
             ++g_addba_declined;
         }
-        g_addba_rc = iwm_sta_tx_mgmt(&g_sta, g_addba_frame, g_addba_len);
+        g_addba_rc = ba_action_send(g_addba_frame, g_addba_len);  /* d120 */
         if (brc == IWM_OK && g_addba_rc == IWM_OK)
             ++g_addba_ok;
         else if (brc == IWM_OK && g_addba_rc != IWM_OK)
@@ -1584,7 +1841,7 @@ static void txba_maybe_start(void)
                                       sizeof(g_txba_frame));
     if (!n)
         return;
-    rc = iwm_sta_tx_mgmt(&g_sta, g_txba_frame, n);
+    rc = ba_action_send(g_txba_frame, n);                /* d120 */
     ++g_txba_tries;
     ++g_txba_req;
     g_txba_next = g_data.tx_ok + IWM_TX_BA_RETRY_FRAMES;
@@ -1817,6 +2074,7 @@ static void log_data(const char *why)
         (ULONG)g_data.reorder_queued, (ULONG)g_data.reorder_released,
         (ULONG)g_data.reorder_duplicate, (ULONG)g_data.reorder_old,
         (ULONG)g_data.reorder_timeout, (ULONG)g_data.reorder_jump);
+    pmf_log(why);                        /* d120 */
     /* d97: old drops with Retry set are AP retransmissions; without it they
      * are first transmissions the head had passed (lost here). */
     dprintf(0,
@@ -2962,6 +3220,7 @@ static void iwpa_link_down(void)
     unsigned i;
     int rc;
 
+    pmf_reset();                         /* d120 */
     if (!g_iwpa_on) {
         if (g_supp.akm_sae) {            /* d115: no PMK outlives its link */
             iwm_supp_set_pmk(&g_supp, NULL);
@@ -3009,8 +3268,12 @@ static int iwpa_tx_fn(void *c)
 
 static int iwpa_ptk_fn(void *c)
 {
+    int rc;
     (void)c;
-    return iwm_data_set_ptk(&g_data, g_iwpa_tk, 0U);
+    rc = iwm_data_set_ptk(&g_data, g_iwpa_tk, 0U);
+    if (rc == IWM_OK)
+        pmf_key_install(g_iwpa_tk);      /* d120: under the same lock */
+    return rc;
 }
 
 /* d116: data-path state changes made at task time (IOCTL) go through the
@@ -3164,6 +3427,7 @@ static void iwpa_service(void)
         sk.pairwise = 1;
         sk.keyid = 0;
         sk.keylen = 16;
+        sk.mfp = (uint8_t)(IWM_PMF_KEY_FLAG && g_pmf_assoc);   /* d120 */
         memcpy(sk.key, g_iwpa_tk, 16);
         rc = iwm_sta_set_key_async(&g_sta, &sk, 0);
         iwm_crypto_wipe(&sk, sizeof(sk));
@@ -3197,6 +3461,7 @@ static void iwpa_service(void)
         sk.pairwise = 0;
         sk.keyid = (uint8_t)(g_iwpa_gtk_idx & 3U);
         sk.keylen = 16;
+        sk.mfp = (uint8_t)(IWM_PMF_KEY_FLAG && g_pmf_assoc);   /* d120 */
         memcpy(sk.key, g_iwpa_gtk, 16);
         rc = iwm_sta_set_key_async(&g_sta, &sk, 0);
         iwm_crypto_wipe(&sk, sizeof(sk));
@@ -3399,10 +3664,16 @@ static void as_up(void *c, uint16_t aid)
     g_txba_next = g_data.tx_ok + IWM_TX_BA_TRIGGER_FRAMES;
     iwm_data_set_secure(&g_data, g_as.sec_len != 0U);
     iwpa_link_up();                      /* d111: before message 1 can arrive */
-    if (g_iwpa_on && g_supp.akm_sae)
+    pmf_start(g_iwpa_on && g_supp.akm_sae);   /* d120: SAE = MFP required */
+#if !IWM_PMF_TXBA
+    if (g_pmf_assoc)
         g_txba_tries = IWM_TX_BA_MAX_TRIES;   /* d115: no TX block-ack: the
                                          AP drops unprotected robust action
-                                         frames of a PMF station */
+                                         frames of a PMF station.  d120:
+                                         they are protected now; d122: the
+                                         transmit agreement is requested
+                                         unless built with -dIWM_PMF_TXBA=0 */
+#endif
     /* EAPOL at the lowest basic rate on antenna B, as Linux sends it before
      * the port is authorized (CCK 1M on 2.4 GHz APs with CCK basic rates). */
     g_data.eapol_rate = g_sta.rate_base ?
@@ -3510,6 +3781,16 @@ static void as_down(void *c)
         (int)g_sta.lq_sr[6], (int)g_sta.lq_sr[7],
         g_ioctl_queued, g_ioctl_queue_yields, (ULONG)g_sta.lq_acked,
         (ULONG)g_sta.lq_lost);
+    /* d122: how the firmware reports single-frame TX rates (see
+     * lq_single()), and the ratios of the rest of the table */
+    dprintf(0,
+        "iwm: lq single final %lu initial %lu clean %lu other %lu retries %lu jump %lu | sr8 %d %d %d %d %d %d %d %d\n",
+        (ULONG)g_sta.lq_sf_final, (ULONG)g_sta.lq_sf_initial,
+        (ULONG)g_sta.lq_sf_clean, (ULONG)g_sta.lq_sf_other,
+        (ULONG)g_sta.lq_sf_retries, (ULONG)g_sta.lq_jump,
+        (int)g_sta.lq_sr[8], (int)g_sta.lq_sr[9], (int)g_sta.lq_sr[10],
+        (int)g_sta.lq_sr[11], (int)g_sta.lq_sr[12], (int)g_sta.lq_sr[13],
+        (int)g_sta.lq_sr[14], (int)g_sta.lq_sr[15]);
     g_txba_wait = 0;
     g_txba_fw_pending = 0;
     g_phase = PH_TEARDOWN;
@@ -3630,6 +3911,20 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
                      (uint32_t)g_as_ms);
         return;
     }
+    /* d120: a protected action frame continues as its plaintext copy; an
+     * unprotected block-ack one is dropped while MFP is in use. */
+    if (g_as.state == IWM_AS_UP && n >= 26U && f[0] == IWM_FC0_ACTION) {
+        if (f[1] & IWM_FC1_PROTECTED) {
+            uint16_t pl = pmf_rx_unprotect(f, n);
+            if (!pl)
+                return;
+            f = g_pmf_rx;
+            n = pl;
+        } else if (g_pmf_assoc && f[24] == IWM_80211_CAT_BLOCK_ACK) {
+            ++g_pmf_unprot_drop;
+            return;
+        }
+    }
     /* d88 transmit BA: an accepted ADDBA response is followed by Linux's
      * ADD_STA QUEUES|TID_DISABLE_TX update.  The command is asynchronous; its
      * notification marks the session active in os2_notif(). */
@@ -3687,7 +3982,7 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
             if (brc != IWM_OK) {
                 addba[27] = (uint8_t)IWM_80211_STATUS_REQUEST_DECLINED;
                 addba[28] = 0;
-                g_addba_rc = iwm_sta_tx_mgmt(&g_sta, addba, l);
+                g_addba_rc = ba_action_send(addba, l);       /* d120 */
                 ++g_addba_declined;
             }
         }

@@ -377,9 +377,96 @@ static void test_handshake(void)
     assert(s.last_err == IWM_SUPP_E_NOPMK);
 }
 
+/* d120: CCMP-128 for robust management frames.  Expected frames from the
+ * Python cryptography library's AESCCM (tag 8) with the AAD and nonce built
+ * as Linux ccmp_gcmp_aad()/ccmp_special_blocks() build them: an ADDBA
+ * response (Retry set: masked out of the AAD) and a 37-byte body with key
+ * id 2 and PwrMgt/MoreData set (also masked). */
+static void test_ccmp_mgmt(void)
+{
+    static const uint8_t tk1[16] = {
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f };
+    static const uint8_t plain1[33] = {
+        0xd0, 0x08, 0x3a, 0x01, 0x80, 0xaf, 0x9f, 0x80, 0xf1, 0x87, 0xd4, 0x3b,
+        0x04, 0xc3, 0x04, 0x74, 0x80, 0xaf, 0x9f, 0x80, 0xf1, 0x87, 0x30, 0x12,
+        0x03, 0x01, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00 };
+    static const uint8_t prot1[49] = {
+        0xd0, 0x48, 0x3a, 0x01, 0x80, 0xaf, 0x9f, 0x80, 0xf1, 0x87, 0xd4, 0x3b,
+        0x04, 0xc3, 0x04, 0x74, 0x80, 0xaf, 0x9f, 0x80, 0xf1, 0x87, 0x30, 0x12,
+        0xa5, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0xd8, 0x61, 0xf5, 0x19,
+        0x2c, 0x37, 0xc1, 0x53, 0x36, 0x60, 0x9e, 0x7f, 0xd7, 0x6e, 0xbb, 0xf1,
+        0x68 };
+    static const uint8_t pn1[6] = { 0xa5, 0, 0, 0, 0, 0 };
+    static const uint8_t tk2[16] = {
+        0xc9, 0x7c, 0x1f, 0x67, 0xce, 0x37, 0x11, 0x85,
+        0x51, 0x4a, 0x8a, 0x19, 0xf2, 0xbd, 0xd5, 0x2f };
+    static const uint8_t prot2[77] = {
+        0xd0, 0x70, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x07,
+        0xa6, 0x05, 0x00, 0xa0, 0x04, 0x03, 0x02, 0x01, 0x64, 0x5a, 0xb1, 0x90,
+        0xdd, 0xd4, 0x0f, 0x8b, 0x43, 0xb2, 0x18, 0xe0, 0xe7, 0x2b, 0xe6, 0x10,
+        0x92, 0x06, 0xe1, 0x01, 0x3f, 0x41, 0x58, 0x9e, 0x27, 0x44, 0xcb, 0x7e,
+        0x9a, 0x79, 0x08, 0xff, 0x94, 0x68, 0x6a, 0x2c, 0xea, 0x5a, 0x9d, 0x2d,
+        0x44, 0xfb, 0xcc, 0x3a, 0x2d };
+    static const uint8_t pn2[6] = { 0xa6, 0x05, 0x04, 0x03, 0x02, 0x01 };
+    uint8_t out[96], back[96], pn[6];
+    uint16_t n = 0, i;
+
+    assert(iwm_ccmp_mgmt_encrypt(tk1, pn1, 0, plain1, sizeof(plain1), out,
+                                 sizeof(out)) == sizeof(prot1));
+    assert(memcmp(out, prot1, sizeof(prot1)) == 0);
+    assert(iwm_ccmp_mgmt_decrypt(tk1, prot1, sizeof(prot1), back,
+                                 sizeof(back), &n, pn) == IWM_OK);
+    assert(n == sizeof(plain1) && memcmp(pn, pn1, 6) == 0);
+    assert(back[1] == 0x08 && memcmp(back + 2, plain1 + 2, n - 2U) == 0);
+    /* every single-bit change of header, CCMP header, body or MIC fails */
+    for (i = 0; i < sizeof(prot1); ++i) {
+        memcpy(out, prot1, sizeof(prot1));
+        if (i == 1U)
+            out[i] ^= 0x01;          /* ToDS: not masked */
+        else if (i == 22U)
+            out[i] ^= 0x01;          /* fragment number: not masked */
+        else if (i == 27U)
+            out[i] ^= 0x20;          /* ExtIV */
+        else
+            out[i] ^= 0x80;
+        if (i == 2U || i == 3U || i == 23U || i == 26U)
+            continue;                /* duration, sequence number, reserved
+                                        byte: not authenticated */
+        assert(iwm_ccmp_mgmt_decrypt(tk1, out, sizeof(prot1), back,
+                                     sizeof(back), &n, pn) != IWM_OK);
+    }
+    /* sequence number and Retry are outside the AAD */
+    memcpy(out, prot1, sizeof(prot1));
+    out[23] ^= 0x50;
+    out[1] ^= 0x08;
+    assert(iwm_ccmp_mgmt_decrypt(tk1, out, sizeof(prot1), back, sizeof(back),
+                                 &n, pn) == IWM_OK);
+
+    assert(iwm_ccmp_mgmt_decrypt(tk2, prot2, sizeof(prot2), back,
+                                 sizeof(back), &n, pn) == IWM_OK);
+    assert(n == 24U + 37U && memcmp(pn, pn2, 6) == 0 && back[1] == 0x30);
+    for (i = 0; i < 37U; ++i)
+        assert(back[24U + i] == (uint8_t)(i * 7U + 3U));
+    assert(iwm_ccmp_mgmt_encrypt(tk2, pn2, 2, back, n, out, sizeof(out)) ==
+           sizeof(prot2) && memcmp(out, prot2, sizeof(prot2)) == 0);
+    /* argument checks: data frame, short frame, no room, wrong key */
+    back[0] = 0x08;
+    assert(iwm_ccmp_mgmt_encrypt(tk2, pn2, 2, back, n, out, sizeof(out)) == 0);
+    assert(iwm_ccmp_mgmt_encrypt(tk1, pn1, 0, plain1, sizeof(plain1), out,
+                                 sizeof(prot1) - 1U) == 0);
+    assert(iwm_ccmp_mgmt_decrypt(tk1, prot1, 39, back, sizeof(back), &n,
+                                 pn) == IWM_EFORMAT);
+    assert(iwm_ccmp_mgmt_decrypt(tk2, prot1, sizeof(prot1), back,
+                                 sizeof(back), &n, pn) == IWM_EFORMAT && !n);
+    puts("test_supp: CCMP management frames ok");
+}
+
 int main(void)
 {
     test_vectors();
+    test_ccmp_mgmt();                        /* d120 */
     test_handshake();                        /* WPA2-PSK */
     sae_mode = 1;                            /* d115: AKM 8 */
     rsn_ie = sae_ie;

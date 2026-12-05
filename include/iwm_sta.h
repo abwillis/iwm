@@ -236,6 +236,18 @@ struct iwm_sta {
     uint32_t lq_decisions;
     uint32_t lq_hold;         /* decisions that kept the rate */
     uint32_t lq_attr_miss;    /* results whose rate is not in lq[] */
+    /* d122: single-frame TX responses by how their rate relates to the
+     * table head (lq_start) and failure_frame r: rate = lq[start + r] (the
+     * Linux reading: rate of the successful attempt), rate = lq[start] with
+     * r > 0 (an initial-rate reading, or retries of one entry), r = 0, or
+     * neither (a straggler from an earlier table).  lq_sf_retries: sum of
+     * r; lq_jump: entries skipped by multi-step decisions. */
+    uint32_t lq_sf_final;
+    uint32_t lq_sf_initial;
+    uint32_t lq_sf_clean;
+    uint32_t lq_sf_other;
+    uint32_t lq_sf_retries;
+    uint32_t lq_jump;
     uint32_t ba_notifs;
     uint32_t ba_mpdus;
     uint32_t ba_acked;
@@ -385,6 +397,12 @@ uint32_t iwm_sta_rate_from_ies(const uint8_t *ies, unsigned n);
  * 6, MCS 9 9 8 8 7 7 in its 160 MHz LQ_CMD).  Only MCS faster than the
  * one-stream top rate are used, so the table falls monotonically.  d99 had
  * 2 (MCS 9, 8): one step below MCS 8 halved the PHY rate. */
+/* d122: 1 = a step down goes straight to the lower entry with the best
+ * measured throughput (the single-frame walk fills the statistics of every
+ * entry a frame passed through); 0 = one entry per decision (d100-d121). */
+#ifndef IWM_LQ_MULTI_DOWN
+#define IWM_LQ_MULTI_DOWN      1
+#endif
 #ifndef IWM_LQ_MIMO_MAX
 #define IWM_LQ_MIMO_MAX        5U
 #endif
@@ -497,6 +515,9 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
 #define IWM_STA_KEY_FLG_KEYID_POS  8U
 #define IWM_STA_KEY_FLG_NOT_VALID  0x0800U
 #define IWM_STA_KEY_FLG_MCAST      0x4000U
+/* d120: STA_KEY_MFP (fw/api/sta.h): Linux iwl_mvm_send_sta_key() sets it on
+ * every key of a station with management frame protection (sta->mfp). */
+#define IWM_STA_KEY_FLG_MFP        0x8000U
 #define IWM_STA_KEY_OFF_PAIRWISE   0U
 #define IWM_STA_KEY_OFF_GROUP0     4U      /* group key id 0; ids 1-3 use 1-3 */
 #define IWM_STA_KEY_STATUS_OK      0x1UL
@@ -506,6 +527,8 @@ struct iwm_sta_key {
     uint8_t keyid;            /* 0-3 */
     uint8_t keylen;           /* 16 */
     uint8_t key[16];
+    uint8_t mfp;              /* d120: association uses management frame
+                                 protection: IWM_STA_KEY_FLG_MFP */
 };
 
 /* Build the command into out (IWM_STA_KEY_LEN bytes); exposed for host tests. */

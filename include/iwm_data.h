@@ -245,6 +245,14 @@ void iwm_data_set_secure(struct iwm_data *d, int secure);
 /* Pairwise CCMP key accepted by the firmware (iwm_sta_set_key()); the packet
  * number restarts.  Returns IWM_EINVAL for a key id above 3. */
 int iwm_data_set_ptk(struct iwm_data *d, const uint8_t key[16], uint8_t keyid);
+/* d120: take the next n packet numbers of the pairwise key out of the data
+ * path's sequence for another user of the same key (protected management
+ * frames: the transmitter never uses a PN twice with one temporal key; the
+ * receiver keeps a separate replay counter for management frames, so that
+ * block may lie below the data frames' PNs).  first receives the first PN of
+ * the block, PN0 first.  Same locking as iwm_data_tx().  IWM_EINVAL without
+ * a key or for n = 0, IWM_ERANGE when the 48-bit space would wrap. */
+int iwm_data_reserve_pn(struct iwm_data *d, uint32_t n, uint8_t first[6]);
 void iwm_data_clear_ptk(struct iwm_data *d);
 /* Bind externally allocated storage, then create/remove receive block-ack
  * sessions.  The storage must remain valid until the next bind/init. */

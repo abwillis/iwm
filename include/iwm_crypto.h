@@ -102,4 +102,27 @@ int iwm_crypto_memcmp(const void *a, const void *b, unsigned n);
 /* Clear key material; not removed by the optimizer. */
 void iwm_crypto_wipe(void *p, unsigned n);
 
+/* ---- d120: CCMP-128 for individually addressed robust management frames
+ * (a block-ack action frame of a management-frame-protection association).
+ * Software only: the firmware is not involved, so the result does not depend
+ * on how it treats a protected management frame.  Frames have the 24-byte
+ * three-address management header.  pn[0] is PN0 (least significant), as in
+ * the CCMP header.
+ * iwm_ccmp_mgmt_encrypt(): in = header + plaintext body; out (no overlap)
+ * gets the header with Protected set, the CCMP header, the encrypted body and
+ * the MIC.  Returns in_len + 16, or 0 for bad arguments.
+ * iwm_ccmp_mgmt_decrypt(): in = a protected frame including CCMP header and
+ * MIC; out (no overlap) gets the header with Protected cleared and the
+ * plaintext body.  IWM_OK, IWM_EFORMAT (not CCMP or MIC mismatch),
+ * IWM_EOVERFLOW or IWM_EINVAL.  pn receives the received PN (replay check is
+ * the caller's). */
+#define IWM_CCMP_MGMT_HDR       24U
+#define IWM_CCMP_MGMT_OVERHEAD  16U     /* CCMP header 8 + MIC 8 */
+uint16_t iwm_ccmp_mgmt_encrypt(const uint8_t tk[16], const uint8_t pn[6],
+                               uint8_t keyid, const uint8_t *in,
+                               uint16_t in_len, uint8_t *out, uint16_t cap);
+int iwm_ccmp_mgmt_decrypt(const uint8_t tk[16], const uint8_t *in,
+                          uint16_t in_len, uint8_t *out, uint16_t cap,
+                          uint16_t *out_len, uint8_t pn[6]);
+
 #endif

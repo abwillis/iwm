@@ -146,6 +146,29 @@ int iwm_data_set_ptk(struct iwm_data *d, const uint8_t key[16], uint8_t keyid)
     return IWM_OK;
 }
 
+int iwm_data_reserve_pn(struct iwm_data *d, uint32_t n, uint8_t first[6])
+{
+    uint32_t lo;
+    uint16_t hi;
+    if (!d || !first || !n || !d->ptk_valid)
+        return IWM_EINVAL;
+    lo = d->ptk_pn_lo + 1U;
+    hi = (uint16_t)(d->ptk_pn_hi + (lo == 0U ? 1U : 0U));
+    if (hi == 0xffffU && lo > 0xffffffffUL - n)
+        return IWM_ERANGE;                 /* 48-bit space exhausted */
+    first[0] = (uint8_t)lo;
+    first[1] = (uint8_t)(lo >> 8);
+    first[2] = (uint8_t)(lo >> 16);
+    first[3] = (uint8_t)(lo >> 24);
+    first[4] = (uint8_t)hi;
+    first[5] = (uint8_t)(hi >> 8);
+    lo = d->ptk_pn_lo + n;                 /* last PN of the block */
+    if (lo < d->ptk_pn_lo)
+        ++d->ptk_pn_hi;
+    d->ptk_pn_lo = lo;
+    return IWM_OK;
+}
+
 void iwm_data_clear_ptk(struct iwm_data *d)
 {
     if (!d)

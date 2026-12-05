@@ -431,6 +431,30 @@ int main(void)
         iwm_data_link(&d, OWN, AP);
         iwm_data_set_secure(&d, 1);
         assert(iwm_data_set_ptk(&d, key, 0) == IWM_OK);
+        /* d120: a PN block for protected management frames: 1..4096, data
+         * frames continue at 4097; a block across the 32-bit boundary. */
+        {
+            uint8_t pn[6];
+            assert(iwm_data_reserve_pn(&d, 0, pn) == IWM_EINVAL);
+            assert(iwm_data_reserve_pn(&d, 4096, pn) == IWM_OK &&
+                   pn[0] == 1 && pn[1] == 0 && pn[2] == 0 && pn[3] == 0 &&
+                   pn[4] == 0 && pn[5] == 0 && d.ptk_pn_lo == 4096UL &&
+                   d.ptk_pn_hi == 0);
+            d.ptk_pn_lo = 0xfffffff0UL;
+            assert(iwm_data_reserve_pn(&d, 0x20, pn) == IWM_OK &&
+                   pn[0] == 0xf1 && pn[3] == 0xff && pn[4] == 0 &&
+                   d.ptk_pn_lo == 0x10UL && d.ptk_pn_hi == 1);
+            d.ptk_pn_lo = 0xffffffffUL;
+            assert(iwm_data_reserve_pn(&d, 1, pn) == IWM_OK &&
+                   pn[0] == 0 && pn[3] == 0 && pn[4] == 2 &&
+                   d.ptk_pn_lo == 0 && d.ptk_pn_hi == 2);
+            d.ptk_pn_hi = 0xffff;
+            d.ptk_pn_lo = 0xfffffff0UL;
+            assert(iwm_data_reserve_pn(&d, 0x20, pn) == IWM_ERANGE &&
+                   d.ptk_pn_lo == 0xfffffff0UL);
+            d.ptk_pn_hi = 0;
+            d.ptk_pn_lo = 0;
+        }
         d.seq = 77;
         assert(iwm_data_ba_start(&d, 0, 50, 64) == IWM_OK &&
                d.reorder[0].active);

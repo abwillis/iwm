@@ -639,6 +639,24 @@ static void lq_eval(struct iwm_sta *sta)
         (sr >= IWM_LQ_SR_NO_DOWN ||
          cur_tpt > 100UL * iwm_rate_kbps(sta->lq[cur + 1U])))
         action = 0;
+    /* d122: down to the measured best of the entries below, when one of
+     * them beats the next lower entry; never below the last entry that can
+     * be a table head (IWM_STA_LQ_RATES - 2). */
+    if (IWM_LQ_MULTI_DOWN && action > 0) {
+        unsigned best = cur + 1U;
+        uint32_t best_tpt = low_ok ? low_tpt : 0UL;
+        for (k = cur + 2U; k <= IWM_STA_LQ_RATES - 2U; ++k) {
+            uint32_t t;
+            if (sta->lq_sr[k] < 0 || !iwm_rate_kbps(sta->lq[k]))
+                continue;
+            t = (uint32_t)sta->lq_sr[k] * iwm_rate_kbps(sta->lq[k]);
+            if (t > best_tpt) {
+                best_tpt = t;
+                best = k;
+            }
+        }
+        action = (int)(best - cur);
+    }
     if (action)
         sta->lq_pending = (int8_t)action;
     else
@@ -667,6 +685,52 @@ static void lq_account(struct iwm_sta *sta, uint32_t r, unsigned att,
         lq_eval(sta);
     else
         (void)lq_close(sta, k);
+}
+
+/* d122: one non-aggregated TX response.  Linux fw/api/tx.h: "initial_rate:
+ * for non-agg: rate of the successful Tx"; iwl_mvm_rs_tx_status() then
+ * walks its LQ table from entry 0 for failure_frame + 1 attempts, each a
+ * failure except the last (success if acknowledged).  d100-d121 charged one
+ * attempt to the entry of the reported rate and called it a success only
+ * with no retry, so a frame that failed at the head and got through further
+ * down was a failure at the entry that carried it, and the head never saw
+ * the failure (slow.log/naslow.log: every VHT entry at 2-3 %, the table
+ * walked to OFDM 24M with the AP at -30 dBm).  Here the walk is done when
+ * the reported rate is lq[head + r]; when it is the head's rate with r > 0
+ * (the other possible reading) only the head is charged with one failed
+ * attempt; anything else is not counted.  The counters show which reading
+ * this firmware uses. */
+static void lq_single(struct iwm_sta *sta, uint32_t rate, unsigned r, int ok)
+{
+    unsigned s = sta->lq_start, i, k;
+    if (!sta->lq_valid || !sta->lq_use)
+        return;
+    if (r > 15U)
+        r = 15U;                                 /* as Linux: at most 15 */
+    sta->lq_sf_retries += r;
+    k = s + r;
+    if (k > IWM_STA_LQ_RATES - 1U)
+        k = IWM_STA_LQ_RATES - 1U;               /* the table repeats it */
+    if (r == 0U && rate == sta->lq[s]) {
+        ++sta->lq_sf_clean;
+        lq_account(sta, rate, 1U, ok ? 1U : 0U);
+    } else if (r > 0U && rate == sta->lq[k]) {
+        ++sta->lq_sf_final;
+        /* last attempt first, so the entries below the head close their
+         * windows before the head's decision reads them */
+        for (i = r + 1U; i-- > 0U;) {
+            unsigned e = s + i;
+            if (e > IWM_STA_LQ_RATES - 1U)
+                e = IWM_STA_LQ_RATES - 1U;
+            lq_account(sta, sta->lq[e], 1U, (i == r && ok) ? 1U : 0U);
+        }
+    } else if (r > 0U && rate == sta->lq[s]) {
+        ++sta->lq_sf_initial;
+        lq_account(sta, rate, 1U, 0U);
+    } else {
+        ++sta->lq_sf_other;
+        ++sta->lq_attr_miss;
+    }
 }
 
 /* d98: BA notification, old TX API (struct iwl_mvm_ba_notif, 28 bytes):
@@ -825,9 +889,8 @@ void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
      * retries.  Each table entry is tried once, so the initial rate had one
      * attempt, and it succeeded only with no retry (d100). */
     sta->lq_last_rate = iwm_get_le32(payload + 4);
-    lq_account(sta, sta->lq_last_rate, 1U,
-               (payload[3] == 0 &&
-                (iwm_get_le16(payload + 36) & 0xffU) == 1U) ? 1U : 0U);
+    lq_single(sta, sta->lq_last_rate, payload[3],
+              (iwm_get_le16(payload + 36) & 0xffU) == 1U);
 }
 
 int iwm_sta_rx_ba_start(struct iwm_sta *sta, uint8_t tid, uint16_t ssn,
@@ -980,6 +1043,12 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     sta->lq_decisions = 0;
     sta->lq_hold = 0;
     sta->lq_attr_miss = 0;
+    sta->lq_sf_final = 0;                        /* d122 */
+    sta->lq_sf_initial = 0;
+    sta->lq_sf_clean = 0;
+    sta->lq_sf_other = 0;
+    sta->lq_sf_retries = 0;
+    sta->lq_jump = 0;
     sta->ba_notifs = 0;
     sta->ba_mpdus = 0;
     sta->ba_acked = 0;
@@ -1101,6 +1170,7 @@ int iwm_sta_set_lq_rate(struct iwm_sta *sta, uint32_t rate_base)
 int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
 {
     const struct iwm_sta_seq_cmd *c = 0;
+    uint8_t old;
     int8_t step;
     uint16_t seq = 0;
     unsigned i;
@@ -1130,8 +1200,14 @@ int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
         return IWM_ENOTSUP;
     step = sta->lq_pending;
     sta->lq_pending = 0;
+    old = sta->lq_start;
     if (step > 0 && sta->lq_start < IWM_STA_LQ_RATES - 2U) {
-        ++sta->lq_start;
+        /* d122: a multi-step decision moves by more than one entry */
+        unsigned to = (unsigned)sta->lq_start + (unsigned)step;
+        if (to > IWM_STA_LQ_RATES - 2U)
+            to = IWM_STA_LQ_RATES - 2U;
+        sta->lq_jump += to - sta->lq_start - 1U;
+        sta->lq_start = (uint8_t)to;
         ++sta->lq_down;
     } else if (step < 0 && sta->lq_start) {
         --sta->lq_start;
@@ -1149,10 +1225,7 @@ int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
         sta->lq_wait = 1;
         ++sta->lq_updates;
     } else {
-        if (step > 0)
-            --sta->lq_start;
-        else
-            ++sta->lq_start;
+        sta->lq_start = old;                     /* d122: any step size */
     }
     return rc;
 }
@@ -1397,6 +1470,8 @@ int iwm_sta_key_build(const struct iwm_sta_key *k, int remove, uint8_t *out)
         flags |= (uint16_t)(IWM_STA_KEY_FLG_CCM |
                             ((uint16_t)(k->keyid & 3U) <<
                              IWM_STA_KEY_FLG_KEYID_POS));
+        if (k->mfp)
+            flags |= IWM_STA_KEY_FLG_MFP;            /* d120 */
         memcpy(out + 4, k->key, 16);
     }
     out[0] = IWM_STA_KEY_STA_ID;

@@ -893,6 +893,71 @@ int main(void)
         sta.lq_pending = 0;
         memset(sta.lq_att, 0, sizeof(sta.lq_att));
         memset(sta.lq_succ, 0, sizeof(sta.lq_succ));
+
+        /* d122: single frames in the Linux reading (reported rate = the
+         * entry that carried the acknowledged attempt).  Head 0; every
+         * frame fails at entries 0-5 and gets through at entry 6 (NSS1
+         * MCS 8, r = 6).  The walk charges 0-5 with a failure and 6 with
+         * a success; d121 charged entry 6 with a failure only. */
+        memset(sta.lq_sr, 0xff, sizeof(sta.lq_sr));
+        memset(sta.lq_age, 0, sizeof(sta.lq_age));
+        memset(tr, 0, sizeof(tr));
+        tr[0] = 1;
+        tr[3] = 6;
+        put32(tr + 4, sta.lq[6]);
+        put16(tr + 36, 0x0201);
+        before = sta.lq_sf_final;
+        for (k = 0; k + 1U < IWM_LQ_WINDOW; ++k)
+            iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(k & 0x3fU), tr,
+                          sizeof(tr));
+        assert(sta.lq_sf_final == before + IWM_LQ_WINDOW - 1U);
+        assert(sta.lq_att[0] == IWM_LQ_WINDOW - 1U && sta.lq_succ[0] == 0 &&
+               sta.lq_att[5] == IWM_LQ_WINDOW - 1U && sta.lq_succ[5] == 0 &&
+               sta.lq_att[6] == IWM_LQ_WINDOW - 1U &&
+               sta.lq_succ[6] == IWM_LQ_WINDOW - 1U && sta.lq_att[7] == 0);
+        /* the 128th frame closes every window: entry 0 at 0 % (forced
+         * down); entries 1-5 at 0 %, entry 6 at 100 % -> straight to 6 */
+        iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(1), tr, sizeof(tr));
+        assert(sta.lq_sr[0] == 0 && sta.lq_sr[5] == 0 &&
+               sta.lq_sr[6] == 100 && sta.lq_pending == 6);
+        before = sta.lq_jump;
+        assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK && sta.lq_start == 6 &&
+               sta.lq_jump == before + 5U &&
+               get32(hw.last_lq + IWM_STA_LQ_RATE_OFF) == sta.lq[6]);
+        lq_ack(&sta);
+        /* head 6 now: a clean frame there counts as a success at 6 */
+        tr[3] = 0;
+        before = sta.lq_sf_clean;
+        iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(2), tr, sizeof(tr));
+        assert(sta.lq_sf_clean == before + 1U && sta.lq_att[6] == 1 &&
+               sta.lq_succ[6] == 1);
+        /* the head's rate with retries: the other reading, one failure at
+         * the head only */
+        tr[3] = 2;
+        before = sta.lq_sf_initial;
+        iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(3), tr, sizeof(tr));
+        assert(sta.lq_sf_initial == before + 1U && sta.lq_att[6] == 2 &&
+               sta.lq_succ[6] == 1 && sta.lq_att[7] == 0 && sta.lq_att[8] == 0);
+        /* a straggler from the old table (head 0's rate, no retry) */
+        tr[3] = 0;
+        put32(tr + 4, sta.lq[0]);
+        before = sta.lq_sf_other;
+        iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(4), tr, sizeof(tr));
+        assert(sta.lq_sf_other == before + 1U && sta.lq_att[0] == 0);
+        /* the walk past the end of the table stays on the last entry */
+        sta.lq_start = 14;
+        memset(sta.lq_att, 0, sizeof(sta.lq_att));
+        memset(sta.lq_succ, 0, sizeof(sta.lq_succ));
+        tr[3] = 3;
+        put32(tr + 4, sta.lq[15]);
+        iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(5), tr, sizeof(tr));
+        assert(sta.lq_att[14] == 1 && sta.lq_succ[14] == 0 &&
+               sta.lq_att[15] == 3 && sta.lq_succ[15] == 1);
+        sta.lq_start = 0;
+        sta.lq_pending = 0;
+        memset(sta.lq_att, 0, sizeof(sta.lq_att));
+        memset(sta.lq_succ, 0, sizeof(sta.lq_succ));
+        memset(sta.lq_sr, 0xff, sizeof(sta.lq_sr));
     }
 #endif
 
@@ -1097,6 +1162,20 @@ int main(void)
         assert(iwm_sta_set_key(&sta, &key, 1, &status) == IWM_OK &&
                (get16(hw.last_key + 2) & IWM_STA_KEY_FLG_NOT_VALID) &&
                get32(hw.last_key + 4) == 0);
+        /* d120: management frame protection: STA_KEY_MFP on the added key
+         * (pairwise 0x800a, group id 1 0xc10a); never on a removal. */
+        assert(!(get16(hw.last_key + 2) & IWM_STA_KEY_FLG_MFP));
+        key.mfp = 1;
+        key.pairwise = 1;
+        key.keyid = 0;
+        assert(iwm_sta_set_key(&sta, &key, 0, &status) == IWM_OK &&
+               get16(hw.last_key + 2) == 0x800aU);
+        key.pairwise = 0;
+        key.keyid = 1;
+        assert(iwm_sta_set_key(&sta, &key, 0, &status) == IWM_OK &&
+               get16(hw.last_key + 2) == 0xc10aU);
+        assert(iwm_sta_set_key(&sta, &key, 1, &status) == IWM_OK &&
+               !(get16(hw.last_key + 2) & IWM_STA_KEY_FLG_MFP));
     }
 
     /* Disconnect: full sequence minus the two skipped RX-queue syncs (0x502);
