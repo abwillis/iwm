@@ -10,9 +10,10 @@ CORE = core/iwm_devices.c core/iwm_crc32.c core/iwm_fw_stream.c \
        core/iwm_crypto.c core/iwm_supp.c core/iwm_ecc.c core/iwm_sae.c
 OS2HOST = os2/iwm_os2_ioctl.c os2/iwm_os2_adapter.c
 TESTS = test_core test_fw_fixes test_fw_image test_transport test_oid \
-         test_os2_adapter test_bar test_fw_loader test_rx test_tx test_init_fw test_rt_fw test_scan test_assoc test_sta test_data test_supp test_sae test_assoc_sae
+         test_os2_adapter test_bar test_fw_loader test_rx test_tx test_init_fw test_rt_fw test_scan test_assoc test_sta test_data test_supp test_sae test_assoc_sae \
+         test_lq_knobs
 
-.PHONY: all test clean
+.PHONY: all test clean test-lq-knobs
 all: $(TESTS:%=build/%)
 
 build/%: tests/%.c $(CORE) $(OS2HOST)
@@ -22,7 +23,14 @@ build/%: tests/%.c $(CORE) $(OS2HOST)
 test: all
 > @for t in $(TESTS); do ./build/$$t || exit 1; done
 
+# d124: the rate-table experiment switches, one build each
+LQ_KNOBS = -DIWM_LQ_SISO_ANT=1 -DIWM_LQ_SISO_ANT=2 -DIWM_LQ_MAX_WIDTH=2 \
+           -DIWM_LQ_MAX_WIDTH=1 -DIWM_LQ_LDPC=0 -DIWM_LQ_MIMO_MAX=0
+test-lq-knobs:
+> @mkdir -p build
+> @for d in $(LQ_KNOBS); do \
+> $(CC) $(CPPFLAGS) $(CFLAGS) $$d -o build/test_lq_knobs_v $(CORE) $(OS2HOST) tests/test_lq_knobs.c && \
+> ./build/test_lq_knobs_v || exit 1; done
+
 clean:
 > rm -rf build
-
-

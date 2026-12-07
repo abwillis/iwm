@@ -953,6 +953,45 @@ int main(void)
         iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(5), tr, sizeof(tr));
         assert(sta.lq_att[14] == 1 && sta.lq_succ[14] == 0 &&
                sta.lq_att[15] == 3 && sta.lq_succ[15] == 1);
+        /* d123: on a VHT link the head stops at entry 13 (NSS1 MCS 1);
+         * entry 14 (OFDM 24M) is never the head, and no LQ is sent */
+        {
+            uint8_t vht = sta.lq_vht, ht = sta.lq_ht;
+            unsigned cmds;
+            sta.lq_vht = 1;
+            sta.lq_start = 13;
+            sta.lq_pending = 1;
+            before = sta.lq_floor;
+            cmds = hw.cmds;
+#if !IWM_LQ_LEGACY_HEAD
+            assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+                   sta.lq_start == 13 && sta.lq_floor == before + 1U &&
+                   hw.cmds == cmds && !sta.lq_pending);
+            /* a multi-step decision from 10 is cut at 13 */
+            sta.lq_start = 10;
+            sta.lq_pending = 5;
+            assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+                   sta.lq_start == 13 &&
+                   get32(hw.last_lq + IWM_STA_LQ_RATE_OFF) == sta.lq[13]);
+            lq_ack(&sta);
+#else
+            /* d124 default: the head may take the legacy entry 14 */
+            assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+                   sta.lq_start == 14 && sta.lq_floor == before &&
+                   hw.cmds == cmds + 1U);
+            lq_ack(&sta);
+            sta.lq_start = 13;
+#endif
+            /* a legacy-only link still uses the legacy entries as head */
+            sta.lq_vht = 0;
+            sta.lq_ht = 0;
+            sta.lq_pending = 1;
+            assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+                   sta.lq_start == 14);
+            lq_ack(&sta);
+            sta.lq_vht = vht;
+            sta.lq_ht = ht;
+        }
         sta.lq_start = 0;
         sta.lq_pending = 0;
         memset(sta.lq_att, 0, sizeof(sta.lq_att));

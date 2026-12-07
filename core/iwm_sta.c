@@ -1049,6 +1049,7 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     sta->lq_sf_other = 0;
     sta->lq_sf_retries = 0;
     sta->lq_jump = 0;
+    sta->lq_floor = 0;                           /* d123 */
     sta->ba_notifs = 0;
     sta->ba_mpdus = 0;
     sta->ba_acked = 0;
@@ -1167,6 +1168,18 @@ int iwm_sta_set_lq_rate(struct iwm_sta *sta, uint32_t rate_base)
  * masked; under bulk receive that is seconds, and it was the only firmware
  * command left in the steady-state data path.  The response is matched in
  * iwm_sta_notif(), which advances the command queue. */
+/* d123: the lowest entry the table head may take (see IWM_LQ_LEGACY_HEAD):
+ * the last HT/VHT entry on an HT/VHT link, else IWM_STA_LQ_RATES - 2. */
+static unsigned lq_head_max(const struct iwm_sta *sta)
+{
+    unsigned k = IWM_STA_LQ_RATES - 2U;
+    if (IWM_LQ_LEGACY_HEAD || !(sta->lq_ht || sta->lq_vht))
+        return k;
+    while (k > 0U && !(sta->lq[k] & (IWM_RATE_HT | IWM_RATE_VHT)))
+        --k;
+    return k;
+}
+
 int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
 {
     const struct iwm_sta_seq_cmd *c = 0;
@@ -1201,11 +1214,11 @@ int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
     step = sta->lq_pending;
     sta->lq_pending = 0;
     old = sta->lq_start;
-    if (step > 0 && sta->lq_start < IWM_STA_LQ_RATES - 2U) {
+    if (step > 0 && sta->lq_start < lq_head_max(sta)) {
         /* d122: a multi-step decision moves by more than one entry */
         unsigned to = (unsigned)sta->lq_start + (unsigned)step;
-        if (to > IWM_STA_LQ_RATES - 2U)
-            to = IWM_STA_LQ_RATES - 2U;
+        if (to > lq_head_max(sta))
+            to = lq_head_max(sta);
         sta->lq_jump += to - sta->lq_start - 1U;
         sta->lq_start = (uint8_t)to;
         ++sta->lq_down;
@@ -1213,6 +1226,8 @@ int iwm_sta_rate_adapt_poll(struct iwm_sta *sta)
         --sta->lq_start;
         ++sta->lq_up;
     } else {
+        if (step > 0)
+            ++sta->lq_floor;                     /* d123 */
         return IWM_OK;
     }
     rc = iwm_sta_build(sta, c, g_sta_cmd);
@@ -1345,17 +1360,19 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
     sta->lq_agg_rate = 0;
     if (have_vht && ht_allowed && vht_streams &&
         sta->channel_width >= IWM_STA_PHY_WIDTH_40) {
-        uint32_t ext = IWM_RATE_VHT | IWM_RATE_LINUX_B30 |
-                       IWM_RATE_ANT_AB |
-                       (sta->channel_width == IWM_STA_PHY_WIDTH_160 ?
-                        IWM_RATE_WIDTH_160 :
-                        sta->channel_width == IWM_STA_PHY_WIDTH_80 ?
-                        IWM_RATE_WIDTH_80 : IWM_RATE_WIDTH_40) |
-                       ((htcap & 1U) ? IWM_RATE_LDPC : 0UL);
+        /* d124: rate bandwidth, capped by IWM_LQ_MAX_WIDTH */
+        unsigned bw = sta->channel_width == IWM_STA_PHY_WIDTH_160 ? 3U :
+                      sta->channel_width == IWM_STA_PHY_WIDTH_80 ? 2U : 1U;
+        uint32_t ext;
         unsigned stbc = (htcap >> 8) & 3U;
+        if (bw > (unsigned)IWM_LQ_MAX_WIDTH && IWM_LQ_MAX_WIDTH >= 1)
+            bw = (unsigned)IWM_LQ_MAX_WIDTH;
+        ext = IWM_RATE_VHT | IWM_RATE_LINUX_B30 | IWM_RATE_ANT_AB |
+              (bw == 3U ? IWM_RATE_WIDTH_160 :
+               bw == 2U ? IWM_RATE_WIDTH_80 : IWM_RATE_WIDTH_40) |
+              ((IWM_LQ_LDPC && (htcap & 1U)) ? IWM_RATE_LDPC : 0UL);
         if (IWM_VHT_SGI &&
-            ((sta->channel_width == IWM_STA_PHY_WIDTH_80 && (vcap & 0x20UL)) ||
-             (sta->channel_width == IWM_STA_PHY_WIDTH_160 && (vcap & 0x40UL))))
+            ((bw == 2U && (vcap & 0x20UL)) || (bw == 3U && (vcap & 0x40UL))))
             ext |= IWM_RATE_SGI;
         hi = vht_hi > 9U ? 9U : vht_hi;
         sta->lq_vht = 1;
@@ -1365,7 +1382,7 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
          * one-stream top MCS (2 x bits > bits of hi), then one stream with
          * room left for the two legacy rates below. */
         if (vht_streams > 1U) {
-            for (i = hi; k < IWM_LQ_MIMO_MAX &&
+            for (i = hi; k + 1U <= IWM_LQ_MIMO_MAX &&   /* d124: 0 builds */
                          2U * g_mcs_b6[i] > g_mcs_b6[hi]; --i) {
                 sta->lq[k++] = ext | IWM_RATE_VHT_NSS2 | i;
                 ++sta->lq_mimo;
@@ -1375,7 +1392,11 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
         }
         for (i = hi; k < IWM_STA_LQ_RATES - 2U; --i) {
             uint32_t siso = (ext & ~(IWM_RATE_VHT_NSS2 | IWM_RATE_STBC));
-            if (stbc)
+            if (IWM_LQ_SISO_ANT == 1)                /* d124 */
+                siso = (siso & ~IWM_RATE_ANT_AB) | IWM_RATE_ANT_A;
+            else if (IWM_LQ_SISO_ANT == 2)
+                siso = (siso & ~IWM_RATE_ANT_AB) | IWM_RATE_ANT_B;
+            else if (stbc)
                 siso |= IWM_RATE_STBC;
             sta->lq[k++] = siso | i;
             if (i == 0U)

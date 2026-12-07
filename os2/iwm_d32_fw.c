@@ -19,6 +19,19 @@
 #include "iwm_os2.h"
 #include "iwm_d32.h"
 
+/* d120/d122 (moved here in d124) */
+#ifndef IWM_PMF_KEY_FLAG
+#define IWM_PMF_KEY_FLAG 1      /* STA_KEY_MFP on the keys of an MFP link */
+#endif
+/* d122: on by default.  naslow.log: the AP accepted the encrypted ADDBA
+ * response (pmf tx ok 1, reorder queued 3840245), so encrypted block-ack
+ * action frames work; without a transmit agreement every data frame of an
+ * SAE link went out alone (txba req 0, ba-notif 0, 802396 single TX
+ * responses).  -dIWM_PMF_TXBA=0 restores the d115-d121 behaviour. */
+#ifndef IWM_PMF_TXBA
+#define IWM_PMF_TXBA 1          /* 1: also request transmit BA under MFP */
+#endif
+
 /* Linux cfg/9000.c mac_addr_from_csr. */
 #define IWM_9000_MAC_CSR_BASE 0x380UL
 
@@ -460,6 +473,14 @@ int iwm_d32_fw_attach(void)
             return IWM_ENOMEM;
         }
         memset(g_big, 0, sizeof(struct iwm_fwbig));
+        /* d124: this file's build time and the rate-table switches, so a
+         * log shows which build ran (bup.log: the d123 floor and "lq live"
+         * lines were absent; the only build stamp was iwm_d32_ndis.c's) */
+        dprintf(0, "iwm: fw build d124 (%s %s) lq legacy-head %d siso-ant %d max-width %d ldpc %d mimo-max %u multi-down %d pmf-txba %d\n",
+                __DATE__, __TIME__, (int)IWM_LQ_LEGACY_HEAD,
+                (int)IWM_LQ_SISO_ANT, (int)IWM_LQ_MAX_WIDTH, (int)IWM_LQ_LDPC,
+                (unsigned)IWM_LQ_MIMO_MAX, (int)IWM_LQ_MULTI_DOWN,
+                (int)IWM_PMF_TXBA);
         dprintf(0, "iwm: state block %lu bytes at %08lx\n",
                 (ULONG)sizeof(struct iwm_fwbig), (ULONG)g_big);
     }
@@ -1429,17 +1450,8 @@ static void ba_dump(const char *why)
  * Everything here runs as the RX drain owner (as_mgmt_rx(), os2_notif(),
  * iwpa_service(), txba_maybe_start()), except pmf_reset() and pmf_log(),
  * which run at task time after the association is down. */
-#ifndef IWM_PMF_KEY_FLAG
-#define IWM_PMF_KEY_FLAG 1      /* STA_KEY_MFP on the keys of an MFP link */
-#endif
-/* d122: on by default.  naslow.log: the AP accepted the encrypted ADDBA
- * response (pmf tx ok 1, reorder queued 3840245), so encrypted block-ack
- * action frames work; without a transmit agreement every data frame of an
- * SAE link went out alone (txba req 0, ba-notif 0, 802396 single TX
- * responses).  -dIWM_PMF_TXBA=0 restores the d115-d121 behaviour. */
-#ifndef IWM_PMF_TXBA
-#define IWM_PMF_TXBA 1          /* 1: also request transmit BA under MFP */
-#endif
+/* d124: IWM_PMF_KEY_FLAG and IWM_PMF_TXBA are defined near the top of
+ * this file (the build-stamp line uses them). */
 #define IWM_PMF_PN_BLOCK 4096UL /* management PNs per pairwise key */
 #define IWM_PMF_LOG 8U
 static uint8_t g_pmf_assoc;     /* this association uses MFP (SAE) */
@@ -1905,11 +1917,56 @@ int iwm_d32_data_tx(const void *eth, unsigned short len)
  * isr_drain() only, after the RX drain and the transmit kick, so no NDIS
  * transmit lock is held and no indication is in progress.  d105: the LQ
  * command is asynchronous now, so nothing here waits for the firmware. */
+/* d123: the rate-adaptation and transmit-aggregation counters while the
+ * association runs.  down.log and sup.log ended before the disconnect, so
+ * the d122 summary lines (lq single, ba agg, txba) never appeared.  Printed
+ * from rate_adapt_service(), the context the "lq adapt" lines come from,
+ * after 32 and 128 rate decisions and then every 1024th. */
+static ULONG g_lq_live_next = 32UL;
+static ULONG g_lq_live_seen;
+
+static void lq_live_log(void)
+{
+    dprintf(0,
+        "iwm: lq live dec %lu start %u upd %lu down %lu up %lu hold %lu miss %lu floor %lu | single final %lu initial %lu clean %lu other %lu retries %lu | last %08lx agg %08lx\n",
+        (ULONG)g_sta.lq_decisions, (unsigned)g_sta.lq_start,
+        (ULONG)g_sta.lq_updates, (ULONG)g_sta.lq_down, (ULONG)g_sta.lq_up,
+        (ULONG)g_sta.lq_hold, (ULONG)g_sta.lq_attr_miss,
+        (ULONG)g_sta.lq_floor, (ULONG)g_sta.lq_sf_final,
+        (ULONG)g_sta.lq_sf_initial, (ULONG)g_sta.lq_sf_clean,
+        (ULONG)g_sta.lq_sf_other, (ULONG)g_sta.lq_sf_retries,
+        (ULONG)g_sta.lq_last_rate, (ULONG)g_sta.lq_agg_rate);
+    dprintf(0,
+        "iwm: lq live sr %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+        (int)g_sta.lq_sr[0], (int)g_sta.lq_sr[1], (int)g_sta.lq_sr[2],
+        (int)g_sta.lq_sr[3], (int)g_sta.lq_sr[4], (int)g_sta.lq_sr[5],
+        (int)g_sta.lq_sr[6], (int)g_sta.lq_sr[7], (int)g_sta.lq_sr[8],
+        (int)g_sta.lq_sr[9], (int)g_sta.lq_sr[10], (int)g_sta.lq_sr[11],
+        (int)g_sta.lq_sr[12], (int)g_sta.lq_sr[13], (int)g_sta.lq_sr[14],
+        (int)g_sta.lq_sr[15]);
+    dprintf(0,
+        "iwm: lq live txba req %lu ok %lu reject %lu active %u fwstatus %08lx | ba notifs %lu mpdus %lu acked %lu all-lost %lu partial %lu | dq resp %lu ok %lu tx ok %lu\n",
+        g_txba_req, g_txba_ok, g_txba_reject, (unsigned)g_sta.tx_ba_active,
+        (ULONG)g_sta.tx_ba_status, (ULONG)g_sta.ba_notifs,
+        (ULONG)g_sta.ba_mpdus, (ULONG)g_sta.ba_acked,
+        (ULONG)g_sta.ba_all_lost, (ULONG)g_sta.ba_partial, g_dq_resp,
+        g_dq_ok, (ULONG)g_data.tx_ok);
+}
+
 static void rate_adapt_service(void)
 {
     ULONG lq_updates;
     int rc;
 
+    if (g_sta.lq_decisions < g_lq_live_seen)
+        g_lq_live_next = 32UL;          /* d123: counters restarted */
+    g_lq_live_seen = g_sta.lq_decisions;
+    if (sta_is_up() && g_sta.lq_decisions >= g_lq_live_next) {
+        lq_live_log();
+        g_lq_live_next = g_lq_live_next < 128UL ? 128UL :
+                         g_lq_live_next < 1024UL ? 1024UL :
+                         g_lq_live_next + 1024UL;
+    }
     if (!g_sta.lq_pending || !sta_is_up())
         return;
     lq_updates = g_sta.lq_updates;

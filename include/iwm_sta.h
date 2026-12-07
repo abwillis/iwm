@@ -248,6 +248,7 @@ struct iwm_sta {
     uint32_t lq_sf_other;
     uint32_t lq_sf_retries;
     uint32_t lq_jump;
+    uint32_t lq_floor;        /* d123: steps refused at the legacy floor */
     uint32_t ba_notifs;
     uint32_t ba_mpdus;
     uint32_t ba_acked;
@@ -402,6 +403,40 @@ uint32_t iwm_sta_rate_from_ies(const uint8_t *ies, unsigned n);
  * entry a frame passed through); 0 = one entry per decision (d100-d121). */
 #ifndef IWM_LQ_MULTI_DOWN
 #define IWM_LQ_MULTI_DOWN      1
+#endif
+/* d123: 0 = on an HT/VHT link the table head never moves onto a legacy
+ * (OFDM/CCK) entry.  An A-MPDU needs an HT or VHT rate: with a legacy head
+ * every data frame goes out alone (down.log/sup.log: the head walked to
+ * entry 14, OFDM 24 Mbit/s, right after the transmit block-ack agreement
+ * was made).  The legacy entries stay in the table as the firmware's
+ * per-frame fallback.  1 = d100-d122 behaviour. */
+/* d124: back to 1 by default.  bup.log: every VHT entry failed on the
+ * first attempt (entry 13, NSS1 MCS1, 7 %; aggregates 1629 of 1659 with an
+ * empty block-ack bitmap) while OFDM 24M got 93 %.  With the head held on a
+ * VHT entry each frame pays a failed VHT attempt before the fallback.
+ * Build with -dIWM_LQ_LEGACY_HEAD=0 once VHT transmission works. */
+#ifndef IWM_LQ_LEGACY_HEAD
+#define IWM_LQ_LEGACY_HEAD     1
+#endif
+/* d124: experiment switches for the VHT part of the rate table, to find
+ * which property of the VHT transmission the AP cannot receive.  Linux
+ * (mvm/rs.c ucode_rate_from_rs_rate()) uses what d123 uses by default.
+ * IWM_LQ_SISO_ANT: one-stream entries 0 = both antennas with STBC when the
+ *   AP takes STBC (d100-d123), 1 = antenna A only, no STBC, 2 = antenna B
+ *   only, no STBC.
+ * IWM_LQ_MAX_WIDTH: rate bandwidth cap, 3 = 160 MHz (PHY width), 2 = 80,
+ *   1 = 40.  The PHY context is unchanged (a narrower PPDU on the primary
+ *   channel, as Linux sends when it lowers the bandwidth).
+ * IWM_LQ_LDPC: 0 = BCC coding instead of LDPC.
+ * IWM_LQ_MIMO_MAX (above): 0 = no two-stream entries. */
+#ifndef IWM_LQ_SISO_ANT
+#define IWM_LQ_SISO_ANT        0
+#endif
+#ifndef IWM_LQ_MAX_WIDTH
+#define IWM_LQ_MAX_WIDTH       3
+#endif
+#ifndef IWM_LQ_LDPC
+#define IWM_LQ_LDPC            1
 #endif
 #ifndef IWM_LQ_MIMO_MAX
 #define IWM_LQ_MIMO_MAX        5U
