@@ -1,5 +1,11 @@
 # Changes
 
+## 0.16
+
+- `/RADIO off` and `/RADIO on`: the radio switch of the IWM driver (d127 or later, private OID `0xFFFFFF23`). Off ends the association, waits for confirmed link-down and, with `/INT lanN /SD`, cleans up the interface without restarting DHCP; while off the driver starts no scan and no association. On runs alone or in front of a connect or `/SCAN`.
+- Without `/RADIO on`, `/SCAN` and connect are refused with a clear message while the driver reports the radio off. A driver without the OID is reported (exit code 2) when `/RADIO` is given and is otherwise unaffected.
+- Simulator: `SSIDCONNECT_SIM_RADIOOFF=1` (radio starts off), `SSIDCONNECT_SIM_NORADIO=1` (driver without the OID).
+
 ## 0.15
 
 - `/IWPA /SAE password`: WPA3-Personal (SAE, group 19, CCMP, management frame protection) handled by the IWM driver itself (driver d115 or later); `/WPA` may be omitted or `wpa3`. The password goes to the driver with private OID `0xFFFFFF22` because the SAE password element depends on both MAC addresses (unlike the WPA2 PMK, which is derived here). `/IWPA /PSK` is unchanged.

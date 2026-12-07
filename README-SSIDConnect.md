@@ -205,6 +205,52 @@ accepted alone. The SSID mismatch safeguard remains in force, so no
 disassociation or interface cleanup occurs unless the current SSID exactly
 matches `/SSID`.
 
+## Radio switch (`/RADIO`, 0.16)
+
+Switch the adapter's radio off or on (IWM driver d127 or later):
+
+```text
+ssidconnect.exe /RADIO off
+ssidconnect.exe /RADIO off /INT lan1 /SD
+ssidconnect.exe /RADIO on
+ssidconnect.exe /RADIO on /SSID "SecureNet" /INT lan1 /IWPA /PSK "passphrase"
+```
+
+`/RADIO off` sets the driver's private OID `0xFFFFFF23` to 0, which ends any
+association exactly as `OID_802_11_DISASSOCIATE` does, then waits for link
+status, media status and the current SSID to confirm link-down. No SSID check
+is made: the switch applies to whatever the adapter is doing. `/INT lanN /SD`
+(always together) then stops the DHCP client and deletes the interface as
+`/DISC /SD` does; DHCP is not restarted.
+
+While the radio is off the driver starts no firmware scan and no association,
+so nothing is transmitted:
+
+- `OID_802_11_SSID` SET with a name is refused with
+  `NDIS_STATUS_ADAPTER_NOT_READY` (the empty "leave" SSID is still accepted).
+- `OID_802_11_BSSID_LIST_SCAN` succeeds and the scan list is empty.
+- `SSIDCONNECT` without `/RADIO on` refuses `/SCAN` and connect with
+  "the radio is disabled; add /RADIO on" (exit code 3). `/DISC` still works.
+
+The firmware stays loaded and the receiver is not powered down; this is a
+transmit/association switch, not an RF power-off. The radio is on whenever the
+driver loads.
+
+`/RADIO on` sets the OID to 1. Alone it only enables the radio; followed by a
+connect (any connect form) or `/SCAN`, the radio is enabled first and the
+operation then runs as usual. `/RADIO on` cannot be combined with `/DISC`;
+`/RADIO off` cannot be combined with `/SSID`, `/SCAN`, `/DISC`, `/DHCP`,
+`/NOSCAN`, `/BSSID` or WPA options. `/DEV`, `/TIMEOUT`, `/POLL` and `/QUIET`
+remain available. A driver without the OID (IWM before d127, other GenMAC
+drivers) is reported and exit code 2 is returned; nothing is sent.
+
+XWLAN and `WPA_SUPPLICANT.EXE` do not know this OID. GenMAC has no radio OID:
+XWLAN's own "Enable radio" (genmac.dim `DimEnableRadio`) only disassociates and
+stops the supplicant, and re-enabling reissues the connection, which the
+driver refuses while `/RADIO off` is in force. Stop a running
+`WPA_SUPPLICANT.EXE` before `/RADIO off`; otherwise its association attempts
+are refused and logged until it is stopped or the radio is switched on.
+
 ## Scan mode
 
 Request a driver scan and display the resulting SSIDs:
@@ -319,9 +365,12 @@ ssidconnect.exe /SSID "name" /INT lanN /WPACONF file
 ssidconnect.exe /SSID "name" /DISC [options]
 ssidconnect.exe /SSID "name" /DISC /INT lanN /SD [options]
 ssidconnect.exe /SCAN [/NOSCAN] [options]
+ssidconnect.exe /RADIO off [/INT lanN /SD] [options]
+ssidconnect.exe /RADIO on [connect options]
 
 /SCAN                   List SSIDs; not with /SSID, /INT, /DISC, or /SD
 /DISC                   Disassociate; /INT is allowed only together with /SD
+/RADIO on|off           Radio switch (IWM d127+); off: /INT only with /SD
 /DEV device             Default: \DEV\WRND32$
 /TIMEOUT seconds        1..600; default 30
 /POLL milliseconds      50..5000; default 250
@@ -350,11 +399,11 @@ The driver-reported LAN number is queried. A mismatch with `/INT` produces a war
 
 | Code | Meaning |
 |---:|---|
-| 0 | Scan displayed, association/DHCP completed, disassociation confirmed, or `/DHCP none` |
+| 0 | Scan displayed, association/DHCP completed, disassociation confirmed, radio switched, or `/DHCP none` |
 | 1 | Invalid command line |
-| 2 | Driver open/type failure |
-| 3 | Scan/link request, WPA configuration, or supplicant launch failed; SSID mismatch |
-| 4 | Association or disassociation acknowledgement timed out |
+| 2 | Driver open/type failure; `/RADIO` with a driver that has no radio switch |
+| 3 | Scan/link request, WPA configuration, or supplicant launch failed; SSID mismatch; radio switch not confirmed; radio disabled without `/RADIO on` |
+| 4 | Association, disassociation, or `/RADIO off` link-down acknowledgement timed out |
 | 5 | Link operation succeeded, but DHCP cleanup prerequisites or client launch failed |
 
 ## Host-flow check

@@ -231,6 +231,8 @@ int iwm_genmac_oid_get(struct iwm_adapter *a, struct iwm_oid_request *r)
         return put_scan_list(a, r);
     case OID_802_11_ASSOCIATION_INFORMATION:
         return put_assoc_info(a, r);
+    case OID_IWM_RADIO:                   /* d127 */
+        return put_u32(r, a->radio_off ? IWM_RADIO_OFF : IWM_RADIO_ON);
     default:
         r->ndis_status = IWM_NDIS_STATUS_NOT_SUPPORTED;
         return IWM_ENOTSUP;
@@ -329,6 +331,12 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
                 return IWM_OK;
             }
         }
+        /* d127: radio switched off (OID_IWM_RADIO): no association.  The
+         * "leave" form above is still accepted. */
+        if (a->radio_off) {
+            r->ndis_status = IWM_NDIS_STATUS_ADAPTER_NOT_READY;
+            return IWM_ESTATE;
+        }
         memcpy(a->ssid, ssid->ssid, ssid->length);
         a->ssid_length = (uint8_t)ssid->length;
         /* Policy: a non-empty SSID asks for association once the runtime
@@ -340,6 +348,14 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
         return IWM_OK;
     case OID_802_11_BSSID_LIST_SCAN:
         if (a->firmware.state != IWM_FW_RUNNING) return IWM_ESTATE;
+        /* d127: radio off - what a switched-off radio finds: nothing.  The
+         * request succeeds (XWLAN keeps polling) and the OS layer starts no
+         * firmware scan (run_xwlan_scan). */
+        if (a->radio_off) {
+            iwm_genmac_scan_reset(a);
+            ++a->status_generation;
+            return IWM_OK;
+        }
         /* While associated the OS layer answers from the cache (an off-
          * channel firmware scan would interrupt the data path), so the
          * cache and the ASSOCIATED state are kept. */
@@ -434,6 +450,34 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
     case OID_802_11_REMOVE_KEY:
         ++a->key_oids;
         return key_oid_set(a, r);
+    case OID_IWM_RADIO:                   /* d127 */
+        if (get_u32(r, &value) != IWM_OK ||
+            (value != IWM_RADIO_OFF && value != IWM_RADIO_ON)) {
+            r->ndis_status = IWM_NDIS_STATUS_INVALID_DATA;
+            return IWM_EINVAL;
+        }
+        if (value == IWM_RADIO_OFF) {
+            /* Exactly as OID_802_11_DISASSOCIATE (the path SSIDCONNECT
+             * /DISC uses): the OS layer tears the association down
+             * (assoc_request 2). */
+            if (a->connected || a->assoc_request == 1)
+                a->assoc_request = 2;
+            a->connected = 0;
+            link_values_clear(a);
+            if (a->state == IWM_ADAPTER_ASSOCIATED ||
+                a->state == IWM_ADAPTER_SCANNING)
+                a->state = IWM_ADAPTER_READY;  /* not before the firmware */
+            memset(a->bssid, 0, sizeof(a->bssid));
+            a->ssid_length = 0;
+            iwm_genmac_scan_reset(a);
+        }
+        if (a->radio_off != (value == IWM_RADIO_OFF)) {
+            a->radio_off = (uint8_t)(value == IWM_RADIO_OFF);
+            ++a->status_generation;
+        }
+        r->bytes_done = sizeof(value);
+        r->ndis_status = 0;
+        return IWM_OK;
     default:
         r->ndis_status = IWM_NDIS_STATUS_NOT_SUPPORTED;
         return IWM_ENOTSUP;

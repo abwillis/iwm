@@ -2547,6 +2547,12 @@ static void run_xwlan_scan(void)
         dprintf(0, "iwm: scan request while a scan is running, ignored\n");
         return;
     }
+    if (g_ad.radio_off) {
+        /* d127: OID_IWM_RADIO off - GenMAC emptied the cache; no firmware
+         * scan, nothing transmitted. */
+        iwm_genmac_scan_complete(&g_ad, IWM_OK);
+        return;
+    }
     if (g_ad.connected) {
         /* Associated: answer from the cache; GenMAC kept it and the
          * ASSOCIATED state.  No off-channel firmware scan. */
@@ -4497,6 +4503,10 @@ static void run_associate(void)
         return;
     }
     g_ad.assoc_request = 0;
+    if (g_ad.radio_off) {                /* d127: GenMAC refuses it; be sure */
+        dprintf(0, "iwm: assoc request with the radio off, ignored\n");
+        return;
+    }
     g_phase = PH_ASSOC_START;
     if (g_as.state == IWM_AS_UP) {       /* new SSID while associated */
         iwm_assoc_stop(&g_as);
@@ -5252,6 +5262,11 @@ static void ioctl_body(REQPACKET *prp)
         req.function == GENMAC_WRAPPER_OID_SET &&
         req.parameters[0] == OID_802_11_BSSID_LIST_SCAN)
         run_xwlan_scan();
+    if (cat == GENMAC_CATEGORY && rc == IWM_OK &&
+        req.function == GENMAC_WRAPPER_OID_SET &&
+        req.parameters[0] == OID_IWM_RADIO)
+        dprintf(0, "iwm: radio %s (connected %u)\n",
+                g_ad.radio_off ? "off" : "on", (unsigned)g_ad.connected);
     if (cat == GENMAC_CATEGORY && rc == IWM_OK && g_ad.assoc_request) {
         dprintf(0, "iwm: assoc request %u from oid %08lx\n",
                 (unsigned)g_ad.assoc_request, (ULONG)req.parameters[0]);

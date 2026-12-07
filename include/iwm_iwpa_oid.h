@@ -62,4 +62,20 @@
 #define IWM_IWPA_S_PENDING      0x00000004UL  /* key/TX work queued */
 #define IWM_IWPA_S_LINK_LOST    0x00000008UL  /* d112: the AP ended this association (dword 16) */
 
+/* d127: radio switch, shared by the driver and SSIDCONNECT /RADIO.
+ *   SET OID_IWM_RADIO (4 bytes): 1 enable, 0 disable; anything else is
+ *       NDIS_STATUS_INVALID_DATA.
+ *   GET OID_IWM_RADIO (4 bytes): 1 enabled, 0 disabled.
+ * Disabling ends an association (as OID_802_11_DISASSOCIATE does) and empties
+ * the scan cache.  While disabled the driver starts no firmware scan and no
+ * association: OID_802_11_SSID SET with a name is refused with
+ * NDIS_STATUS_ADAPTER_NOT_READY (a "leave" SSID is still accepted), and
+ * OID_802_11_BSSID_LIST_SCAN succeeds with an empty list.  The firmware stays
+ * loaded and the receiver is not powered down; nothing is transmitted.  The
+ * radio is enabled when the driver loads.  GenMAC has no radio OID (XWLAN's
+ * genmac.dim DimEnableRadio only disassociates), so this one is private. */
+#define OID_IWM_RADIO           0xFFFFFF23UL
+#define IWM_RADIO_OFF           0UL
+#define IWM_RADIO_ON            1UL
+
 #endif

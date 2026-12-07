@@ -105,6 +105,9 @@ struct iwm_adapter {
     /* Recorded by OID_802_11_SSID / BSSID / DISASSOCIATE SET and consumed by
      * the OS layer: 0 none, 1 associate, 2 disassociate. */
     uint8_t assoc_request;
+    /* d127: OID_IWM_RADIO (iwm_iwpa_oid.h); 1 while the radio is switched
+     * off: no association and no firmware scan is started. */
+    uint8_t radio_off;
     uint8_t req_bssid_valid;
     uint8_t req_bssid[6];
     /* OID_802_11_ASSOCIATION_INFORMATION, see iwm_genmac_set_assoc_info() */

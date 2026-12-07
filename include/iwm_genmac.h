@@ -3,6 +3,8 @@
 #define IWM_GENMAC_H
 
 #include "iwm_hw.h"
+/* d127: OID_IWM_RADIO, shared with SSIDCONNECT */
+#include "iwm_iwpa_oid.h"
 
 #define GENMAC_CATEGORY              0x99U
 #define GENMAC_WRAPPER_OID_GET       0x40U

@@ -146,6 +146,87 @@ int main(void)
         a.firmware.state = 0;
     }
 
+    /* d127: OID_IWM_RADIO.  On at load; off ends an association like
+     * OID_802_11_DISASSOCIATE, empties the scan list, refuses a named SSID
+     * (ADAPTER_NOT_READY) and answers a scan request without a scan; a
+     * "leave" SSID is still accepted; on again allows association. */
+    {
+        struct iwm_ndis_ssid sd;
+        struct iwm_oid_request rs;
+        struct iwm_scan_cache rc_cache;
+        struct iwm_scan_result rr;
+        uint16_t saved_state = a.state;
+        value = 99;
+        assert(get_oid_u32(&a, OID_IWM_RADIO, &value) == IWM_OK &&
+               value == IWM_RADIO_ON);
+        assert(set_oid_value(&a, OID_IWM_RADIO, 2, &r) == IWM_EINVAL &&
+               r.ndis_status == IWM_NDIS_STATUS_INVALID_DATA);
+        assert(a.radio_off == 0);
+        memset(&rc_cache, 0, sizeof(rc_cache));
+        iwm_genmac_bind_scan_cache(&a, &rc_cache);
+        memset(&rr, 0, sizeof(rr));
+        memcpy(rr.bssid, "\x02\x01\x02\x03\x04\x05", 6);
+        rr.ssid_length = 2;
+        memcpy(rr.ssid, "ap", 2);
+        assert(iwm_genmac_scan_add(&a, &rr) == IWM_OK && rc_cache.count == 1);
+        a.firmware.state = IWM_FW_RUNNING;
+        iwm_genmac_link_up(&a, rr.bssid, -40);
+        a.assoc_request = 0;
+        assert(a.connected && a.state == IWM_ADAPTER_ASSOCIATED);
+        value = a.status_generation;
+        assert(set_oid_value(&a, OID_IWM_RADIO, IWM_RADIO_OFF, &r) == IWM_OK &&
+               r.bytes_done == 4);
+        assert(a.radio_off == 1 && a.assoc_request == 2 && !a.connected &&
+               a.state == IWM_ADAPTER_READY && rc_cache.count == 0 &&
+               a.rssi_dbm == -200 && a.status_generation != value);
+        a.assoc_request = 0;
+        assert(get_oid_u32(&a, OID_IWM_RADIO, &value) == IWM_OK &&
+               value == IWM_RADIO_OFF);
+        memset(&sd, 0, sizeof(sd));
+        sd.length = 2;
+        memcpy(sd.ssid, "ap", 2);
+        memset(&rs, 0, sizeof(rs));
+        rs.oid = OID_802_11_SSID;
+        rs.data = &sd;
+        rs.data_length = sizeof(sd);
+        assert(iwm_genmac_oid_set(&a, &rs) == IWM_ESTATE &&
+               rs.ndis_status == IWM_NDIS_STATUS_ADAPTER_NOT_READY &&
+               a.assoc_request == 0 && a.ssid_length == 0);
+        sd.length = 0;                       /* "leave" is still accepted */
+        memset(&rs, 0, sizeof(rs));
+        rs.oid = OID_802_11_SSID;
+        rs.data = &sd;
+        rs.data_length = sizeof(sd);
+        assert(iwm_genmac_oid_set(&a, &rs) == IWM_OK && a.assoc_request == 0);
+        assert(iwm_genmac_scan_add(&a, &rr) == IWM_OK);
+        assert(set_oid(&a, OID_802_11_BSSID_LIST_SCAN) == IWM_OK &&
+               rc_cache.count == 0 && a.state == IWM_ADAPTER_READY);
+        /* off again while not associated: no disassociate request */
+        assert(set_oid_value(&a, OID_IWM_RADIO, IWM_RADIO_OFF, NULL) == IWM_OK &&
+               a.assoc_request == 0);
+        assert(set_oid_value(&a, OID_IWM_RADIO, IWM_RADIO_ON, NULL) == IWM_OK &&
+               a.radio_off == 0);
+        sd.length = 2;
+        memset(&rs, 0, sizeof(rs));
+        rs.oid = OID_802_11_SSID;
+        rs.data = &sd;
+        rs.data_length = sizeof(sd);
+        assert(iwm_genmac_oid_set(&a, &rs) == IWM_OK && a.assoc_request == 1 &&
+               a.ssid_length == 2);
+        assert(set_oid(&a, OID_802_11_BSSID_LIST_SCAN) == IWM_OK &&
+               a.state == IWM_ADAPTER_SCANNING);
+        /* off before the firmware runs leaves the adapter state alone */
+        a.assoc_request = 0;
+        a.firmware.state = 0;
+        a.state = IWM_ADAPTER_DOWN;
+        assert(set_oid_value(&a, OID_IWM_RADIO, IWM_RADIO_OFF, NULL) == IWM_OK &&
+               a.state == IWM_ADAPTER_DOWN && a.assoc_request == 0);
+        assert(set_oid_value(&a, OID_IWM_RADIO, IWM_RADIO_ON, NULL) == IWM_OK);
+        iwm_genmac_bind_scan_cache(&a, &cache);   /* as bound above */
+        a.ssid_length = 0;
+        a.state = saved_state;
+    }
+
     value = 99;
     assert(get_oid_u32(&a, OID_GEN_HARDWARE_STATUS, &value) == IWM_OK);
     assert(value == IWM_NDIS_HARDWARE_READY);

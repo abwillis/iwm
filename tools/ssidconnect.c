@@ -50,7 +50,7 @@ void iwm_pbkdf2_sha1(const unsigned char *pass, unsigned pass_len,
 void iwm_crypto_wipe(void *p, unsigned n);
 
 #define PROGRAM_NAME "ssidconnect"
-#define PROGRAM_VERSION "0.15"
+#define PROGRAM_VERSION "0.16"
 #define DEFAULT_DEVICE "\\DEV\\WRND32$"
 #define DEFAULT_TIMEOUT_SECONDS 30UL
 #define DEFAULT_POLL_MS 250UL
@@ -114,6 +114,13 @@ enum wpa_mode {
     WPA_MODE_TRANSITION
 };
 
+/* 0.16: /RADIO on|off (driver d127 OID_IWM_RADIO). */
+enum radio_mode {
+    RADIO_KEEP = 0,
+    RADIO_ON,
+    RADIO_OFF
+};
+
 enum pmf_mode {
     PMF_DEFAULT = 0,
     PMF_DISABLED,
@@ -154,6 +161,8 @@ struct options {
     int ssid_from_conf;       /* 0.11: /SSID omitted with /WPACONF */
     int keep_conf;            /* /KEEPCONF: do not delete the generated config */
     int iwpa;                 /* 0.12 /IWPA: the driver's WPA2-PSK supplicant */
+    enum radio_mode radio;    /* 0.16 /RADIO on|off */
+    int radio_only;           /* 0.16: /RADIO on with nothing to connect */
 };
 
 struct oid_error {
@@ -211,6 +220,8 @@ static void usage(FILE *stream)
         "  ssidconnect.exe /SSID \"name\" /DISC [options]\n"
         "  ssidconnect.exe /SSID \"name\" /DISC /INT lanN /SD [options]\n"
         "  ssidconnect.exe /SCAN [/NOSCAN] [options]\n"
+        "  ssidconnect.exe /RADIO off [/INT lanN /SD] [options]\n"
+        "  ssidconnect.exe /RADIO on [connect options]\n"
         "  (A leading '-' may be used instead of '/' for every option.)\n"
         "\n"
         "Required:\n"
@@ -220,6 +231,10 @@ static void usage(FILE *stream)
         "Options:\n"
         "  /SCAN                   List SSIDs; not with /SSID, /INT, /DISC, or /SD\n"
         "  /DISC                   Disassociate from /SSID; /INT requires /SD\n"
+        "  /RADIO on|off           Switch the radio (IWM driver d127 or later).  off:\n"
+        "                           disassociate and refuse scans and connects until\n"
+        "                           /RADIO on; /INT with /SD also cleans up lanN.  on:\n"
+        "                           alone, or before a connect or /SCAN\n"
         "  /BSSID xx:xx:xx:xx:xx:xx\n"
         "                           Associate only to this BSSID\n"
         "  /DEV device             GenMAC device (default: \\DEV\\WRND32$)\n"
@@ -431,6 +446,17 @@ static int parse_options(int argc, char **argv, struct options *opt)
             opt->list_mode = 1;
         } else if (option_equal(argv[i], "-DISC")) {
             opt->disconnect_mode = 1;
+        } else if (option_equal(argv[i], "-RADIO")) {
+            if (!require_value(argc, argv, &i, &value)) {
+                fputs("SSIDCONNECT: /RADIO requires on or off.\n", stderr);
+                return -1;
+            }
+            if (ascii_equal(value, "on")) opt->radio = RADIO_ON;
+            else if (ascii_equal(value, "off")) opt->radio = RADIO_OFF;
+            else {
+                fputs("SSIDCONNECT: /RADIO requires on or off.\n", stderr);
+                return -1;
+            }
         } else if (option_equal(argv[i], "-DEV")) {
             if (!require_value(argc, argv, &i, &value) || !*value ||
                 strlen(value) > DEVICE_MAX_BYTES) {
@@ -540,6 +566,45 @@ static int parse_options(int argc, char **argv, struct options *opt)
         } else {
             fprintf(stderr, "SSIDCONNECT: unknown option: %s\n", argv[i]);
             return -1;
+        }
+    }
+
+    /* 0.16: /RADIO off is its own mode, like /DISC without the SSID check;
+     * /RADIO on runs alone or in front of a connect or /SCAN. */
+    if (opt->radio == RADIO_OFF) {
+        if (opt->list_mode || opt->disconnect_mode || have_ssid ||
+            opt->dhcp_explicit || !opt->scan ||
+            opt->wpa != WPA_MODE_NONE || opt->wpa_conf_existing ||
+            opt->psk[0] || opt->sae[0] || opt->cipher_ccmp ||
+            opt->cipher_tkip || opt->pmf != PMF_DEFAULT ||
+            opt->hidden_ssid || opt->have_bssid || opt->keep_conf ||
+            opt->iwpa) {
+            fputs("SSIDCONNECT: /RADIO off cannot be combined with /SSID, /SCAN, /DISC, /DHCP, /NOSCAN, /BSSID, or WPA options.\n",
+                  stderr);
+            return -1;
+        }
+        if (have_iface != opt->stop_delete) {
+            fputs("SSIDCONNECT: with /RADIO off, /INT and /SD must be supplied together.\n",
+                  stderr);
+            return -1;
+        }
+        return 0;
+    }
+    if (opt->radio == RADIO_ON) {
+        if (opt->disconnect_mode) {
+            fputs("SSIDCONNECT: /RADIO on cannot be combined with /DISC.\n",
+                  stderr);
+            return -1;
+        }
+        if (!opt->list_mode && !have_ssid && !have_iface &&
+            !opt->dhcp_explicit && opt->scan &&
+            opt->wpa == WPA_MODE_NONE && !opt->wpa_conf_existing &&
+            !opt->psk[0] && !opt->sae[0] && !opt->cipher_ccmp &&
+            !opt->cipher_tkip && opt->pmf == PMF_DEFAULT &&
+            !opt->hidden_ssid && !opt->have_bssid && !opt->keep_conf &&
+            !opt->iwpa && !opt->stop_delete) {
+            opt->radio_only = 1;
+            return 0;
         }
     }
 
@@ -1266,6 +1331,7 @@ static int simulated_connected;
 static int simulated_iwpa;
 static int simulated_sae;
 static unsigned simulated_iwpa_polls;
+static int simulated_radio;     /* 0.16: OID_IWM_RADIO */
 
 static int platform_open_driver(const char *device, DRIVER_HANDLE *handle,
                                 unsigned long *os2_rc)
@@ -1278,6 +1344,13 @@ static int platform_open_driver(const char *device, DRIVER_HANDLE *handle,
     simulated_ssid.length = 7;
     memcpy(simulated_ssid.ssid, "LWGuest", 7);
     simulated_connected = getenv("SSIDCONNECT_SIM_APLOST") ? 0 : 1;
+    /* 0.16: SSIDCONNECT_SIM_RADIOOFF=1 - the radio starts disabled (and
+     * nothing is associated) */
+    simulated_radio = getenv("SSIDCONNECT_SIM_RADIOOFF") ? 0 : 1;
+    if (!simulated_radio) {
+        simulated_connected = 0;
+        memset(&simulated_ssid, 0, sizeof(simulated_ssid));
+    }
     return 1;
 }
 
@@ -1298,9 +1371,36 @@ static int platform_oid_ex(DRIVER_HANDLE handle, unsigned long function,
     if (data_actual)
         *data_actual = data_length;
 
+    /* 0.16: SSIDCONNECT_SIM_NORADIO=1 - a driver without the radio OID */
+    if (oid == OID_IWM_RADIO) {
+        if (getenv("SSIDCONNECT_SIM_NORADIO") || data_length < 4UL) {
+            error->ndis_status = 0xC00000BBUL;   /* NOT_SUPPORTED */
+            return 0;
+        }
+        if (function == GENMAC_WRAPPER_OID_GET) {
+            value = simulated_radio ? 1UL : 0UL;
+            memcpy(data, &value, sizeof(value));
+            return 1;
+        }
+        memcpy(&value, data, sizeof(value));
+        if (value > 1UL) {
+            error->ndis_status = 0xC0010015UL;   /* INVALID_DATA */
+            return 0;
+        }
+        simulated_radio = value != 0;
+        if (!simulated_radio) {
+            simulated_connected = 0;
+            memset(&simulated_ssid, 0, sizeof(simulated_ssid));
+        }
+        return 1;
+    }
     if (function == GENMAC_WRAPPER_OID_SET && oid == OID_802_11_SSID) {
         if (data_length != sizeof(simulated_ssid))
             return 0;
+        if (!simulated_radio) {
+            error->ndis_status = 0xC0010011UL;   /* ADAPTER_NOT_READY */
+            return 0;
+        }
         memcpy(&simulated_ssid, data, sizeof(simulated_ssid));
         simulated_polls = 0;
         simulated_connected = 0;
@@ -1914,6 +2014,34 @@ static int wait_for_disconnection(DRIVER_HANDLE handle,
     return 0;
 }
 
+/* 0.16: OID_IWM_RADIO.  1 with *on set when the driver has the switch
+ * (d127 or later); 0 when it does not answer the OID (an older IWM driver
+ * or another GenMAC driver). */
+static int radio_query(DRIVER_HANDLE handle, int *on)
+{
+    uint32_t value = 0;
+    struct oid_error error;
+    if (!oid_get(handle, OID_IWM_RADIO, &value, sizeof(value), &error))
+        return 0;
+    *on = value != IWM_RADIO_OFF;
+    return 1;
+}
+
+/* 0.16: switch the radio and read the state back. */
+static int radio_switch(DRIVER_HANDLE handle, int on)
+{
+    int now = !on;
+    if (!set_u32(handle, OID_IWM_RADIO, on ? IWM_RADIO_ON : IWM_RADIO_OFF,
+                 on ? "enable the radio" : "disable the radio"))
+        return 0;
+    if (!radio_query(handle, &now) || now != on) {
+        fprintf(stderr, "SSIDCONNECT: the driver did not confirm the radio %s.\n",
+                on ? "on" : "off");
+        return 0;
+    }
+    return 1;
+}
+
 /* 0.11: SSID and BSSID of a wpa_supplicant configuration file.  Only a
  * file with exactly one network block gives an SSID (more than one: the
  * supplicant picks, so any SSID is accepted).  ssid="text" and the hex form
@@ -2445,6 +2573,71 @@ int main(int argc, char **argv)
               stderr);
         platform_close_driver(driver);
         return EXIT_DRIVER;
+    }
+
+    /* 0.16: /RADIO.  Without /RADIO a scan or connect is refused while the
+     * driver reports the radio off, with the reason, instead of failing at
+     * OID_802_11_SSID with ADAPTER_NOT_READY. */
+    {
+        int radio_on = 1;
+        int have_radio = radio_query(driver, &radio_on);
+        if (opt.radio != RADIO_KEEP && !have_radio) {
+            fprintf(stderr,
+                    "SSIDCONNECT: %s does not support the radio switch (private OID %08lx; IWM driver d127 or later).\n",
+                    opt.device, (unsigned long)OID_IWM_RADIO);
+            platform_close_driver(driver);
+            return EXIT_DRIVER;
+        }
+        if (opt.radio == RADIO_OFF) {
+            if (!opt.quiet)
+                fputs(radio_on ? "SSIDCONNECT: disabling the radio.\n" :
+                      "SSIDCONNECT: the radio is already disabled.\n", stdout);
+            if (!radio_switch(driver, 0)) {
+                platform_close_driver(driver);
+                return EXIT_CONNECT;
+            }
+            if (!wait_for_disconnection(driver, &opt)) {
+                fprintf(stderr,
+                        "SSIDCONNECT: radio disabled, but link-down was not confirmed within %lu seconds.\n",
+                        opt.timeout_seconds);
+                platform_close_driver(driver);
+                return EXIT_TIMEOUT;
+            }
+            platform_close_driver(driver);
+            if (!opt.quiet)
+                printf("SSIDCONNECT: radio disabled; scans and connects are refused until /RADIO on.\n");
+            if (opt.stop_delete) {
+                const char *failed_at = NULL;
+                if (!platform_stop_delete(opt.iface, opt.quiet, &failed_at,
+                                          &os2_rc)) {
+                    fprintf(stderr,
+                            "SSIDCONNECT: radio disabled, but /SD cleanup failed at %s for %s (OS/2 rc %lu).\n",
+                            failed_at, opt.iface, os2_rc);
+                    return EXIT_DHCP;
+                }
+                if (!opt.quiet)
+                    printf("SSIDCONNECT: DHCP state stopped and %s deleted; DHCP was not restarted.\n",
+                           opt.iface);
+            }
+            return 0;
+        }
+        if (opt.radio == RADIO_ON) {
+            if (!radio_switch(driver, 1)) {
+                platform_close_driver(driver);
+                return EXIT_CONNECT;
+            }
+            if (!opt.quiet)
+                fputs(radio_on ? "SSIDCONNECT: the radio is already enabled.\n" :
+                      "SSIDCONNECT: radio enabled.\n", stdout);
+            if (opt.radio_only) {
+                platform_close_driver(driver);
+                return 0;
+            }
+        } else if (have_radio && !radio_on && !opt.disconnect_mode) {
+            fputs("SSIDCONNECT: the radio is disabled; add /RADIO on.\n", stderr);
+            platform_close_driver(driver);
+            return EXIT_CONNECT;
+        }
     }
 
     if (opt.list_mode) {
