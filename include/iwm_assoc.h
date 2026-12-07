@@ -19,9 +19,12 @@
 #define IWM_FC0_AUTH          0xb0U
 #define IWM_FC0_ACTION        0xd0U
 #define IWM_80211_CAT_BLOCK_ACK 3U
+#define IWM_80211_CAT_SA_QUERY  8U
 #define IWM_80211_BA_ADDBA_REQ  0U
 #define IWM_80211_BA_ADDBA_RESP 1U
 #define IWM_80211_BA_DELBA       2U
+#define IWM_80211_SA_QUERY_REQ   0U
+#define IWM_80211_SA_QUERY_RESP  1U
 #define IWM_FC0_DEAUTH        0xc0U
 #define IWM_FC1_PROTECTED     0x40U
 
@@ -144,6 +147,8 @@ struct iwm_assoc {
      * the one from iwm_wpa_build_sae_ie()): the authentication is the SAE
      * exchange of iwm_sae.c, the PMKID it yields goes into the request. */
     struct iwm_sae *sae;
+    uint8_t sae_h2e;          /* add RSNXE SAE-H2E capability */
+    uint8_t beacon_prot;      /* add Extended Capabilities bit 84 */
     uint8_t comebacks;        /* status 30 answers waited out */
 };
 
@@ -199,6 +204,8 @@ int iwm_wpa_build_ie(const struct iwm_scan_result *bss, uint32_t auth_mode,
  * otherwise. */
 int iwm_wpa_build_sae_ie(const struct iwm_scan_result *bss, uint8_t *out,
                          unsigned cap);
+int iwm_wpa_sae_h2e(const struct iwm_scan_result *bss);
+int iwm_wpa_beacon_prot(const struct iwm_scan_result *bss);
 /* Put the PMKID of the SAE exchange into that element (grows to 44 bytes). */
 int iwm_assoc_set_pmkid(struct iwm_assoc *as, const uint8_t pmkid[16]);
 void iwm_assoc_set_security(struct iwm_assoc *as, const uint8_t *ie,
@@ -255,6 +262,9 @@ uint16_t iwm_assoc_build_addba_request(struct iwm_assoc *as, uint8_t tid,
                                        uint8_t dialog, uint16_t ssn,
                                        uint16_t window, int amsdu,
                                        uint8_t *out, uint16_t cap);
+uint16_t iwm_assoc_build_sa_query(struct iwm_assoc *as, uint8_t action,
+                                  const uint8_t trans[2], uint8_t *out,
+                                  uint16_t cap);
 int iwm_assoc_parse_addba_response(const struct iwm_assoc *as,
                                    const uint8_t *frame, uint16_t length,
                                    uint8_t dialog, uint8_t tid,

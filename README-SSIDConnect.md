@@ -152,19 +152,16 @@ password element), associates with AKM 00-0f-ac:8, CCMP, management frame
 protection capable and required and the SAE PMKID, and runs the 4-way
 handshake with the SAE variant (key descriptor version 0, PTK by KDF-SHA-256,
 MIC AES-128-CMAC). The access point must offer SAE with CCMP and management
-frame protection, and accept hunting-and-pecking (on a Cisco Catalyst 9800:
-SAE Password Element "Both H2E and HnP" or "Hunting-and-Pecking"; "H2E" alone
-is refused and reported). Transition-mode networks (WPA2-PSK + SAE) work: the
-station chooses SAE.
+frame protection.  Hash-to-element is selected when the BSS advertises it;
+hunting-and-pecking remains available for older BSSs.  Transition-mode networks
+(WPA2-PSK + SAE) work: the station chooses SAE.
 
-Limits: no hash-to-element, no group other than 19, no password identifier,
-no FT. Management frame protection is negotiated but only partly implemented:
-the IGTK is received and not installed, protected unicast management frames are
-neither decrypted nor generated (the driver cannot answer an SA Query, and its
-deauthentication on disconnect is not accepted by the AP; the AP releases the
-station by its own timeout, and a reconnect is delayed by the AP's association
-comeback time), and TX block-ack is not used. WPA_SUPPLICANT.EXE cannot do SAE
-through NDIS; `/WPA wpa3` remains for drivers with their own support.
+Limits: no group other than 19, password identifier, rejected-group retry,
+PMKSA caching or FT.  Management frame protection includes protected unicast
+action/deauthentication/disassociation, SA Query, IGTK/BIP group management,
+and BIGTK beacon verification.  API-46 CMAC/BIGTK key installation still needs
+9560 hardware validation.  WPA_SUPPLICANT.EXE cannot do SAE through NDIS;
+`/WPA wpa3` remains for drivers with their own support.
 
 ## Disassociate mode
 

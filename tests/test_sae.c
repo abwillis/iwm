@@ -182,6 +182,47 @@ static void test_retransmit_and_token(void)
     assert(iwm_sae_rx(&sta, apc, apl) == 0 && sta.drops == 1);
 }
 
+static void test_h2e(void)
+{
+    static const char pwe_hex[] =
+        "44b1663776ba0c0b0b98975f5fe2be47937e5cfed74eb7557d3eae5a2757aed0"
+        "423af67111cc609cc1ea1fe8beafb156a5c400229ccc167775f16c6bdc61deba";
+    static const uint8_t own[6] = { 0x02,0x11,0x22,0x33,0x44,0x55 };
+    static const uint8_t peer[6] = { 0x48,0x91,0xd5,0x5f,0x32,0xa5 };
+    uint8_t rnd[32] = { 0 }, mask[32] = { 0 }, exp[64], sf[160], af[160];
+    uint8_t tok[48] = { 3,0,1,0,76,0,19,0,255,17,IWM_SAE_EXT_TOKEN };
+    unsigned sl, al;
+    rnd[31] = 2; mask[31] = 3;
+    iwm_sae_init(&sta);
+    assert(iwm_sae_configure(&sta, (const uint8_t *)"TestNet", 7,
+                             (const uint8_t *)"correct horse", 13) == IWM_OK);
+    iwm_sae_set_h2e(&sta, 1);
+    assert(iwm_sae_start_fixed(&sta, own, peer, rnd, mask) == IWM_OK);
+    unhex(exp, pwe_hex);
+    assert(memcmp(sta.pwe, exp, 64) == 0 && sta.h2e_runs == 1);
+    assert(sta.tx[4] == 126 && sta.tx[5] == 0 && sta.hnp_iter == 0);
+
+    memset(tok + 11, 0xa5, 16);
+    assert(iwm_sae_rx(&sta, tok, 27) == IWM_SAE_ACT_TX);
+    assert(sta.tx[8] == 255 && sta.tx[9] == 17 &&
+           sta.tx[10] == IWM_SAE_EXT_TOKEN && sta.tx[11] == 0xa5);
+
+    setup("same h2e password", "same h2e password");
+    iwm_sae_set_h2e(&sta, 1); iwm_sae_set_h2e(&ap, 1);
+    assert(iwm_sae_start(&sta, MA, MB) == IWM_OK);
+    assert(iwm_sae_start(&ap, MB, MA) == IWM_OK);
+    assert(memcmp(sta.pwe, ap.pwe, 64) == 0);
+    memcpy(sf, sta.tx, sta.tx_len); sl = sta.tx_len;
+    memcpy(af, ap.tx, ap.tx_len); al = ap.tx_len;
+    assert(iwm_sae_rx(&sta, af, al) == IWM_SAE_ACT_TX);
+    memcpy(af, sta.tx, sta.tx_len); al = sta.tx_len;
+    assert(iwm_sae_rx(&ap, sf, sl) == IWM_SAE_ACT_TX);
+    memcpy(sf, ap.tx, ap.tx_len); sl = ap.tx_len;
+    assert(iwm_sae_rx(&sta, sf, sl) == IWM_SAE_ACT_DONE);
+    assert(iwm_sae_rx(&ap, af, al) == IWM_SAE_ACT_DONE);
+    assert(memcmp(sta.pmk, ap.pmk, 32) == 0);
+}
+
 static void test_failures(void)
 {
     static uint8_t f[160], sc[64];
@@ -265,6 +306,7 @@ int main(void)
     test_kat();
     test_exchange();
     test_retransmit_and_token();
+    test_h2e();
     test_failures();
     puts("test_sae: all tests passed");
     return 0;

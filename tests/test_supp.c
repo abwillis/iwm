@@ -179,6 +179,14 @@ static unsigned a_kd(struct auth *a, uint8_t *out, int with_ie)
         n += 6;
         memset(plain + n, 0xc5, 16);
         n += 16;
+        plain[n++] = 0xdd;                    /* BIGTK KDE */
+        plain[n++] = 28;
+        plain[n++] = 0x00; plain[n++] = 0x0f; plain[n++] = 0xac; plain[n++] = 10;
+        plain[n++] = 6; plain[n++] = 0;                  /* key id 6 */
+        memset(plain + n, 0, 6);
+        n += 6;
+        memset(plain + n, 0xb6, 16);
+        n += 16;
     }
     if (n & 7U) {
         plain[n++] = 0xdd;
@@ -223,12 +231,15 @@ static void handshake(struct auth *a)
     n = a_kd(a, kd, 1);
     a_frame(a, (uint16_t)(0x13c8U | V), a->anonce, kd, n, 1);
     act = iwm_supp_rx(&s, a->f, a->len);
-    assert((act & ~IWM_SUPP_ACT_IGTK) ==
+    assert((act & ~(IWM_SUPP_ACT_IGTK | IWM_SUPP_ACT_BIGTK)) ==
                (IWM_SUPP_ACT_TX | IWM_SUPP_ACT_PTK | IWM_SUPP_ACT_GTK) ||
-           (act & ~IWM_SUPP_ACT_IGTK) == (IWM_SUPP_ACT_TX | IWM_SUPP_ACT_PTK));
+           (act & ~(IWM_SUPP_ACT_IGTK | IWM_SUPP_ACT_BIGTK)) ==
+               (IWM_SUPP_ACT_TX | IWM_SUPP_ACT_PTK));
     assert(!!(act & IWM_SUPP_ACT_IGTK) == !!sae_mode);
+    assert(!!(act & IWM_SUPP_ACT_BIGTK) == !!sae_mode);
     if (sae_mode) {                          /* the IGTK of the key data */
         assert(s.igtk_id == 4 && s.igtk[0] == 0xc5 && s.igtk[15] == 0xc5);
+        assert(s.bigtk_id == 6 && s.bigtk[0] == 0xb6 && s.bigtk[15] == 0xb6);
     }
     assert((unsigned)((s.tx[5] << 8) | s.tx[6]) == (0x0308U | V));
     assert(a_check(a, s.tx, s.tx_len));
@@ -238,7 +249,8 @@ static void handshake(struct auth *a)
     assert(s.state == IWM_SUPP_DONE);
     if (sae_mode) {
         iwm_supp_wipe_keys(&s);
-        assert(s.igtk[0] == 0 && !s.igtk_found && s.tk[0] == 0);
+        assert(s.igtk[0] == 0 && !s.igtk_found && s.bigtk[0] == 0 &&
+               !s.bigtk_found && s.tk[0] == 0);
     }
 }
 

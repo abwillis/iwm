@@ -308,6 +308,28 @@ static void test_failures(void)
     assert(mk.last_len == 30 && mk.last[24] == 0 && mk.last[26] == 1);
 }
 
+static void test_h2e_request_elements(void)
+{
+    unsigned p;
+    int saw_rsnxe = 0, saw_beacon = 0;
+    setup("h2e password", "h2e password");
+    as.bss = bss;
+    memcpy(as.ssid, "LWEmp", 5);
+    as.ssid_length = 5;
+    as.sae_h2e = 1;
+    as.beacon_prot = 1;
+    assert(iwm_assoc_build_assoc_req(&as) > 0);
+    for (p = 28U; p + 2U <= as.frame_len; p += 2U + as.frame[p + 1U]) {
+        unsigned n = as.frame[p + 1U];
+        assert(p + 2U + n <= as.frame_len);
+        if (as.frame[p] == 244U)
+            saw_rsnxe = n == 1U && (as.frame[p + 2U] & 0x20U);
+        if (as.frame[p] == 127U && n >= 11U)
+            saw_beacon = !!(as.frame[p + 12U] & 0x10U);
+    }
+    assert(saw_rsnxe && saw_beacon);
+}
+
 /* the association request of a 5 GHz HT+VHT BSS with the 44-byte element
  * fits the frame buffer */
 static void test_size(void)
@@ -335,6 +357,7 @@ int main(void)
     test_size();
     test_flow();
     test_failures();
+    test_h2e_request_elements();
     puts("test_assoc_sae: all tests passed");
     return 0;
 }

@@ -68,7 +68,7 @@ R0_OBJS = $(O)\r0_strat.obj $(O)\r0_m1.obj $(O)\r0_rm.obj $(O)\r0_bar.obj $(O)\r
           $(O)\r0_d32_ndis.obj $(O)\r0_ndis.obj $(O)\r0_devices.obj $(O)\r0_crc32.obj $(O)\r0_fw_stream.obj $(O)\r0_fw_image.obj &
            $(O)\r0_fw_loader.obj $(O)\r0_transport.obj $(O)\r0_hw.obj $(O)\r0_rings.obj &
            $(O)\r0_rx.obj $(O)\r0_tx.obj $(O)\r0_genmac.obj $(O)\r0_init_fw.obj $(O)\r0_rt_fw.obj $(O)\r0_rt_seq.obj $(O)\r0_scan.obj $(O)\r0_assoc.obj $(O)\r0_sta.obj $(O)\r0_sta_seq.obj $(O)\r0_data.obj &
-           $(O)\r0_crypto.obj $(O)\r0_supp.obj $(O)\r0_ecc.obj $(O)\r0_sae.obj
+           $(O)\r0_crypto.obj $(O)\r0_pmf.obj $(O)\r0_supp.obj $(O)\r0_ecc.obj $(O)\r0_sae.obj
 R3_OBJS = $(O)\r3_iwmfwld.obj $(O)\r3_crc32.obj
 SC_OBJS = $(O)\r3_ssidconnect.obj $(O)\r3_crypto.obj
 
@@ -156,6 +156,9 @@ $(O)\r0_data.obj: core\iwm_data.c include\iwm_data.h .AUTODEPEND
 
 $(O)\r0_crypto.obj: core\iwm_crypto.c include\iwm_crypto.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ core\iwm_crypto.c
+
+$(O)\r0_pmf.obj: core\iwm_pmf.c include\iwm_pmf.h include\iwm_crypto.h .AUTODEPEND
+    $(CC) $(CF_R0) -fo=$@ core\iwm_pmf.c
 
 $(O)\r0_supp.obj: core\iwm_supp.c include\iwm_supp.h include\iwm_crypto.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ core\iwm_supp.c

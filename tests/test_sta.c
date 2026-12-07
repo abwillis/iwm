@@ -1215,6 +1215,18 @@ int main(void)
                get16(hw.last_key + 2) == 0xc10aU);
         assert(iwm_sta_set_key(&sta, &key, 1, &status) == IWM_OK &&
                !(get16(hw.last_key + 2) & IWM_STA_KEY_FLG_MFP));
+        /* IGTK/BIGTK use CMAC, management key slots 4-7 and an initial IPN. */
+        memset(&key, 0, sizeof(key));
+        key.keyid = 4;
+        key.keylen = 16;
+        key.cipher = IWM_STA_KEY_CIPHER_CMAC;
+        key.mfp = 1;
+        key.rx_seq_valid = 1;
+        key.rx_seq[0] = 0x23;
+        memset(key.key, 0x5a, sizeof(key.key));
+        assert(iwm_sta_set_key(&sta, &key, 0, &status) == IWM_OK &&
+               hw.last_key[1] == 4 && get16(hw.last_key + 2) == 0xc00eU &&
+               hw.last_key[36] == 0x23);
     }
 
     /* Disconnect: full sequence minus the two skipped RX-queue syncs (0x502);

@@ -44,6 +44,7 @@
 #define IWM_SUPP_ACT_GTK      0x04U   /* install gtk[] with gtk_idx */
 #define IWM_SUPP_ACT_FAIL     0x08U   /* handshake failed: see last_err */
 #define IWM_SUPP_ACT_IGTK     0x10U   /* d115: igtk[], igtk_id, igtk_ipn[] */
+#define IWM_SUPP_ACT_BIGTK    0x20U   /* beacon protection key, id 6/7 */
 
 /* last_err values (also reported through the status OID) */
 #define IWM_SUPP_E_NONE        0U
@@ -96,6 +97,11 @@ struct iwm_supp {
     uint8_t igtk_ipn[6];
     uint16_t igtk_id;
     uint8_t igtk_found;
+    uint8_t bigtk[16];
+    uint8_t bigtk_ipn[6];
+    uint16_t bigtk_id;
+    uint8_t bigtk_found;
+    uint8_t kd_rsnxe_h2e;
     uint16_t tx_len;
     uint8_t tx[IWM_SUPP_TX_MAX];
     /* nonce generator: SHA-1 pool, stirred by iwm_supp_mix() */
@@ -108,7 +114,7 @@ struct iwm_supp {
     /* counters */
     uint32_t rx_m1, rx_m3, rx_g1, tx_m2, tx_m4, tx_g2;
     uint32_t ptk_installs, gtk_installs, m3_retrans, drops, failures;
-    uint32_t igtk_seen;
+    uint32_t igtk_seen, bigtk_seen;
 };
 
 void iwm_supp_init(struct iwm_supp *s);

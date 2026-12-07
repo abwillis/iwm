@@ -12,6 +12,7 @@
 #include "iwm_sta.h"
 #include "iwm_data.h"
 #include "iwm_crypto.h"
+#include "iwm_pmf.h"
 #include "iwm_supp.h"
 #include "iwm_sae.h"
 #include "iwm_iwpa_oid.h"
@@ -476,7 +477,7 @@ int iwm_d32_fw_attach(void)
         /* d124: this file's build time and the rate-table switches, so a
          * log shows which build ran (bup.log: the d123 floor and "lq live"
          * lines were absent; the only build stamp was iwm_d32_ndis.c's) */
-        dprintf(0, "iwm: fw build d124 (%s %s) lq legacy-head %d siso-ant %d max-width %d ldpc %d mimo-max %u multi-down %d pmf-txba %d\n",
+        dprintf(0, "iwm: fw build d127-h2e-pmf (%s %s) lq legacy-head %d siso-ant %d max-width %d ldpc %d mimo-max %u multi-down %d pmf-txba %d\n",
                 __DATE__, __TIME__, (int)IWM_LQ_LEGACY_HEAD,
                 (int)IWM_LQ_SISO_ANT, (int)IWM_LQ_MAX_WIDTH, (int)IWM_LQ_LDPC,
                 (unsigned)IWM_LQ_MIMO_MAX, (int)IWM_LQ_MULTI_DOWN,
@@ -689,6 +690,13 @@ static ULONG g_ap_lost_count;
 static ULONG g_ap_lost_info;       /* fc << 16 | reason of the last loss */
 static uint8_t g_ap_lost_now;      /* this association ended by the AP */
 static ULONG g_tx_after_lost;      /* sends refused while the loss waited */
+/* d126: how the reason of the first deauth/disassoc was obtained: 0 sent in
+ * the clear, 1 protected and decrypted by the firmware, 2 protected and
+ * decrypted here (iwm_ccmp_mgmt_decrypt()), 3 protected and not decryptable
+ * (no key, MIC mismatch, replay, malformed: reason 65535 as before d126).
+ * nip.log (d125, LWEmp SAE): the AP ended the association with 25 protected
+ * frames and the cause could not be read. */
+static uint8_t g_deauth_prot;
 
 #define IWM_RXLOG 8U
 struct iwm_rxlog {
@@ -1462,6 +1470,10 @@ static ULONG g_pmf_pn_left;
 static uint32_t g_pmf_rx_pn_lo; /* last accepted receive PN */
 static uint16_t g_pmf_rx_pn_hi;
 static uint8_t g_pmf_rx_pn_valid;
+static struct iwm_bip_key g_pmf_igtk;
+static struct iwm_bip_key g_pmf_bigtk;
+static uint8_t g_pmf_beacon_assoc;
+static uint8_t g_mgmt_beacon_ok;
 static uint16_t g_mgmt_rx_status;   /* RX descriptor status of this MPDU */
 static uint32_t g_mgmt_rx_flags;    /* its packet header word */
 static uint8_t g_pmf_rx[96];        /* decrypted action frame */
@@ -1469,6 +1481,13 @@ static uint8_t g_pmf_tx[96];        /* encrypted action frame */
 static ULONG g_pmf_rx_n, g_pmf_rx_fw, g_pmf_rx_sw, g_pmf_rx_mic;
 static ULONG g_pmf_rx_replay, g_pmf_rx_nokey, g_pmf_rx_bad;
 static ULONG g_pmf_unprot_drop, g_pmf_tx_ok, g_pmf_tx_err, g_pmf_installs;
+static ULONG g_pmf_bip_ok, g_pmf_bip_bad, g_pmf_beacon_ok, g_pmf_beacon_bad;
+static ULONG g_sa_query_req_rx, g_sa_query_resp_rx, g_sa_query_tx;
+static ULONG g_sa_query_timeout, g_sa_query_drop;
+static uint8_t g_sa_query_pending;
+static uint8_t g_sa_query_trans[2];
+static uint8_t g_sa_query_tries;
+static uint8_t g_sa_query_frame[32];
 static unsigned g_pmf_log_n;
 static struct {
     uint16_t status;            /* RX descriptor status word */
@@ -1493,12 +1512,20 @@ static void pmf_note(uint16_t len, uint8_t path, const uint8_t *plain)
 static void pmf_start(int pmf)
 {
     g_pmf_assoc = (uint8_t)(pmf != 0);
+    g_pmf_beacon_assoc = (uint8_t)(g_pmf_assoc && g_as.beacon_prot);
     g_pmf_on = 0;
     g_pmf_pn_left = 0;
     g_pmf_rx_pn_valid = 0;
     g_pmf_rx_n = g_pmf_rx_fw = g_pmf_rx_sw = g_pmf_rx_mic = 0;
     g_pmf_rx_replay = g_pmf_rx_nokey = g_pmf_rx_bad = 0;
     g_pmf_unprot_drop = g_pmf_tx_ok = g_pmf_tx_err = g_pmf_installs = 0;
+    g_pmf_bip_ok = g_pmf_bip_bad = 0;
+    g_pmf_beacon_ok = g_pmf_beacon_bad = 0;
+    g_sa_query_req_rx = g_sa_query_resp_rx = g_sa_query_tx = 0;
+    g_sa_query_timeout = g_sa_query_drop = 0;
+    g_sa_query_pending = g_sa_query_tries = 0;
+    iwm_bip_clear(&g_pmf_igtk);
+    iwm_bip_clear(&g_pmf_bigtk);
     g_pmf_log_n = 0;
 }
 
@@ -1529,6 +1556,9 @@ static void pmf_reset(void)
     iwm_crypto_wipe(g_pmf_tk, sizeof(g_pmf_tk));
     iwm_crypto_wipe(g_pmf_rx, sizeof(g_pmf_rx));
     iwm_crypto_wipe(g_pmf_tx, sizeof(g_pmf_tx));
+    iwm_bip_clear(&g_pmf_igtk);
+    iwm_bip_clear(&g_pmf_bigtk);
+    g_sa_query_pending = 0;
 }
 
 /* A protected action frame f[0..n) from the RX path: returns the length of
@@ -1613,9 +1643,10 @@ static uint16_t pmf_rx_unprotect(const uint8_t *f, uint32_t n)
     return out;
 }
 
-/* Send a block-ack action frame (24-byte header, Protected clear); under MFP
- * encrypted first.  Drain owner only (g_pmf_tx, g_pmf_pn). */
-static int ba_action_send(const uint8_t *frame, uint16_t len)
+/* Send an individually addressed robust management frame (Protected clear);
+ * under MFP encrypt it first.  The caller owns the RX drain or is at task
+ * time, so g_pmf_tx and g_pmf_pn are serialized. */
+static int pmf_mgmt_send(const uint8_t *frame, uint16_t len)
 {
     uint16_t pl;
     unsigned i;
@@ -1644,15 +1675,97 @@ static int ba_action_send(const uint8_t *frame, uint16_t len)
     return rc;
 }
 
+static int pmf_bip_accept(const uint8_t *f, uint32_t n, int beacon)
+{
+    struct iwm_bip_key *k = beacon ? &g_pmf_bigtk : &g_pmf_igtk;
+    int rc;
+    if (n > 0xffffUL)
+        rc = IWM_EOVERFLOW;
+    else
+        rc = iwm_bip_verify(k, f, (uint16_t)n);
+    if (rc == IWM_OK) {
+        if (beacon)
+            ++g_pmf_beacon_ok;
+        else
+            ++g_pmf_bip_ok;
+        return 1;
+    }
+    if (beacon)
+        ++g_pmf_beacon_bad;
+    else
+        ++g_pmf_bip_bad;
+    return 0;
+}
+
+static int sa_query_send(uint8_t action, const uint8_t trans[2])
+{
+    uint16_t n = iwm_assoc_build_sa_query(&g_as, action, trans,
+                                           g_sa_query_frame,
+                                           sizeof(g_sa_query_frame));
+    int rc = n ? pmf_mgmt_send(g_sa_query_frame, n) : IWM_EINVAL;
+    if (rc == IWM_OK)
+        ++g_sa_query_tx;
+    return rc;
+}
+
+/* A cleartext unicast deauth/disassoc on an MFP link is not trusted.  Start
+ * the SA Query immediately; task time performs the retry/timeout sequence. */
+static void sa_query_start(uint8_t fc, uint16_t reason)
+{
+    ULONG t;
+    if (g_sa_query_pending)
+        return;
+    t = iwm_d32_tsc();
+    g_sa_query_trans[0] = (uint8_t)t;
+    g_sa_query_trans[1] = (uint8_t)(t >> 8);
+    g_deauth_fc = fc;
+    g_deauth_reason = reason;
+    g_deauth_prot = 5;                  /* clear, awaiting SA Query */
+    g_sa_query_pending = 1;
+    g_sa_query_tries = 1;
+    if (sa_query_send(IWM_80211_SA_QUERY_REQ, g_sa_query_trans) != IWM_OK)
+        ++g_sa_query_drop;
+}
+
+/* Called from handle_deauth() at task time.  802.11 uses a 201-TU retry and
+ * a 1000-TU timeout; five 205-ms windows are close without another timer. */
+static void sa_query_task(void)
+{
+    ULONG us;
+    while (g_sa_query_pending && g_sa_query_tries <= 5U) {
+        for (us = 0; us < 205000UL && g_sa_query_pending; us += 100UL) {
+            (void)iwm_rx_drain(&g_rxq);
+            d_delay(0, 100U);
+        }
+        if (!g_sa_query_pending)
+            return;
+        if (g_sa_query_tries == 5U)
+            break;
+        ++g_sa_query_tries;
+        if (sa_query_send(IWM_80211_SA_QUERY_REQ, g_sa_query_trans) != IWM_OK)
+            ++g_sa_query_drop;
+    }
+    if (g_sa_query_pending) {
+        g_sa_query_pending = 0;
+        ++g_sa_query_timeout;
+        g_deauth_prot = 5;
+        g_deauth_pending = 1;             /* original clear frame now wins */
+    }
+}
+
 static void pmf_log(const char *why)
 {
     unsigned i;
     dprintf(0,
-        "iwm: pmf %s assoc %u on %u installs %lu | rx %lu fw %lu sw %lu mic %lu replay %lu nokey %lu bad %lu unprot-drop %lu | tx ok %lu err %lu pn-left %lu\n",
-        why, (unsigned)g_pmf_assoc, (unsigned)g_pmf_on, g_pmf_installs,
+        "iwm: pmf %s assoc %u beacon %u on %u installs %lu | rx %lu fw %lu sw %lu mic %lu replay %lu nokey %lu bad %lu unprot-drop %lu | tx ok %lu err %lu pn-left %lu | bip %lu/%lu beacon %lu/%lu saq tx %lu req %lu resp %lu timeout %lu drop %lu\n",
+        why, (unsigned)g_pmf_assoc, (unsigned)g_pmf_beacon_assoc,
+        (unsigned)g_pmf_on, g_pmf_installs,
         g_pmf_rx_n, g_pmf_rx_fw, g_pmf_rx_sw, g_pmf_rx_mic, g_pmf_rx_replay,
         g_pmf_rx_nokey, g_pmf_rx_bad, g_pmf_unprot_drop, g_pmf_tx_ok,
-        g_pmf_tx_err, g_pmf_pn_left);
+        g_pmf_tx_err, g_pmf_pn_left, g_pmf_bip_ok, g_pmf_bip_bad,
+        g_pmf_beacon_ok, g_pmf_beacon_bad, g_sa_query_tx,
+        g_sa_query_req_rx, g_sa_query_resp_rx, g_sa_query_timeout,
+        g_sa_query_drop);
     for (i = 0; i < g_pmf_log_n; ++i)
         dprintf(0, "iwm: pmf rx %u len %u status %04x path %u cat %u act %u\n",
                 i, (unsigned)g_pmf_logs[i].len,
@@ -1685,7 +1798,7 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
             g_addba_frame[28] = 0;
             ++g_addba_declined;
         }
-        g_addba_rc = ba_action_send(g_addba_frame, g_addba_len);  /* d120 */
+        g_addba_rc = pmf_mgmt_send(g_addba_frame, g_addba_len);  /* d120 */
         if (brc == IWM_OK && g_addba_rc == IWM_OK)
             ++g_addba_ok;
         else if (brc == IWM_OK && g_addba_rc != IWM_OK)
@@ -1711,10 +1824,21 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
                     (unsigned)tid, (ULONG)status, trc,
                     (unsigned)g_sta.tx_ba_active);
     }
-    /* Beacons of the BSS seen while the association runs: the MAC context needs
-     * their timestamp, device clock and DTIM count (struct iwm_sta). */
-    if (group <= 1U && cmd == IWM_CMD_RX_MPDU)
-        iwm_sta_beacon_sync((struct iwm_sta *)ctx, payload, len);
+    /* Beacons of the BSS seen while the association runs: once BIGTK is
+     * installed, authenticate the trailing MMIE before using their timestamp
+     * and DTIM information.  The following management callback sees the flag
+     * set here for this same notification. */
+    if (group <= 1U && cmd == IWM_CMD_RX_MPDU) {
+        const uint8_t *bf = 0;
+        uint32_t bn = 0;
+        g_mgmt_beacon_ok = 1;
+        if (iwm_rx_mpdu_frame(payload, len, &bf, &bn) == IWM_OK && bn >= 24U &&
+            bf[0] == 0x80U && g_pmf_beacon_assoc && g_pmf_bigtk.valid &&
+            memcmp(bf + 10, g_as.bss.bssid, 6) == 0)
+            g_mgmt_beacon_ok = (uint8_t)pmf_bip_accept(bf, bn, 1);
+        if (g_mgmt_beacon_ok)
+            iwm_sta_beacon_sync((struct iwm_sta *)ctx, payload, len);
+    }
     if (group == 0 && cmd == IWM_TX_CMD_TX &&
         ((seq >> 8) & 0x1fU) == IWM_TX_DATA_QUEUE) {
         ++g_dq_resp;
@@ -1853,7 +1977,7 @@ static void txba_maybe_start(void)
                                       sizeof(g_txba_frame));
     if (!n)
         return;
-    rc = ba_action_send(g_txba_frame, n);                /* d120 */
+    rc = pmf_mgmt_send(g_txba_frame, n);                /* d120 */
     ++g_txba_tries;
     ++g_txba_req;
     g_txba_next = g_data.tx_ok + IWM_TX_BA_RETRY_FRAMES;
@@ -3023,6 +3147,8 @@ static void wpa_prepare(void)
     unsigned i;
     int n;
     g_as.sae = 0;
+    g_as.sae_h2e = 0;
+    g_as.beacon_prot = 0;
     if (iwm_sae_wants(&g_sae, g_ad.ssid, g_ad.ssid_length)) {
         ULONG t = iwm_d32_tsc();
         iwm_sae_mix(&g_sae, &t, sizeof(t));
@@ -3030,12 +3156,16 @@ static void wpa_prepare(void)
         if (n > 0) {
             iwm_assoc_set_security(&g_as, sie, (unsigned)n);
             g_as.sae = &g_sae;
+            g_as.sae_h2e = (uint8_t)iwm_wpa_sae_h2e(&g_as_bss);
+            g_as.beacon_prot = (uint8_t)iwm_wpa_beacon_prot(&g_as_bss);
+            iwm_sae_set_h2e(&g_sae, g_as.sae_h2e);
         }
         for (i = 0; n > 0 && i < (unsigned)n; ++i)
             o = put_hex(o, (unsigned long)sie[i], 2);
         *o = 0;
-        dprintf(0, "iwm: sae prepare bss privacy %u ie %d %s%s\n",
-                (unsigned)g_as_bss.privacy, n, hex,
+        dprintf(0, "iwm: sae prepare bss privacy %u h2e %u beacon-prot %u ie %d %s%s\n",
+                (unsigned)g_as_bss.privacy, (unsigned)g_as.sae_h2e,
+                (unsigned)g_as.beacon_prot, n, hex,
                 n == IWM_ENOTSUP ? " (the BSS offers no WPA3: SAE with CCMP and management frame protection)" : "");
         return;
     }
@@ -3066,9 +3196,10 @@ static void sae_report(const char *why)
     if (!g_as.sae)
         return;
     dprintf(0,
-        "iwm: sae %s state %u err %u ap status %u tx commit %lu confirm %lu rx commit %lu confirm %lu drops %lu hnp %lu comebacks %u\n",
+        "iwm: sae %s state %u err %u ap status %u h2e %u/%lu tx commit %lu confirm %lu rx commit %lu confirm %lu drops %lu hnp %lu comebacks %u\n",
         why, (unsigned)g_sae.state, (unsigned)g_sae.last_err,
-        (unsigned)g_sae.status, (ULONG)g_sae.tx_commit, (ULONG)g_sae.tx_confirm,
+        (unsigned)g_sae.status, (unsigned)g_sae.h2e, (ULONG)g_sae.h2e_runs,
+        (ULONG)g_sae.tx_commit, (ULONG)g_sae.tx_confirm,
         (ULONG)g_sae.rx_commit, (ULONG)g_sae.rx_confirm, (ULONG)g_sae.drops,
         (ULONG)g_sae.hnp_iter, (unsigned)g_as.comebacks);
 }
@@ -3100,14 +3231,25 @@ static int as_prepare(void *c, const struct iwm_scan_result *bss)
 static int as_tx_mgmt(void *c, const uint8_t *f, uint16_t n)
 {
     unsigned first = g_sta.log_n;
+    const uint8_t *shown = f;
+    uint16_t shown_n = n;
     int rc;
     (void)c;
-    rc = iwm_sta_tx_mgmt(&g_sta, f, n);
+    if (g_as.state == IWM_AS_UP && g_pmf_assoc &&
+        (f[0] == IWM_FC0_DEAUTH || f[0] == IWM_FC0_DISASSOC))
+        rc = pmf_mgmt_send(f, n);
+    else
+        rc = iwm_sta_tx_mgmt(&g_sta, f, n);
+    if (rc == IWM_OK && g_as.state == IWM_AS_UP && g_pmf_assoc && g_pmf_on &&
+        (f[0] == IWM_FC0_DEAUTH || f[0] == IWM_FC0_DISASSOC)) {
+        shown = g_pmf_tx;
+        shown_n = (uint16_t)(n + IWM_CCMP_MGMT_OVERHEAD);
+    }
     log_sta_cmds(first);
     dprintf(0, "iwm: assoc tx fc %02x len %u rc %d phase %u sent %lu resp %lu\n",
-            (unsigned)f[0], (unsigned)n, rc, (unsigned)g_sta.phase,
+            (unsigned)shown[0], (unsigned)shown_n, rc, (unsigned)g_sta.phase,
             (ULONG)g_sta.tx_sent, (ULONG)g_sta.tx_resp);
-    log_frame("txfrm", f, n);
+    log_frame("txfrm", shown, shown_n);
     return rc;
 }
 
@@ -3166,6 +3308,8 @@ static void log_wpa(const char *why)
  * reply was lost ("tx ... err 1").  It is sent by as_up() as soon as
  * iwm_sta_up() has finished. */
 #define IWPA_P_TXQ       0x10U
+#define IWPA_P_IGTK_FW   0x20U
+#define IWPA_P_BIGTK_FW  0x40U
 #ifndef IWPA_KEY_WAIT_POLLS
 #define IWPA_KEY_WAIT_POLLS 64U  /* drain passes before a key response is lost */
 #endif
@@ -3178,15 +3322,18 @@ static uint16_t g_iwpa_eth_len;
 static uint8_t g_iwpa_tk[16];
 static uint8_t g_iwpa_gtk[16];
 static uint8_t g_iwpa_gtk_idx;
+static uint8_t g_iwpa_igtk_key[16], g_iwpa_igtk_ipn[6];
+static uint8_t g_iwpa_bigtk_key[16], g_iwpa_bigtk_ipn[6];
+static uint8_t g_iwpa_igtk_idx, g_iwpa_bigtk_idx;
 static ULONG g_iwpa_tx_plain, g_iwpa_tx_enc, g_iwpa_tx_err, g_iwpa_busy;
 static ULONG g_iwpa_foreign, g_iwpa_key_rc_err;
 /* d112: keys this association put into the firmware, removed again at link
  * down (d111 left them: a.log, group key id 1 of Link_to_Nowhere was still
  * in slot 1 while LWEmp used slot 2).  Bit 0 pairwise, bit 1 + id group. */
-static uint8_t g_iwpa_fw_keys;
+static uint16_t g_iwpa_fw_keys;
 static ULONG g_iwpa_key_removed, g_iwpa_key_remove_err;
 static ULONG g_iwpa_tx_deferred;   /* d114: replies held for station up */
-static ULONG g_iwpa_igtk;          /* d115: IGTKs received (not installed) */
+static ULONG g_iwpa_igtk;          /* IGTKs received and queued for install */
 static ULONG g_iwpa_mq_ok0, g_iwpa_mq_fail0;  /* mgmt TX counts at link up */
 
 static int iwpa_active(void)
@@ -3199,6 +3346,10 @@ static void iwpa_drop_pending(void)
     g_iwpa_pend = 0;
     iwm_crypto_wipe(g_iwpa_tk, sizeof(g_iwpa_tk));
     iwm_crypto_wipe(g_iwpa_gtk, sizeof(g_iwpa_gtk));
+    iwm_crypto_wipe(g_iwpa_igtk_key, sizeof(g_iwpa_igtk_key));
+    iwm_crypto_wipe(g_iwpa_igtk_ipn, sizeof(g_iwpa_igtk_ipn));
+    iwm_crypto_wipe(g_iwpa_bigtk_key, sizeof(g_iwpa_bigtk_key));
+    iwm_crypto_wipe(g_iwpa_bigtk_ipn, sizeof(g_iwpa_bigtk_ipn));
 }
 
 static void iwpa_mix_tsc(void)
@@ -3211,8 +3362,9 @@ static void iwpa_mix_tsc(void)
  * follows the association response within milliseconds). */
 static void iwpa_link_up(void)
 {
+    static uint8_t supp_ie[IWM_SUPP_IE_MAX];
     const uint8_t *ap_ie;
-    unsigned ap_len = 0;
+    unsigned ap_len = 0, supp_len;
     int rc;
 
     iwpa_drop_pending();
@@ -3239,8 +3391,15 @@ static void iwpa_link_up(void)
     }
     ap_ie = iwm_wpa_find_ie(&g_as_bss, 1, &ap_len);
     iwpa_mix_tsc();
-    rc = iwm_supp_start(&g_supp, g_ad.mac, g_as_bss.bssid, g_as.sec,
-                        g_as.sec_len, ap_ie, ap_ie ? ap_len : 0U);
+    supp_len = g_as.sec_len;
+    memcpy(supp_ie, g_as.sec, supp_len);
+    if (g_as.sae_h2e && supp_len + 3U <= sizeof(supp_ie)) {
+        supp_ie[supp_len++] = 244;
+        supp_ie[supp_len++] = 1;
+        supp_ie[supp_len++] = 0x20;
+    }
+    rc = iwm_supp_start(&g_supp, g_ad.mac, g_as_bss.bssid, supp_ie,
+                         supp_len, ap_ie, ap_ie ? ap_len : 0U);
     g_iwpa_on = rc == IWM_OK;
     g_iwpa_initial = 1;
     dprintf(0, "iwm: iwpa start rc %d ie %u ap-ie %u akm %s%s\n", rc,
@@ -3291,12 +3450,15 @@ static void iwpa_link_down(void)
      * station still exists (callers run before iwm_sta_teardown(), at task
      * time).  A key command still in flight is answered through
      * iwm_sta_notif() during the waits below. */
-    for (i = 0; i < 5U; ++i) {
+    for (i = 0; i < 9U; ++i) {
         if (!(g_iwpa_fw_keys & (1U << i)))
             continue;
         memset(&sk, 0, sizeof(sk));
         sk.pairwise = (uint8_t)(i == 0U);
         sk.keyid = (uint8_t)(i ? i - 1U : 0U);
+        sk.cipher = (uint8_t)(i >= 5U ? IWM_STA_KEY_CIPHER_CMAC :
+                                        IWM_STA_KEY_CIPHER_CCM);
+        sk.mfp = (uint8_t)(i >= 5U);
         st = 0;
         rc = iwm_sta_set_key(&g_sta, &sk, 1, &st);
         if (rc == IWM_OK)
@@ -3304,7 +3466,8 @@ static void iwpa_link_down(void)
         else
             ++g_iwpa_key_remove_err;
         dprintf(0, "iwm: iwpa key remove %s id %u rc %d st %08lx\n",
-                i ? "group" : "pairwise", (unsigned)sk.keyid, rc, (ULONG)st);
+                i >= 5U ? "management" : (i ? "group" : "pairwise"),
+                (unsigned)sk.keyid, rc, (ULONG)st);
     }
     g_iwpa_fw_keys = 0;
     iwpa_log("down");
@@ -3429,11 +3592,21 @@ static void iwpa_rx(const uint8_t *eth, uint16_t n)
         g_iwpa_pend |= IWPA_P_GTK_FW;
     }
     if (act & IWM_SUPP_ACT_IGTK) {
-        /* The IGTK (BIP-CMAC-128) of a management-frame-protection
-         * association.  Not given to the firmware yet: broadcast management
-         * frames of the AP stay unchecked, and unicast ones are neither
-         * encrypted nor decrypted here. */
+        memcpy(g_iwpa_igtk_key, g_supp.igtk, 16);
+        memcpy(g_iwpa_igtk_ipn, g_supp.igtk_ipn, 6);
+        g_iwpa_igtk_idx = (uint8_t)g_supp.igtk_id;
+        (void)iwm_bip_install(&g_pmf_igtk, g_supp.igtk_id, g_supp.igtk,
+                              g_supp.igtk_ipn);
+        g_iwpa_pend |= IWPA_P_IGTK_FW;
         ++g_iwpa_igtk;
+    }
+    if (act & IWM_SUPP_ACT_BIGTK) {
+        memcpy(g_iwpa_bigtk_key, g_supp.bigtk, 16);
+        memcpy(g_iwpa_bigtk_ipn, g_supp.bigtk_ipn, 6);
+        g_iwpa_bigtk_idx = (uint8_t)g_supp.bigtk_id;
+        (void)iwm_bip_install(&g_pmf_bigtk, g_supp.bigtk_id, g_supp.bigtk,
+                              g_supp.bigtk_ipn);
+        g_iwpa_pend |= IWPA_P_BIGTK_FW;
     }
     iwm_supp_wipe_keys(&g_supp);
     dprintf(0, "iwm: iwpa rx len %u info %02x%02x act %x state %u err %u pend %x\n",
@@ -3537,6 +3710,58 @@ static void iwpa_service(void)
                 (unsigned)g_iwpa_gtk_idx, rc);
         if (g_supp.state == IWM_SUPP_DONE)
             iwpa_log("keys");
+    }
+    if ((g_iwpa_pend & IWPA_P_IGTK_FW) && !g_sta.key_wait) {
+        memset(&sk, 0, sizeof(sk));
+        sk.keyid = g_iwpa_igtk_idx;
+        sk.keylen = 16;
+        sk.cipher = IWM_STA_KEY_CIPHER_CMAC;
+        sk.mfp = 1;
+        sk.rx_seq_valid = 1;
+        memcpy(sk.key, g_iwpa_igtk_key, 16);
+        memcpy(sk.rx_seq, g_iwpa_igtk_ipn, 6);
+        rc = iwm_sta_set_key_async(&g_sta, &sk, 0);
+        iwm_crypto_wipe(&sk, sizeof(sk));
+        if (rc == IWM_EBUSY)
+            return;
+        g_iwpa_pend &= (uint8_t)~IWPA_P_IGTK_FW;
+        iwm_crypto_wipe(g_iwpa_igtk_key, sizeof(g_iwpa_igtk_key));
+        iwm_crypto_wipe(g_iwpa_igtk_ipn, sizeof(g_iwpa_igtk_ipn));
+        if (rc == IWM_OK) {
+            ++g_ad.key_added;
+            g_iwpa_fw_keys |= (uint16_t)(1U << (1U + g_iwpa_igtk_idx));
+        } else {
+            ++g_ad.key_failed;
+            ++g_iwpa_key_rc_err;
+        }
+        dprintf(0, "iwm: iwpa key igtk id %u fw rc %d\n",
+                (unsigned)g_iwpa_igtk_idx, rc);
+    }
+    if ((g_iwpa_pend & IWPA_P_BIGTK_FW) && !g_sta.key_wait) {
+        memset(&sk, 0, sizeof(sk));
+        sk.keyid = g_iwpa_bigtk_idx;
+        sk.keylen = 16;
+        sk.cipher = IWM_STA_KEY_CIPHER_CMAC;
+        sk.mfp = 1;
+        sk.rx_seq_valid = 1;
+        memcpy(sk.key, g_iwpa_bigtk_key, 16);
+        memcpy(sk.rx_seq, g_iwpa_bigtk_ipn, 6);
+        rc = iwm_sta_set_key_async(&g_sta, &sk, 0);
+        iwm_crypto_wipe(&sk, sizeof(sk));
+        if (rc == IWM_EBUSY)
+            return;
+        g_iwpa_pend &= (uint8_t)~IWPA_P_BIGTK_FW;
+        iwm_crypto_wipe(g_iwpa_bigtk_key, sizeof(g_iwpa_bigtk_key));
+        iwm_crypto_wipe(g_iwpa_bigtk_ipn, sizeof(g_iwpa_bigtk_ipn));
+        if (rc == IWM_OK) {
+            ++g_ad.key_added;
+            g_iwpa_fw_keys |= (uint16_t)(1U << (1U + g_iwpa_bigtk_idx));
+        } else {
+            ++g_ad.key_failed;
+            ++g_iwpa_key_rc_err;
+        }
+        dprintf(0, "iwm: iwpa key bigtk id %u fw rc %d\n",
+                (unsigned)g_iwpa_bigtk_idx, rc);
     }
 }
 
@@ -3954,7 +4179,11 @@ static void log_txresp(void)
 static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
 {
     static const uint8_t bc[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    int pmf_plain = 0;
     (void)c;
+    if (g_as.state == IWM_AS_UP && n >= 24U && f[0] == 0x80U &&
+        g_pmf_beacon_assoc && g_pmf_bigtk.valid && !g_mgmt_beacon_ok)
+        return;
     if (g_as.state != IWM_AS_IDLE)
         rxdiag_frame(f, n, g_as_bss.bssid, g_as.aid, g_as.state == IWM_AS_UP);
     if (g_as.state == IWM_AS_AUTH || g_as.state == IWM_AS_ASSOC) {
@@ -3977,10 +4206,33 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
                 return;
             f = g_pmf_rx;
             n = pl;
+            pmf_plain = 1;
         } else if (g_pmf_assoc && f[24] == IWM_80211_CAT_BLOCK_ACK) {
             ++g_pmf_unprot_drop;
             return;
         }
+    }
+    /* SA Query is a robust action.  Reply to a protected request with the
+     * same transaction id; a matching protected response proves that the AP
+     * still holds this association and cancels a spoofed cleartext teardown. */
+    if (g_as.state == IWM_AS_UP && n >= 28U && f[0] == IWM_FC0_ACTION &&
+        f[24] == IWM_80211_CAT_SA_QUERY &&
+        memcmp(f + 4, g_ad.mac, 6) == 0 &&
+        memcmp(f + 10, g_as_bss.bssid, 6) == 0) {
+        if (!pmf_plain) {
+            ++g_pmf_unprot_drop;
+            return;
+        }
+        if (f[25] == IWM_80211_SA_QUERY_REQ) {
+            ++g_sa_query_req_rx;
+            (void)sa_query_send(IWM_80211_SA_QUERY_RESP, f + 26);
+        } else if (f[25] == IWM_80211_SA_QUERY_RESP) {
+            ++g_sa_query_resp_rx;
+            if (g_sa_query_pending &&
+                memcmp(f + 26, g_sa_query_trans, 2) == 0)
+                g_sa_query_pending = 0;
+        }
+        return;
     }
     /* d88 transmit BA: an accepted ADDBA response is followed by Linux's
      * ADD_STA QUEUES|TID_DISABLE_TX update.  The command is asynchronous; its
@@ -4039,7 +4291,7 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
             if (brc != IWM_OK) {
                 addba[27] = (uint8_t)IWM_80211_STATUS_REQUEST_DECLINED;
                 addba[28] = 0;
-                g_addba_rc = ba_action_send(addba, l);       /* d120 */
+                g_addba_rc = pmf_mgmt_send(addba, l);       /* d120 */
                 ++g_addba_declined;
             }
         }
@@ -4066,11 +4318,53 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
         memcmp(f + 10, g_as_bss.bssid, 6) == 0 &&
         (memcmp(f + 4, g_ad.mac, 6) == 0 || memcmp(f + 4, bc, 6) == 0)) {
         ++g_deauth_frames;
+        if (g_pmf_assoc && !(f[1] & IWM_FC1_PROTECTED)) {
+            if (memcmp(f + 4, bc, 6) == 0) {
+                /* A group-addressed robust frame is valid only with a fresh,
+                 * correct IGTK MMIE. */
+                if (!g_pmf_igtk.valid || !pmf_bip_accept(f, n, 0)) {
+                    ++g_pmf_unprot_drop;
+                    return;
+                }
+            } else {
+                /* A clear unicast frame may be forged: do not tear down until
+                 * the protected SA Query times out. */
+                ++g_pmf_unprot_drop;
+                sa_query_start(f[0], (uint16_t)(f[24] | (f[25] << 8)));
+                return;
+            }
+        }
+        if ((f[1] & IWM_FC1_PROTECTED) || memcmp(f + 4, bc, 6) == 0)
+            g_sa_query_pending = 0;
         if (!g_deauth_pending) {          /* d112: keep the first */
             g_deauth_fc = f[0];
-            /* d115: a protected one (PMF) has its reason encrypted */
-            g_deauth_reason = (f[1] & IWM_FC1_PROTECTED) ? 0xffffU :
-                              (uint16_t)(f[24] | (f[25] << 8));
+            if (f[1] & IWM_FC1_PROTECTED) {
+                /* d115: a protected one (PMF) has its reason encrypted.
+                 * d126: unprotect it with the pairwise key, as the protected
+                 * action frames above (firmware-decrypted or software CCMP,
+                 * same replay counter).  The teardown is unchanged: a frame
+                 * that cannot be unprotected still ends the association,
+                 * only its reason stays unknown (65535).  Unicast only: a
+                 * broadcast deauth under MFP uses BIP, not CCMP, and has
+                 * Protected clear. */
+                ULONG fw0 = g_pmf_rx_fw, sw0 = g_pmf_rx_sw;
+                uint16_t pl = memcmp(f + 4, g_ad.mac, 6) == 0 ?
+                              pmf_rx_unprotect(f, n) : 0;
+                if (pl >= 26U) {
+                    g_deauth_reason = (uint16_t)(g_pmf_rx[24] |
+                                                 (g_pmf_rx[25] << 8));
+                    g_deauth_prot = (uint8_t)(g_pmf_rx_fw != fw0 ? 1U :
+                                              g_pmf_rx_sw != sw0 ? 2U : 3U);
+                } else {
+                    g_deauth_reason = 0xffffU;
+                    g_deauth_prot = 3;
+                }
+                iwm_crypto_wipe(g_pmf_rx, sizeof(g_pmf_rx));
+            } else {
+                g_deauth_reason = (uint16_t)(f[24] | (f[25] << 8));
+                g_deauth_prot = (uint8_t)(g_pmf_assoc &&
+                                  memcmp(f + 4, bc, 6) == 0 ? 4U : 0U);
+            }
             g_deauth_pending = 1;
         }
     }
@@ -4079,6 +4373,8 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
 static void handle_deauth(void)
 {
     unsigned first = g_sta.log_n;
+    if (g_sa_query_pending)
+        sa_query_task();
     if (!g_deauth_pending)
         return;
     g_deauth_pending = 0;
@@ -4092,9 +4388,15 @@ static void handle_deauth(void)
     g_ap_lost_info = ((ULONG)(g_iwpa_on ? (g_supp.state & 0x0fU) : 0U) << 24) |
                      ((ULONG)g_deauth_fc << 16) | g_deauth_reason;
     g_ap_lost_now = 1;
-    dprintf(0, "iwm: assoc lost: AP sent %s reason %u (first of %lu, %lu sends refused since)\n",
+    dprintf(0, "iwm: assoc lost: AP sent %s reason %u %s (first of %lu, %lu sends refused since)\n",
             g_deauth_fc == IWM_FC0_DEAUTH ? "deauth" : "disassoc",
-            (unsigned)g_deauth_reason, g_deauth_frames, g_tx_after_lost);
+            (unsigned)g_deauth_reason,
+            g_deauth_prot == 1U ? "protected/fw" :
+            g_deauth_prot == 2U ? "protected/sw" :
+            g_deauth_prot == 3U ? "protected/undecrypted" :
+            g_deauth_prot == 4U ? "bip/igtk" :
+            g_deauth_prot == 5U ? "clear/sa-query-timeout" : "clear",
+            g_deauth_frames, g_tx_after_lost);
     g_deauth_frames = 0;
     g_tx_after_lost = 0;
     if (g_data.secure)

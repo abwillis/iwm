@@ -379,6 +379,83 @@ int iwm_p256_solve_y(uint8_t y[32], const uint8_t x[32], unsigned y_lsb)
     return 1;
 }
 
+void iwm_p256_reduce48(uint8_t out[32], const uint8_t in[48])
+{
+    static fe acc, bm, t, bytev;
+    static const fe base256 = { 0x0100 };
+    unsigned i;
+    memset(acc, 0, sizeof(acc));
+    fe_to_mont(bm, base256);
+    for (i = 0; i < 48U; ++i) {
+        fe_mul(acc, acc, bm);
+        memset(bytev, 0, sizeof(bytev));
+        bytev[0] = in[i];
+        fe_to_mont(t, bytev);
+        fe_add(acc, acc, t);
+    }
+    fe_from_mont(t, acc);
+    to_bytes(out, t);
+}
+
+/* RFC 9380 map_to_curve_simple_swu for y^2 = x^3 - 3x + b, Z = -10. */
+int iwm_p256_sswu(uint8_t x[32], uint8_t y[32], const uint8_t u[32])
+{
+    static fe uv, um, z, tv1, tv2, den, inv, x1, x2, gx1, gx2, ym, chk;
+    static fe a, b, inv3, inv30, t, one;
+    static const fe three = { 3 };
+    static const fe thirty = { 30 };
+    static const fe p_minus_10 = {
+        0xfff5, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x0000, 0x0000,
+        0x0000, 0x0000, 0x0000, 0x0000, 0x0001, 0x0000, 0xffff, 0xffff
+    };
+    int use_x1;
+    from_bytes(uv, u);
+    if (fe_cmp(uv, p256_p) >= 0)
+        return IWM_EINVAL;
+    fe_to_mont(um, uv);
+    fe_to_mont(z, p_minus_10);
+    fe_to_mont(a, three);
+    fe_to_mont(b, p256_b);
+    memcpy(one, p256_one, sizeof(fe));
+
+    fe_mul(tv1, um, um);                 /* u^2 */
+    fe_mul(tv1, tv1, z);                 /* Z u^2 */
+    fe_mul(tv2, tv1, tv1);               /* Z^2 u^4 */
+    fe_add(den, tv1, tv2);
+    if (fe_zero(den)) {
+        fe_to_mont(t, thirty);           /* B / (Z A) = B / 30 */
+        fe_pow(inv30, t, p256_pm2);
+        fe_mul(x1, b, inv30);
+    } else {
+        fe_pow(inv, den, p256_pm2);
+        fe_add(inv, inv, one);
+        fe_pow(inv3, a, p256_pm2);       /* (-B/A) = B/3 */
+        fe_mul(t, b, inv3);
+        fe_mul(x1, t, inv);
+    }
+    curve_rhs(gx1, x1);
+    fe_mul(x2, tv1, x1);
+    curve_rhs(gx2, x2);
+
+    fe_pow(ym, gx1, p256_sqrt_exp);
+    fe_mul(chk, ym, ym);
+    use_x1 = fe_cmp(chk, gx1) == 0;
+    if (!use_x1) {
+        fe_pow(ym, gx2, p256_sqrt_exp);
+        fe_mul(chk, ym, ym);
+        if (fe_cmp(chk, gx2) != 0)
+            return IWM_EFORMAT;
+        memcpy(x1, x2, sizeof(fe));
+    }
+    fe_from_mont(t, x1);
+    to_bytes(x, t);
+    fe_from_mont(t, ym);
+    to_bytes(y, t);
+    if ((unsigned)(y[31] & 1U) != (unsigned)(u[31] & 1U))
+        iwm_p256_neg_y(y);
+    return IWM_OK;
+}
+
 void iwm_p256_neg_y(uint8_t y[32])
 {
     static fe v;

@@ -43,4 +43,9 @@ int iwm_p256_cmp(const uint8_t a[32], const uint8_t b[32]);
 void iwm_p256_scalar_add(uint8_t out[32], const uint8_t a[32],
                          const uint8_t b[32]);
 
+/* SAE H2E helpers for group 19. */
+void iwm_p256_reduce48(uint8_t out[32], const uint8_t in[48]);
+int iwm_p256_sswu(uint8_t x[32], uint8_t y[32], const uint8_t u[32]);
+
 #endif
+

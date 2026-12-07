@@ -594,6 +594,47 @@ void iwm_hmac_sha256(const uint8_t *key, unsigned key_len, const void *data,
     iwm_hmac_sha256_vec(key, key_len, 1U, d, l, out);
 }
 
+void iwm_hkdf_sha256_extract(const uint8_t *salt, unsigned salt_len,
+                             unsigned n, const uint8_t *const *data,
+                             const unsigned *len, uint8_t prk[32])
+{
+    static const uint8_t zero[32] = { 0 };
+    if (!salt) {
+        salt = zero;
+        salt_len = sizeof(zero);
+    }
+    iwm_hmac_sha256_vec(salt, salt_len, n, data, len, prk);
+}
+
+int iwm_hkdf_sha256_expand(const uint8_t prk[32], const void *info,
+                           unsigned info_len, uint8_t *out, unsigned out_len)
+{
+    const uint8_t *d[3];
+    unsigned l[3];
+    uint8_t t[32], ctr = 1;
+    unsigned pos = 0, take, have = 0;
+    if (!prk || (!out && out_len) || out_len > 255U * 32U)
+        return IWM_EINVAL;
+    d[0] = t;
+    d[1] = (const uint8_t *)info;
+    d[2] = &ctr;
+    l[1] = info_len;
+    l[2] = 1U;
+    while (pos < out_len) {
+        l[0] = have;
+        iwm_hmac_sha256_vec(prk, 32U, 3U, d, l, t);
+        have = 32U;
+        take = out_len - pos;
+        if (take > 32U)
+            take = 32U;
+        memcpy(out + pos, t, take);
+        pos += take;
+        ++ctr;
+    }
+    iwm_crypto_wipe(t, sizeof(t));
+    return IWM_OK;
+}
+
 void iwm_kdf_sha256(const uint8_t *key, unsigned key_len, const char *label,
                     const uint8_t *context, unsigned context_len,
                     uint8_t *out, unsigned out_bits)

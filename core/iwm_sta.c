@@ -1488,12 +1488,15 @@ int iwm_sta_key_build(const struct iwm_sta_key *k, int remove, uint8_t *out)
     if (remove) {
         flags |= IWM_STA_KEY_FLG_NOT_VALID;
     } else {
-        flags |= (uint16_t)(IWM_STA_KEY_FLG_CCM |
+        flags |= (uint16_t)((k->cipher == IWM_STA_KEY_CIPHER_CMAC ?
+                             IWM_STA_KEY_FLG_CMAC : IWM_STA_KEY_FLG_CCM) |
                             ((uint16_t)(k->keyid & 3U) <<
                              IWM_STA_KEY_FLG_KEYID_POS));
         if (k->mfp)
             flags |= IWM_STA_KEY_FLG_MFP;            /* d120 */
         memcpy(out + 4, k->key, 16);
+        if (k->rx_seq_valid)
+            memcpy(out + 36, k->rx_seq, 6);
     }
     out[0] = IWM_STA_KEY_STA_ID;
     out[1] = k->pairwise ? (uint8_t)IWM_STA_KEY_OFF_PAIRWISE :

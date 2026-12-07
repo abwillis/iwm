@@ -110,6 +110,22 @@ uint16_t iwm_assoc_build_addba_request(struct iwm_assoc *as, uint8_t tid,
     return 33U;
 }
 
+uint16_t iwm_assoc_build_sa_query(struct iwm_assoc *as, uint8_t action,
+                                  const uint8_t trans[2], uint8_t *out,
+                                  uint16_t cap)
+{
+    uint8_t *b;
+    if (!as || !trans || !out || cap < 28U ||
+        (action != IWM_80211_SA_QUERY_REQ &&
+         action != IWM_80211_SA_QUERY_RESP))
+        return 0;
+    b = put_hdr_to(as, out, IWM_FC0_ACTION);
+    b[0] = IWM_80211_CAT_SA_QUERY;
+    b[1] = action;
+    b[2] = trans[0]; b[3] = trans[1];
+    return 28U;
+}
+
 int iwm_assoc_parse_addba_response(const struct iwm_assoc *as,
                                    const uint8_t *f, uint16_t n,
                                    uint8_t dialog, uint8_t tid,
@@ -323,10 +339,26 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
         memcpy(p, as->sec, as->sec_len);
         p += as->sec_len;
     }
+    if (as->sae_h2e) {                           /* RSNXE: SAE H2E bit 5 */
+        *p++ = 244; *p++ = 1; *p++ = 0x20;
+    }
     if (as->ht && (as->bss.ht ||
                    (bss_find_ie(&as->bss, 45, &hl) != NULL && hl >= 26U))) {
+#if IWM_ASSOC_HT_LINUX
+        if (as->beacon_prot) {
+            memcpy(p, g_ht20_ie, 28); p += 28;    /* HT element only */
+            *p++ = 127; *p++ = 11;
+            memcpy(p, g_ht20_ie + 30, 8);         /* existing Linux bits */
+            memset(p + 8, 0, 3); p[10] = 0x10; p += 11;
+        } else
+#endif
+        {
         memcpy(p, g_ht20_ie, sizeof(g_ht20_ie));
         p += sizeof(g_ht20_ie);
+        }
+    } else if (as->beacon_prot) {                /* Ext Cap: bit 84 */
+        *p++ = 127; *p++ = 11;
+        memset(p, 0, 11); p[10] = 0x10; p += 11;
     }
     if (as->ht && as->bss.network_type == IWM_NETWORK_TYPE_OFDM5 &&
         (as->bss.vht ||
@@ -493,6 +525,55 @@ const uint8_t *iwm_wpa_find_ie(const struct iwm_scan_result *bss, int rsn,
     if (p)
         *len = l;
     return p;
+}
+
+static const uint8_t *find_bss_ie(const struct iwm_scan_result *bss, uint8_t id,
+                                  unsigned *len)
+{
+    const uint8_t *sets[2];
+    unsigned sizes[2], s;
+    sets[0] = bss->ie_length > IWM_80211_FIXED_LEN ?
+              bss->ies + IWM_80211_FIXED_LEN : NULL;
+    sizes[0] = bss->ie_length > IWM_80211_FIXED_LEN ?
+               bss->ie_length - IWM_80211_FIXED_LEN : 0;
+    sets[1] = bss->sec; sizes[1] = bss->sec_len;
+    for (s = 0; s < 2U; ++s) {
+        unsigned pos = 0;
+        while (sets[s] && pos + 2U <= sizes[s]) {
+            unsigned l = sets[s][pos + 1U];
+            if (pos + 2U + l > sizes[s])
+                break;
+            if (sets[s][pos] == id) {
+                *len = l;
+                return sets[s] + pos + 2U;
+            }
+            pos += 2U + l;
+        }
+    }
+    return NULL;
+}
+
+int iwm_wpa_sae_h2e(const struct iwm_scan_result *bss)
+{
+    unsigned len = 0, i;
+    const uint8_t *v;
+    if (!bss)
+        return 0;
+    for (i = 0; i < sizeof(bss->rates); ++i)
+        if ((bss->rates[i] & 0x7fU) == 123U)       /* H2E-only selector */
+            return 1;
+    v = find_bss_ie(bss, 244U, &len);
+    return v && len >= 1U && (v[0] & 0x20U);
+}
+
+int iwm_wpa_beacon_prot(const struct iwm_scan_result *bss)
+{
+    unsigned len = 0;
+    const uint8_t *v;
+    if (!bss)
+        return 0;
+    v = find_bss_ie(bss, 127U, &len);
+    return v && len >= 11U && (v[10] & 0x10U);
 }
 
 int iwm_wpa_build_ie(const struct iwm_scan_result *bss, uint32_t auth_mode,

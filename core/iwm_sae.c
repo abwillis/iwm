@@ -83,6 +83,12 @@ int iwm_sae_wants(const struct iwm_sae *s, const uint8_t *ssid,
            memcmp(ssid, s->ssid, ssid_len) == 0;
 }
 
+void iwm_sae_set_h2e(struct iwm_sae *s, int enabled)
+{
+    if (s)
+        s->h2e = (uint8_t)(enabled != 0);
+}
+
 void iwm_sae_wipe(struct iwm_sae *s)
 {
     if (!s)
@@ -149,16 +155,100 @@ static int derive_pwe(struct iwm_sae *s)
     return found ? IWM_OK : IWM_ENOTSUP;
 }
 
+static void be_sub(uint8_t out[32], const uint8_t a[32], const uint8_t b[32])
+{
+    int i;
+    unsigned borrow = 0;
+    for (i = 31; i >= 0; --i) {
+        unsigned av = a[i], bv = (unsigned)b[i] + borrow;
+        out[i] = (uint8_t)(av - bv);
+        borrow = av < bv;
+    }
+}
+
+/* IEEE 802.11 H2E for group 19, without a password identifier. */
+static int derive_pwe_h2e(struct iwm_sae *s)
+{
+    static const char l1[] = "SAE Hash to Element u1 P1";
+    static const char l2[] = "SAE Hash to Element u2 P2";
+    static const uint8_t zero[32] = { 0 };
+    static const uint8_t rm1[32] = {
+        0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+        0xbc,0xe6,0xfa,0xad,0xa7,0x17,0x9e,0x84,
+        0xf3,0xb9,0xca,0xc2,0xfc,0x63,0x25,0x50
+    };
+    uint8_t prk[32], wide[48], u[32], p1[64], p2[64], addrs[12], val[32];
+    const uint8_t *d[1];
+    unsigned l[1];
+    int rc;
+
+    d[0] = s->pwd; l[0] = s->pwd_len;
+    iwm_hkdf_sha256_extract(s->ssid, s->ssid_len, 1U, d, l, prk);
+    rc = iwm_hkdf_sha256_expand(prk, l1, sizeof(l1) - 1U, wide, sizeof(wide));
+    if (rc != IWM_OK)
+        goto out;
+    iwm_p256_reduce48(u, wide);
+    rc = iwm_p256_sswu(p1, p1 + 32, u);
+    if (rc != IWM_OK)
+        goto out;
+    rc = iwm_hkdf_sha256_expand(prk, l2, sizeof(l2) - 1U, wide, sizeof(wide));
+    if (rc != IWM_OK)
+        goto out;
+    iwm_p256_reduce48(u, wide);
+    rc = iwm_p256_sswu(p2, p2 + 32, u);
+    if (rc != IWM_OK)
+        goto out;
+    rc = iwm_p256_add(p1, p1 + 32, p1, p1 + 32, p2, p2 + 32);
+    if (rc != 1) {
+        rc = IWM_EFORMAT;
+        goto out;
+    }
+
+    if (memcmp(s->own, s->peer, 6) > 0) {
+        memcpy(addrs, s->own, 6); memcpy(addrs + 6, s->peer, 6);
+    } else {
+        memcpy(addrs, s->peer, 6); memcpy(addrs + 6, s->own, 6);
+    }
+    d[0] = addrs; l[0] = sizeof(addrs);
+    iwm_hkdf_sha256_extract(zero, sizeof(zero), 1U, d, l, val);
+    if (iwm_p256_cmp(val, rm1) >= 0)
+        be_sub(val, val, rm1);
+    {
+        int i;                                  /* (val mod (r-1)) + 1 */
+        for (i = 31; i >= 0; --i)
+            if (++val[i] != 0)
+                break;
+    }
+    rc = iwm_p256_mul(s->pwe, s->pwe + 32, val, p1, p1 + 32);
+    rc = rc == 1 ? IWM_OK : IWM_EFORMAT;
+    if (rc == IWM_OK)
+        ++s->h2e_runs;
+out:
+    iwm_crypto_wipe(prk, sizeof(prk));
+    iwm_crypto_wipe(wide, sizeof(wide));
+    iwm_crypto_wipe(u, sizeof(u));
+    iwm_crypto_wipe(p1, sizeof(p1));
+    iwm_crypto_wipe(p2, sizeof(p2));
+    iwm_crypto_wipe(val, sizeof(val));
+    return rc;
+}
+
 /* The Authentication frame body of our commit (with the token, if any). */
 static void build_commit(struct iwm_sae *s)
 {
     uint8_t *p = s->tx;
     put_le16(p, IWM_SAE_ALG);
     put_le16(p + 2, 1U);
-    put_le16(p + 4, 0U);
+    put_le16(p + 4, s->h2e ? IWM_SAE_STATUS_H2E : 0U);
     put_le16(p + 6, IWM_SAE_GROUP);
     p += 8;
     if (s->token_len) {
+        if (s->h2e) {
+            *p++ = 255U;                       /* Element ID Extension */
+            *p++ = (uint8_t)(s->token_len + 1U);
+            *p++ = IWM_SAE_EXT_TOKEN;
+        }
         memcpy(p, s->token, s->token_len);
         p += s->token_len;
     }
@@ -217,7 +307,7 @@ int iwm_sae_start_fixed(struct iwm_sae *s, const uint8_t own[6],
     memcpy(s->peer, peer, 6);
     iwm_sae_mix(s, s->own, 6U);                   /* never the same pool twice */
     iwm_sae_mix(s, s->peer, 6U);
-    if (derive_pwe(s) != IWM_OK) {
+    if ((s->h2e ? derive_pwe_h2e(s) : derive_pwe(s)) != IWM_OK) {
         s->last_err = IWM_SAE_E_PWE;
         s->state = IWM_SAE_FAILED;
         return IWM_ENOTSUP;
@@ -320,8 +410,18 @@ unsigned iwm_sae_rx(struct iwm_sae *s, const uint8_t *b, unsigned len)
     seq = iwm_get_le16(b + 2);
     status = iwm_get_le16(b + 4);
     if (status == IWM_SAE_STATUS_TOKEN && seq == 1U) {
+        const uint8_t *tok = b + 8;
+        unsigned tok_len = len >= 8U ? len - 8U : 0U;
+        if (s->h2e && tok_len >= 3U && tok[0] == 255U &&
+            tok[1] >= 1U && tok[2] == IWM_SAE_EXT_TOKEN &&
+            (unsigned)tok[1] + 2U == tok_len) {
+            tok_len = (unsigned)tok[1] - 1U;
+            tok += 3;
+        } else if (s->h2e) {
+            tok_len = IWM_SAE_TOKEN_MAX + 1U;      /* malformed container */
+        }
         if (len < 8U || iwm_get_le16(b + 6) != IWM_SAE_GROUP ||
-            len - 8U > IWM_SAE_TOKEN_MAX) {
+            tok_len > IWM_SAE_TOKEN_MAX) {
             ++s->drops;
             return 0;
         }
@@ -330,16 +430,16 @@ unsigned iwm_sae_rx(struct iwm_sae *s, const uint8_t *b, unsigned len)
         if (s->tokens >= 3U)
             return fail(s, IWM_SAE_E_TOKEN, (uint16_t)status);
         ++s->tokens;
-        s->token_len = (uint8_t)(len - 8U);
-        memcpy(s->token, b + 8, s->token_len);
+        s->token_len = (uint8_t)tok_len;
+        memcpy(s->token, tok, s->token_len);
         build_commit(s);
         return IWM_SAE_ACT_TX;
     }
     if (status == IWM_SAE_STATUS_GROUP)
         return fail(s, IWM_SAE_E_GROUP, (uint16_t)status);
-    if (status == IWM_SAE_STATUS_H2E)
+    if (status == IWM_SAE_STATUS_H2E && !s->h2e)
         return fail(s, IWM_SAE_E_H2E, (uint16_t)status);
-    if (status != 0U)
+    if (status != 0U && !(s->h2e && status == IWM_SAE_STATUS_H2E))
         return fail(s, IWM_SAE_E_STATUS, (uint16_t)status);
     if (seq == 1U) {                               /* the AP's commit */
         if (len < 8U + 96U) {

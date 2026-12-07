@@ -173,6 +173,7 @@ int iwm_supp_start(struct iwm_supp *s, const uint8_t own[6],
     }
     s->last_err = IWM_SUPP_E_NONE;
     s->igtk_found = 0;
+    s->bigtk_found = 0;
     if (!s->pmk_valid) {
         s->state = IWM_SUPP_FAILED;
         s->last_err = IWM_SUPP_E_NOPMK;
@@ -211,7 +212,9 @@ void iwm_supp_wipe_keys(struct iwm_supp *s)
     iwm_crypto_wipe(s->tk, sizeof(s->tk));
     iwm_crypto_wipe(s->gtk, sizeof(s->gtk));
     iwm_crypto_wipe(s->igtk, sizeof(s->igtk));
+    iwm_crypto_wipe(s->bigtk, sizeof(s->bigtk));
     s->igtk_found = 0;
+    s->bigtk_found = 0;
 }
 
 /* PTK = PRF-384(PMK, "Pairwise key expansion", Min(AA,SPA) || Max(AA,SPA) ||
@@ -328,6 +331,8 @@ static int parse_kd(struct iwm_supp *s, unsigned n, const uint8_t **rsn_ie,
     unsigned pos = 0, len;
     int found = 0;
     s->igtk_found = 0;
+    s->bigtk_found = 0;
+    s->kd_rsnxe_h2e = 0;
     if (rsn_ie)
         *rsn_ie = 0;
     while (pos + 2U <= n) {
@@ -341,6 +346,8 @@ static int parse_kd(struct iwm_supp *s, unsigned n, const uint8_t **rsn_ie,
         if (p[pos] == 48U && rsn_ie && !*rsn_ie) {
             *rsn_ie = p + pos;
             *rsn_len = len + 2U;
+        } else if (p[pos] == 244U && len >= 1U && (p[pos + 2U] & 0x20U)) {
+            s->kd_rsnxe_h2e = 1;
         } else if (p[pos] == 0xddU && len == 28U && p[pos + 2U] == 0x00 &&
                    p[pos + 3U] == 0x0f && p[pos + 4U] == 0xac &&
                    p[pos + 5U] == 0x09) {
@@ -349,6 +356,14 @@ static int parse_kd(struct iwm_supp *s, unsigned n, const uint8_t **rsn_ie,
             memcpy(s->igtk_ipn, p + pos + 8U, 6);
             memcpy(s->igtk, p + pos + 14U, 16);
             s->igtk_found = 1;
+        } else if (p[pos] == 0xddU && len == 28U && p[pos + 2U] == 0x00 &&
+                   p[pos + 3U] == 0x0f && p[pos + 4U] == 0xac &&
+                   p[pos + 5U] == 0x0a) {
+            /* BIGTK KDE for beacon protection: id, BIPN, 16-byte key. */
+            s->bigtk_id = iwm_get_le16(p + pos + 6U);
+            memcpy(s->bigtk_ipn, p + pos + 8U, 6);
+            memcpy(s->bigtk, p + pos + 14U, 16);
+            s->bigtk_found = 1;
         } else if (p[pos] == 0xddU && len >= 6U && p[pos + 2U] == 0x00 &&
                    p[pos + 3U] == 0x0f && p[pos + 4U] == 0xac &&
                    p[pos + 5U] == 0x01) {
@@ -387,6 +402,20 @@ static int ie_matches(const struct iwm_supp *s, const uint8_t *ie,
                (a.caps & 0x00c0U) == (b.caps & 0x00c0U);
     return a.group == b.group && a.pairwise == b.pairwise && a.akm == b.akm &&
            (a.caps & 0x00c0U) == (b.caps & 0x00c0U);
+}
+
+static int own_ie_h2e(const struct iwm_supp *s)
+{
+    unsigned pos = 0;
+    while (pos + 2U <= s->ie_len) {
+        unsigned n = s->ie[pos + 1U];
+        if (pos + 2U + n > s->ie_len)
+            break;
+        if (s->ie[pos] == 244U && n >= 1U && (s->ie[pos + 2U] & 0x20U))
+            return 1;
+        pos += 2U + n;
+    }
+    return 0;
 }
 
 static unsigned rx_m1(struct iwm_supp *s, const uint8_t *f)
@@ -458,7 +487,8 @@ static unsigned rx_m3(struct iwm_supp *s, const uint8_t *f, unsigned len)
         s->state = IWM_SUPP_FAILED;
         return IWM_SUPP_ACT_FAIL;
     }
-    if (!ie_matches(s, rsn, rsn_len)) {
+    if (!ie_matches(s, rsn, rsn_len) ||
+        (s->akm_sae && own_ie_h2e(s) && !s->kd_rsnxe_h2e)) {
         iwm_crypto_wipe(s->kd, sizeof(s->kd));
         iwm_crypto_wipe(s->gtk, sizeof(s->gtk));
         s->last_err = IWM_SUPP_E_IE;
@@ -480,6 +510,10 @@ static unsigned rx_m3(struct iwm_supp *s, const uint8_t *f, unsigned len)
     if (s->igtk_found) {
         act |= IWM_SUPP_ACT_IGTK;
         ++s->igtk_seen;
+    }
+    if (s->bigtk_found) {
+        act |= IWM_SUPP_ACT_BIGTK;
+        ++s->bigtk_seen;
     }
     /* A PTK rekey usually carries the GTK already installed: keep it. */
     if (!s->gtk_set || s->gtk_cur_idx != s->gtk_idx ||
@@ -526,19 +560,24 @@ static unsigned rx_g1(struct iwm_supp *s, const uint8_t *f, unsigned len)
     ++s->tx_g2;
     if (s->igtk_found)
         ++s->igtk_seen;
+    if (s->bigtk_found)
+        ++s->bigtk_seen;
     /* The installed key in the same slot again (a retransmitted group
      * message 1): reply, never reinstall. */
     if (s->gtk_set && s->gtk_cur_idx == s->gtk_idx &&
         iwm_crypto_memcmp(s->gtk_cur, s->gtk, 16) == 0) {
         iwm_crypto_wipe(s->gtk, sizeof(s->gtk));
-        return IWM_SUPP_ACT_TX | (s->igtk_found ? IWM_SUPP_ACT_IGTK : 0U);
+        return IWM_SUPP_ACT_TX |
+               (s->igtk_found ? IWM_SUPP_ACT_IGTK : 0U) |
+               (s->bigtk_found ? IWM_SUPP_ACT_BIGTK : 0U);
     }
     memcpy(s->gtk_cur, s->gtk, 16);
     s->gtk_cur_idx = s->gtk_idx;
     s->gtk_set = 1;
     ++s->gtk_installs;
     return IWM_SUPP_ACT_TX | IWM_SUPP_ACT_GTK |
-           (s->igtk_found ? IWM_SUPP_ACT_IGTK : 0U);
+           (s->igtk_found ? IWM_SUPP_ACT_IGTK : 0U) |
+           (s->bigtk_found ? IWM_SUPP_ACT_BIGTK : 0U);
 }
 
 unsigned iwm_supp_rx(struct iwm_supp *s, const uint8_t *eapol, unsigned len)

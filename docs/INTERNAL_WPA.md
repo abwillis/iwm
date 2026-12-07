@@ -118,8 +118,28 @@ SAE `err`: 1 no password, 2 no password element, 3 malformed, 4 group, 5 scalar,
 6 element, 7 reflection, 8 confirm mismatch (wrong password), 9 AP refused
 (status code in `ap status`), 10 AP requires H2E (status 126), 11 token loop.
 
-Not implemented (next steps, each needs the firmware behaviour confirmed from a
-log): IGTK installation (firmware MGMT_MCAST_KEY command), the ADD_STA MFP flag,
-CCMP-protected unicast management frames (deauthentication, SA Query response,
-block-ack action frames), hash-to-element.
+## d127: H2E and complete PMF paths
+
+- SAE group 19 selects hash-to-element when the BSS advertises RSNXE SAE-H2E
+  bit 5 (or the H2E-only membership selector).  PT uses HKDF-SHA-256, two
+  48-byte field reductions and the P-256 SSWU map; PWE is the MAC-derived
+  scalar times PT.  The association request and EAPOL message 2 carry RSNXE,
+  message 3 must repeat H2E, commits use status 126, and anti-clogging tokens
+  use extension container 93.
+- IGTK and BIGTK KDEs are parsed, installed in Intel key slots with CMAC/MFP
+  flags and their initial IPN, and retained in software for BIP-CMAC-128.
+  Group-addressed deauthentication/disassociation frames and negotiated
+  protected beacons are checked for a fresh MMIE before use.
+- Locally generated deauthentication/disassociation, block-ack actions and SA
+  Query actions use the existing software CCMP management-frame path.
+- Protected SA Query requests are answered.  A clear unicast teardown on an MFP
+  link starts a protected SA Query; five 205-ms response windows precede the
+  teardown.
+
+Hardware validation still required: API-46 CMAC key slots (especially BIGTK
+ids 6/7) have not been exercised on the 9560 firmware.  The portable P-256
+implementation remains variable-time as documented in `iwm_ecc.h`; H2E removes
+the hunting-and-pecking retry loop but does not make that arithmetic constant
+time.  Only group 19 is offered, so no rejected-group retry/list is generated.
+
 

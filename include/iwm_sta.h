@@ -546,6 +546,7 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
 #define IWM_STA_KEY_LEN            64U
 #define IWM_STA_KEY_STA_ID         0U      /* the AP is station 0 */
 #define IWM_STA_KEY_FLG_CCM        0x0002U
+#define IWM_STA_KEY_FLG_CMAC       0x0006U
 #define IWM_STA_KEY_FLG_KEY_MAP    0x0008U
 #define IWM_STA_KEY_FLG_KEYID_POS  8U
 #define IWM_STA_KEY_FLG_NOT_VALID  0x0800U
@@ -556,12 +557,17 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
 #define IWM_STA_KEY_OFF_PAIRWISE   0U
 #define IWM_STA_KEY_OFF_GROUP0     4U      /* group key id 0; ids 1-3 use 1-3 */
 #define IWM_STA_KEY_STATUS_OK      0x1UL
+#define IWM_STA_KEY_CIPHER_CCM     0U
+#define IWM_STA_KEY_CIPHER_CMAC    1U
 
 struct iwm_sta_key {
     uint8_t pairwise;         /* 1: PTK (TX and RX), 0: GTK (RX) */
-    uint8_t keyid;            /* 0-3 */
+    uint8_t keyid;            /* GTK 0-3, IGTK 4/5, BIGTK 6/7 */
     uint8_t keylen;           /* 16 */
     uint8_t key[16];
+    uint8_t cipher;           /* IWM_STA_KEY_CIPHER_* */
+    uint8_t rx_seq_valid;
+    uint8_t rx_seq[6];        /* initial receive PN/IPN, least significant first */
     uint8_t mfp;              /* d120: association uses management frame
                                  protection: IWM_STA_KEY_FLG_MFP */
 };

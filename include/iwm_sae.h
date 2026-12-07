@@ -4,9 +4,7 @@
 
 /* d115: WPA3-Personal authentication (SAE, IEEE 802.11-2020 12.4), the
  * station side, finite cyclic group 19 (NIST P-256) only, password element
- * by hunting-and-pecking (12.4.4.2.2).  An AP that offers "H2E and HnP"
- * (Cisco Catalyst 9800: SAE Password Element "Both") accepts it; an AP that
- * requires hash-to-element does not (status 126, reported as IWM_SAE_E_H2E).
+ * by hunting-and-pecking (12.4.4.2.2) or hash-to-element (12.4.4.2.3).
  *
  * OS independent.  The caller sends the frame body in tx[0..tx_len) as an
  * Authentication frame (algorithm 3 is already in it) and feeds every
@@ -22,10 +20,11 @@
 #define IWM_SAE_GROUP         19U
 #define IWM_SAE_PWD_MAX       128U
 #define IWM_SAE_TOKEN_MAX     48U
-#define IWM_SAE_BODY_MAX      (6U + 2U + IWM_SAE_TOKEN_MAX + 96U)
+#define IWM_SAE_BODY_MAX      (6U + 2U + 3U + IWM_SAE_TOKEN_MAX + 96U)
 #define IWM_SAE_STATUS_TOKEN  76U     /* anti-clogging token required */
 #define IWM_SAE_STATUS_GROUP  77U     /* finite cyclic group not supported */
 #define IWM_SAE_STATUS_H2E    126U    /* SAE hash-to-element */
+#define IWM_SAE_EXT_TOKEN     93U     /* Anti-Clogging Token Container */
 
 #define IWM_SAE_IDLE          0U
 #define IWM_SAE_COMMITTED     1U      /* commit sent */
@@ -54,6 +53,7 @@
 struct iwm_sae {
     /* configuration (SET OID) */
     uint8_t enabled;
+    uint8_t h2e;                    /* use H2E/PT and status code 126 */
     uint8_t ssid_len;
     uint8_t ssid[32];
     uint8_t pwd_len;
@@ -84,6 +84,7 @@ struct iwm_sae {
     uint32_t pool_ctr;
     /* counters */
     uint32_t tx_commit, tx_confirm, rx_commit, rx_confirm, drops, hnp_iter;
+    uint32_t h2e_runs;
 };
 
 void iwm_sae_init(struct iwm_sae *s);
@@ -92,6 +93,7 @@ int iwm_sae_configure(struct iwm_sae *s, const uint8_t *ssid, unsigned ssid_len,
                       const uint8_t *pwd, unsigned pwd_len);
 int iwm_sae_wants(const struct iwm_sae *s, const uint8_t *ssid,
                   unsigned ssid_len);
+void iwm_sae_set_h2e(struct iwm_sae *s, int enabled);
 void iwm_sae_mix(struct iwm_sae *s, const void *data, unsigned len);
 /* Password element and our commit for an association between own (this
  * station) and peer (the AP).  IWM_OK: tx holds the commit frame body,

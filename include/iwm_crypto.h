@@ -85,6 +85,15 @@ void iwm_hmac_sha256_vec(const uint8_t *key, unsigned key_len, unsigned n,
 void iwm_hmac_sha256(const uint8_t *key, unsigned key_len, const void *data,
                      unsigned data_len, uint8_t out[IWM_SHA256_LEN]);
 
+/* RFC 5869 HKDF with SHA-256. */
+void iwm_hkdf_sha256_extract(const uint8_t *salt, unsigned salt_len,
+                             unsigned n, const uint8_t *const *data,
+                             const unsigned *len,
+                             uint8_t prk[IWM_SHA256_LEN]);
+int iwm_hkdf_sha256_expand(const uint8_t prk[IWM_SHA256_LEN],
+                           const void *info, unsigned info_len,
+                           uint8_t *out, unsigned out_len);
+
 /* IEEE 802.11-2020 12.7.1.6.2 KDF-Hash-Length with SHA-256: out_bits bits of
  * HMAC(key, i || label || context || out_bits), i and out_bits 16-bit little
  * endian.  The PTK of AKM 8 (SAE) and the SAE key derivation use it.  A bit
