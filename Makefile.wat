@@ -25,8 +25,9 @@ ACPITK = $(OS2TK)\acpi
 !endif
 # Message compiler (OS/2 Toolkit bin).  Override if it is not on PATH:
 #   wmake -f makefile.wat MKMSGF=E:\OS2TK45\bin\mkmsgf.exe
+# DDK and MiniDDK each have mkmsfg.exe under tools (though the date is older)
 !ifndef MKMSGF
-MKMSGF = mkmsgf
+MKMSGF = $(MINIDDK)\tools\mkmsgf
 !endif
 
 MINIDDK_H = $(MINIDDK)\base\h

@@ -1,7 +1,4 @@
-;IWM32 (Intel Wireless-AC 9560, Drv32 NDIS MAC) message source.
-;Build: mkmsgf IWM32.acs IWM32.MSG   (install beside IWM32.OS2 in \IBMCOM\MACS)
 ;Numbers 1-9 are reserved for common code and must be the same for all drivers
-;(same text and numbering as the multimac MMAGE/R8169 files).
 ;Numbers 10-up are for this driver.
 IWM
 IWM0001I: IWM32 NDIS device driver %1
