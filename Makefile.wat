@@ -23,6 +23,11 @@ DRV16 = $(OS2TK)\drv16
 !ifndef ACPITK
 ACPITK = $(OS2TK)\acpi
 !endif
+# Message compiler (OS/2 Toolkit bin).  Override if it is not on PATH:
+#   wmake -f makefile.wat MKMSGF=E:\OS2TK45\bin\mkmsgf.exe
+!ifndef MKMSGF
+MKMSGF = mkmsgf
+!endif
 
 MINIDDK_H = $(MINIDDK)\base\h
 DDK_H     = $(DDK)\base\h
@@ -47,6 +52,10 @@ B = build
 DRIVER = $(B)\IWM32.OS2
 LOADER = $(B)\IWMFWLD.EXE
 SSIDCON = $(B)\SSIDCONNECT.EXE
+# lantran.log message file read by NdisInit()/NdisLogMsg(); install it
+# beside IWM32.OS2 in \IBMCOM\MACS.
+MSGSRC = os2\iwm32.acs
+MSGFILE = $(B)\IWM32.MSG
 LNKFILE = $(O)\IWM32.lnk
 
 INC_R0 = -i=include -i=os2 -i=$(DRV32_H) -i=$(MINIDDK_H) -i=$(OS2TK_H) &
@@ -74,7 +83,8 @@ SC_OBJS = $(O)\r3_ssidconnect.obj $(O)\r3_crypto.obj
 
 all: .SYMBOLIC check ring3 driver
 ring3: .SYMBOLIC dirs $(LOADER) $(SSIDCON)
-driver: .SYMBOLIC check dirs $(DRIVER)
+driver: .SYMBOLIC check dirs $(DRIVER) $(MSGFILE)
+msg: .SYMBOLIC dirs $(MSGFILE)
 
 dirs: .SYMBOLIC
     @if not exist $(O) mkdir $(O)
@@ -189,6 +199,10 @@ $(SSIDCON): $(SC_OBJS)
 $(DRIVER): $(R0_OBJS) $(LNKFILE)
     $(LINK) @$(LNKFILE)
 
+# Same step as multimac tools\Makefile.mif: mkmsgf $(TARGET).acs $(TARGET).msg
+$(MSGFILE): $(MSGSRC)
+    $(MKMSGF) $(MSGSRC) $@
+
 $(LNKFILE): makefile.wat $(R0_OBJS)
     @%create $@
     @%append $@ name $(DRIVER)
@@ -213,6 +227,7 @@ paths: .SYMBOLIC
     @echo DRV32   = $(DRV32)
     @echo DRV16   = $(DRV16)
     @echo ACPITK  = $(ACPITK)
+    @echo MKMSGF  = $(MKMSGF)
 
 clean: .SYMBOLIC
     @if exist $(O)\*.obj del $(O)\*.obj
@@ -221,4 +236,7 @@ clean: .SYMBOLIC
     @if exist $(DRIVER) del $(DRIVER)
     @if exist $(LOADER) del $(LOADER)
     @if exist $(SSIDCON) del $(SSIDCON)
+    @if exist $(MSGFILE) del $(MSGFILE)
     @if exist *.err del *.err
+
+

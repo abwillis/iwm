@@ -86,6 +86,8 @@ static UCHAR g_nd_fail_first_cls = 0xffU;
 static USHORT g_nd_ind_lastrc;
 static USHORT g_nd_ind_type;
 static char g_message_file[] = "IWM32.MSG";
+/* %1 of lantran.log message 1 (multimac passes its BLDLEVEL string). */
+static char g_log_banner[] = "IWM32 d127 " __DATE__ " " __TIME__;
 static int g_cfg_lan = -1;      /* PROTOCOL.INI LANNUMBER; -1 = not set */
 
 /* d50: receive-indication contract diagnostics.
@@ -348,19 +350,27 @@ static int register_mac(void *context, struct iwm_adapter *adapter)
                 g_swq_mem ? "allocated" : "alloc failed, disabled");
     }
 
-    rc = NdisInit(g_message_file);
+    rc = NdisInit(g_message_file); /* also opens LANTRAN.LOG, even on rc != 0 */
+    /* Same lantran.log sequence as multimac common32/driver.c:
+     * 1 = driver/build banner (%1), 2 = Protocol Manager error,
+     * 4 = no supported hardware, 5 = invalid PROTOCOL.INI parameter.
+     * Requires IWM32.MSG next to IWM32.OS2 with the multimac numbering. */
+    NdisLogMsg(1, 1, 1, g_log_banner);
     if (rc < 0) {
         dprintf(0, "iwm: NDIS PROTMAN initialization failed %d\n", rc);
+        NdisLogMsg(2, 1, 0, NULL);
         return IWM_ENODEV;
     }
     if (rc != 0) {
         dprintf(0, "iwm: NDIS PROTOCOL.INI rejected %d\n", rc);
+        NdisLogMsg(5, 1, 0, NULL);
         return IWM_EINVAL;
     }
     set_mac_tables();
     rc = NdisRegisterDriver();
     if (rc != 0) {
         dprintf(0, "iwm: NDIS MAC registration failed %d\n", rc);
+        NdisLogMsg(17, 1, 0, NULL);
         return IWM_EIO;
     }
     g_registered = 1;
