@@ -1,3 +1,10 @@
 REM Copy IWM32.OS2 and IWM32.NIF to C:\IBMCOM\MACS first.
 REM Place the MAC driver after the normal MPTS/PROTMAN support drivers.
 DEVICE=C:\IBMCOM\MACS\IWM32.OS2
+REM Boot-time firmware load for the detected adapter.  RUN= runs after all
+REM DEVICE= drivers.  /AUTO looks in the directory of IWMFWLD.EXE (or
+REM /AUTO:dir) for, on the 9560, iwlwifi-9000-pu-b0-jf-b0-46.ucode and then
+REM iwm-9000.ucode.
+RUN=C:\IBMCOM\MACS\IWMFWLD.EXE /AUTO
+REM Experimental (d129/d130 hung or trapped at boot): ring-0 load at DEVICE=
+REM init with  DEVICE=C:\IBMCOM\MACS\IWM32.OS2 /FWAUTO

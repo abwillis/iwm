@@ -9,6 +9,62 @@ char cDevName[] = "WRND32$";
 static int g_opened;   /* open count: XWLAN and IWMFWLD.EXE both open this device */
 static int g_status_pending;   /* READ returns one status line per open */
 
+/* d129: DEVICE= switches for the init-time firmware load.
+ *   /FW:name     image to load (bare name: looked up in /FWDIR:)
+ *   /FWDIR:dir   directory for the per-device names (default \IBMCOM\MACS
+ *                on the boot drive)
+ *   /NOFW        no init-time load; IWMFWLD.EXE supplies the image
+ * Paths may not contain spaces.
+ * d131: the ring-0 load is OFF unless /FWAUTO is given.  d129 hung and d130
+ * trapped at DEVICE= init with it on.  D32File* are marked experimental and
+ * init-only in Dev32lib.h and may need BASEDEV init context; the supported
+ * boot-time path is RUN=...\IWMFWLD.EXE /AUTO in CONFIG.SYS. */
+static char g_fw_file[128];
+static char g_fw_dir[96] = "\\IBMCOM\\MACS";
+static int g_fw_auto = 0;
+
+static const char *arg_copy(const char *p, char *out, unsigned max)
+{
+    unsigned n = 0;
+
+    while (*p && *p != ' ' && *p != '\t') {
+        if (n + 1U < max)
+            out[n++] = *p;
+        ++p;
+    }
+    out[n] = 0;
+    return p;
+}
+
+static void parse_args(const char *p)
+{
+    if (!p)
+        return;
+    while (*p) {
+        if (*p++ != '/')
+            continue;
+        if (ArgCmp(p, "FWDIR:")) {
+            p = arg_copy(p + 6, g_fw_dir, sizeof(g_fw_dir));
+            continue;
+        }
+        if (ArgCmp(p, "FW:")) {
+            p = arg_copy(p + 3, g_fw_file, sizeof(g_fw_file));
+            continue;
+        }
+        if (ArgCmp(p, "FWAUTO")) {
+            g_fw_auto = 1;
+            p += 6;
+            continue;
+        }
+        if (ArgCmp(p, "NOFW")) {
+            g_fw_auto = 0;
+            p += 4;
+            continue;
+        }
+        dprintf(0, "iwm: unrecognized switch /%s\n", p);
+    }
+}
+
 static void StratInit(REQPACKET *prp)
 {
     int rc;
@@ -18,6 +74,10 @@ static void StratInit(REQPACKET *prp)
     D32g_DbgFlags |= D32DBGF_TIMESTAMP;
     dprintf(0, "iwm: M1 probe build, args '%s'\n",
             Far16ToFlat(prp->init_in.szArgs));
+    parse_args((const char *)Far16ToFlat(prp->init_in.szArgs));
+    IWM_BT1("init, autoload %s", g_fw_auto ? "on (/FWAUTO)" : "off");
+    if (g_fw_auto)
+        iwm_d32_fw_autoload_request(g_fw_file[0] ? g_fw_file : 0, g_fw_dir);
 
     rc = iwm_d32_rm_create_driver();
     if (rc != IWM_OK) {
@@ -25,19 +85,26 @@ static void StratInit(REQPACKET *prp)
         prp->usStatus = RPDONE;
         return;
     }
+    IWM_BT("PCI probe");
     rc = iwm_d32_m1();
     iwm_m1_rc = (unsigned long)rc;
     dprintf(0, "iwm: M1 result %d\n", rc);
+    IWM_BT1("PCI probe rc %d", rc);
 
     if (rc == 0) {
+        /* d130: the autoload requested above runs inside the attach,
+         * before NdisInit(); see iwm_d32_fw_autoload_request(). */
+        IWM_BT("attach");
         rc = iwm_d32_fw_attach();
         dprintf(0, "iwm: fw attach %d\n", rc);
+        IWM_BT1("attach rc %d", rc);
     } else {
         iwm_d32_rm_destroy(1);
     }
 
     /* Stay loaded whatever the result, so the log can be read through
      * \DEV\WRND32$ and a hooked MSI is never left without its handler. */
+    IWM_BT("init done");
     prp->usStatus = RPDONE;
 }
 

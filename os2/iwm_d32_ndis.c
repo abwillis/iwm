@@ -1041,6 +1041,11 @@ int __syscall NdisDriverReleaseRx(USHORT receive_handle)
     return INVALID_FUNCTION;
 }
 
+void iwm_d32_log_msg(unsigned num, const char *ins)
+{
+    NdisLogMsg((USHORT)num, 1, (USHORT)(ins ? 1 : 0), (char *)ins);
+}
+
 void iwm_d32_ndis_log(const char *why)
 {
     dprintf(0,

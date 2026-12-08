@@ -1,6 +1,8 @@
 @echo off
-rem Select the firmware file that matches the detected adapter and supported API.
-rem The name below is a deployment example; firmware is not distributed here.
-D:\IBMCOM\MACS\IWMFWLD.EXE D:\IBMCOM\MACS\iwm-9000.ucode
+rem The firmware is normally loaded at boot by RUN=...\IWMFWLD.EXE /AUTO in
+rem CONFIG.SYS (see CONFIG.SYS.example).  Running it again here is harmless:
+rem it exits 0 without sending anything when the driver already holds an
+rem image.  Firmware is not distributed here.
+D:\IBMCOM\MACS\IWMFWLD.EXE /AUTO
 if errorlevel 1 echo IWM firmware load failed.
 rem XWLAN starts and controls wpa_supplicant when a WPA profile is activated.

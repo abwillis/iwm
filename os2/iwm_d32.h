@@ -21,6 +21,37 @@ volatile unsigned long *iwm_d32_csr(void);
 /* Create the adapter and bind the firmware store; call once M1 passed. */
 int iwm_d32_fw_attach(void);
 
+/* d129: init-time firmware load.  Picks the image for the probed device (or
+ * uses 'file': a bare name is looked up in 'dir', a name containing \ / or :
+ * is used as given), reads it with the Drv32 D32File* calls (init time only)
+ * and stages it through the IWMFWLD BEGIN/DATA/COMMIT path.  The INIT/runtime
+ * boot runs at the first IOCTL.  Call from StratInit after iwm_d32_fw_attach. */
+int iwm_d32_fw_autoload(const char *file, const char *dir);
+
+/* d130: request the init-time load before iwm_d32_fw_attach(); the attach
+ * then reads the file after the adapter and store exist but BEFORE NdisInit()
+ * opens LANTRAN.LOG, and writes the lantran.log result after NDIS start. */
+void iwm_d32_fw_autoload_request(const char *file, const char *dir);
+
+/* d130: boot-screen trace (DevHlp_Save_Message via iprintf), so a hang at
+ * DEVICE= init shows the last step reached.
+ * d131: off by default.  The d130 build trapped (TRAP 000e in OS2KRNL, CR2
+ * 00530972) with no IWM32: line on screen, so iprintf at DEVICE= init is
+ * itself unproven.  -dIWM_BOOT_TRACE=1 turns it back on. */
+#ifndef IWM_BOOT_TRACE
+#define IWM_BOOT_TRACE 0
+#endif
+#if IWM_BOOT_TRACE
+#define IWM_BT(msg) iprintf("IWM32: %s\n", (msg))
+#define IWM_BT1(fmt, a) iprintf("IWM32: " fmt "\n", (a))
+#else
+#define IWM_BT(msg) ((void)0)
+#define IWM_BT1(fmt, a) ((void)0)
+#endif
+
+/* lantran.log entry from IWM32.MSG; ins is the %1 insert or 0. */
+void iwm_d32_log_msg(unsigned num, const char *ins);
+
 /* STRATEGY_GENIOCTL for firmware-loader category 0x91 and GenMAC 0x99. */
 void iwm_d32_ioctl(REQPACKET *prp);
 

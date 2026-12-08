@@ -18,3 +18,4 @@ IWM0014I: IWM32 MAC address: %1
 IWM0015I: IWM32 Error: Memory allocate failed %1
 IWM0016I: IWM32 Setup interrupt %1
 IWM0017I: IWM32 Error: NDIS MAC registration failed %1
+IWM0018I: IWM32 Firmware loaded: %1

@@ -454,6 +454,37 @@ static struct iwm_fwbig *g_big;
 #define g_data (g_big->data)
 #define g_bdg  (g_big->bad)
 static int g_attached;
+/* d129: set when iwm_d32_fw_autoload() committed an image at init time; the
+ * first IOCTL then boots it (see ioctl_body()). */
+static int g_fw_boot_deferred;
+/* d130: autoload requested by StratInit, run inside iwm_d32_fw_attach()
+ * before NDIS start; its lantran.log message is written after NDIS start. */
+static int g_fw_auto_req;
+static const char *g_fw_auto_file;
+static const char *g_fw_auto_dir;
+static unsigned g_fw_log_num;
+static char g_fw_log_ins[260];
+
+void iwm_d32_fw_autoload_request(const char *file, const char *dir)
+{
+    g_fw_auto_req = 1;
+    g_fw_auto_file = file;
+    g_fw_auto_dir = dir;
+}
+
+static void fw_log_defer(unsigned num, const char *ins)
+{
+    g_fw_log_num = num;
+    g_fw_log_ins[0] = 0;
+    if (ins) {
+        unsigned n = 0;
+        while (ins[n] && n + 1U < sizeof(g_fw_log_ins)) {
+            g_fw_log_ins[n] = ins[n];
+            ++n;
+        }
+        g_fw_log_ins[n] = 0;
+    }
+}
 
 int iwm_d32_fw_attach(void)
 {
@@ -551,9 +582,23 @@ int iwm_d32_fw_attach(void)
         iwm_fw_loader_bind_rx(&g_loader, &g_rxq);
         iwm_fw_loader_bind_tx(&g_loader, &g_tx);
         g_attached = 1;
+        if (g_fw_auto_req) {
+            int arc;
+
+            IWM_BT("firmware autoload start");
+            arc = iwm_d32_fw_autoload(g_fw_auto_file, g_fw_auto_dir);
+            dprintf(0, "iwm: fw autoload %d\n", arc);
+            IWM_BT1("firmware autoload rc %d", arc);
+        }
         iwm_d32_ndis_bind(&g_ndis, &g_ad);
+        IWM_BT("NDIS start");
         rc = iwm_ndis_start(&g_ndis);
         dprintf(0, "iwm: NDIS start %d\n", rc);
+        IWM_BT1("NDIS start rc %d", rc);
+        if (g_fw_log_num) {
+            iwm_d32_log_msg(g_fw_log_num, g_fw_log_ins[0] ? g_fw_log_ins : 0);
+            g_fw_log_num = 0;
+        }
     } else {
         iwm_tx_free(&g_tx);
         iwm_rx_free(&g_rxq);
@@ -4928,6 +4973,205 @@ static void log_commit(int rc)
                 (ULONG)im->section[i].flags);
 }
 
+/* d129: init-time firmware selection and load.
+ *
+ * File names follow Linux iwlwifi (cfg/9000.c): the 9560 CNVi parts use the
+ * "9000-pu-b0-jf-b0" image and the discrete 9260 the "9260-th-b0-jf-b0" one.
+ * API 46 is the only API this driver's parser and boot sequence have been
+ * run against, so only -46 is named.  The second name of each pair is the
+ * deployment name used by install\STARTUP.CMD.example up to d128.
+ * A-step silicon would need a different Linux image; supply it with /FW:. */
+static const char *const g_fw_9560[] = {
+    "iwlwifi-9000-pu-b0-jf-b0-46.ucode", "iwm-9000.ucode", 0
+};
+static const char *const g_fw_9260[] = {
+    "iwlwifi-9260-th-b0-jf-b0-46.ucode", "iwm-9260.ucode", 0
+};
+
+static const char *const *fw_names_for(uint16_t device)
+{
+    switch (device) {
+    case 0x9df0: case 0xa370: case 0x30dc: case 0x31dc:
+        return g_fw_9560;
+    case 0x2526:
+        return g_fw_9260;
+    default:
+        return 0;   /* 7000/8000 families: no boot sequence for them here */
+    }
+}
+
+static int fw_req(uint8_t fn, void *data, uint32_t len)
+{
+    static struct iwm_os2_ioctl r;   /* static: see W112 note */
+
+    memset(&r, 0, sizeof(r));
+    r.category = IWM_IOCTL_CATEGORY;
+    r.function = fn;
+    r.data = data;
+    r.data_length = len;
+    return iwm_os2_ioctl_dispatch(&g_ad, &r);
+}
+
+/* Read 'path' twice (CRC, then the chunks) and stage it exactly as
+ * IWMFWLD.EXE does, so the same length/CRC/TLV checks apply. */
+static int fw_load_file(const char *path)
+{
+    static struct iwm_fw_begin begin;   /* static: see W112 note */
+    struct iwm_fw_chunk *ch;
+    ULONG h, size, got, off, phys, frc;
+    uint32_t crc;
+    uint16_t seq;
+    int rc, begun = 0;
+
+    IWM_BT1("fw open %s", path);
+    frc = D32FileOpen((char *)path, &h);
+    IWM_BT1("fw open rc %lu", frc);
+    if (frc) {
+        dprintf(0, "iwm: fw file %s open rc %lu\n", path, frc);
+        return IWM_ENODEV;
+    }
+    frc = D32FileSize(h, &size);
+    IWM_BT1("fw size %lu", size);
+    if (frc || size == 0 || size > IWM_FW_IMAGE_MAX) {
+        dprintf(0, "iwm: fw file %s size rc %lu len %lu (max %lu)\n",
+                path, frc, size, (ULONG)IWM_FW_IMAGE_MAX);
+        D32FileClose(h);
+        return IWM_EINVAL;
+    }
+    ch = (struct iwm_fw_chunk *)D32AllocMem(sizeof(*ch), &phys, 0);
+    if (!ch) {
+        D32FileClose(h);
+        return IWM_ENOMEM;
+    }
+
+    crc = 0xFFFFFFFFUL;
+    rc = IWM_OK;
+    for (off = 0; off < size; off += got) {
+        ULONG want = size - off > IWM_FW_CHUNK_MAX ? IWM_FW_CHUNK_MAX
+                                                   : size - off;
+        got = 0;
+        frc = D32FileReadAt(h, off, ch->data, want, &got);
+        if (frc || got != want) {
+            dprintf(0, "iwm: fw file %s read at %lu rc %lu got %lu/%lu\n",
+                    path, off, frc, got, want);
+            rc = IWM_EIO;
+            goto out;
+        }
+        crc = iwm_crc32_update(crc, ch->data, got);
+    }
+    crc ^= 0xFFFFFFFFUL;
+    IWM_BT1("fw read pass 1 done, crc %08lx", (ULONG)crc);
+
+    memset(&begin, 0, sizeof(begin));
+    begin.magic = IWM_FW_MAGIC;
+    begin.total_length = size;
+    begin.expected_crc32 = crc;
+    rc = fw_req(IWM_IOCTL_FW_BEGIN, &begin, sizeof(begin));
+    IWM_BT1("fw begin rc %d", rc);
+    if (rc != IWM_OK) {
+        dprintf(0, "iwm: fw file %s begin rc %d state %d\n",
+                path, rc, (int)g_ad.firmware.state);
+        goto out;
+    }
+    begun = 1;
+    for (off = 0, seq = 0; off < size; off += got, ++seq) {
+        ULONG want = size - off > IWM_FW_CHUNK_MAX ? IWM_FW_CHUNK_MAX
+                                                   : size - off;
+        got = 0;
+        frc = D32FileReadAt(h, off, ch->data, want, &got);
+        if (frc || got != want) {
+            dprintf(0, "iwm: fw file %s reread at %lu rc %lu got %lu/%lu\n",
+                    path, off, frc, got, want);
+            rc = IWM_EIO;
+            goto out;
+        }
+        ch->offset = off;
+        ch->length = (uint16_t)got;
+        ch->sequence = seq;
+        rc = fw_req(IWM_IOCTL_FW_DATA, ch,
+                    (uint32_t)(IWM_FW_CHUNK_HEADER + got));
+        if (rc != IWM_OK) {
+            dprintf(0, "iwm: fw file %s data at %lu rc %d\n", path, off, rc);
+            goto out;
+        }
+    }
+    IWM_BT("fw read pass 2 done, commit");
+    rc = fw_req(IWM_IOCTL_FW_COMMIT, 0, 0);
+    IWM_BT1("fw commit rc %d", rc);
+    log_commit(rc);
+    dprintf(0, "iwm: fw file %s len %lu crc %08lx commit rc %d state %d\n",
+            path, size, (ULONG)crc, rc, (int)g_ad.firmware.state);
+    begun = 0;   /* COMMIT leaves LOADING or FAILED; nothing to abort */
+
+out:
+    if (begun && g_ad.firmware.state == IWM_FW_RECEIVING)
+        (void)fw_req(IWM_IOCTL_FW_ABORT, 0, 0);
+    D32FreeMem(ch);
+    D32FileClose(h);
+    IWM_BT1("fw close, rc %d", rc);
+    return rc;
+}
+
+int iwm_d32_fw_autoload(const char *file, const char *dir)
+{
+    static char path[260];
+    const char *const *names;
+    const char *one[2];
+    unsigned i;
+    int rc = IWM_ENODEV;
+
+    if (!g_attached || !g_ad.cfg)
+        return IWM_ESTATE;
+    dprintf(0, "iwm: fw autoload device %04x hwrev %08lx dir '%s' file '%s'\n",
+            (unsigned)g_ad.cfg->device_id, iwm_m1_hwrev,
+            dir ? dir : "", file ? file : "");
+    if (file && *file) {
+        one[0] = file;
+        one[1] = 0;
+        names = one;
+    } else {
+        names = fw_names_for(g_ad.cfg->device_id);
+        if (!names) {
+            dprintf(0, "iwm: fw autoload: no image named for %04x %s\n",
+                    (unsigned)g_ad.cfg->device_id, g_ad.cfg->name);
+            fw_log_defer(10, g_ad.cfg->name);
+            return IWM_ENOTSUP;
+        }
+    }
+    path[0] = 0;
+    for (i = 0; names[i]; ++i) {
+        const char *n = names[i];
+        const char *q;
+        int full = 0;
+        unsigned dl = 0, nl = (unsigned)strlen(n);
+
+        for (q = n; *q; ++q)
+            if (*q == '\\' || *q == '/' || *q == ':')
+                full = 1;
+        if (!full && dir && *dir)
+            dl = (unsigned)strlen(dir);
+        if (dl + 1U + nl + 1U > sizeof(path)) {
+            dprintf(0, "iwm: fw path too long for %s\n", n);
+            continue;
+        }
+        path[0] = 0;
+        if (dl) {
+            strcpy(path, dir);
+            if (path[dl - 1] != '\\' && path[dl - 1] != '/')
+                strcat(path, "\\");
+        }
+        strcat(path, n);
+        rc = fw_load_file(path);
+        if (rc == IWM_OK) {
+            g_fw_boot_deferred = 1;
+            fw_log_defer(18, path);
+            return IWM_OK;
+        }
+    }
+    fw_log_defer(10, path);
+    return rc;
+}
+
 /* d56: private 802.1X OIDs and the packet filter (see the EAPOL queue
  * above).  Returns 1 when the request was handled here.  ffffff0d/ffffff0e:
  * the supplicant passes DataLen 4 and the real size in parameters[1]. */
@@ -5249,6 +5493,18 @@ static void ioctl_body(REQPACKET *prp)
     }
     g_wait_us = 0;
     g_ioctl_wait_us = 0;
+    /* d129: the image read at DEVICE= init is booted here, in the first
+     * caller's task context, where d_delay() may yield.  Init time may not
+     * yield, and the boot waits for ALIVE and runs the INIT/runtime
+     * sequence. */
+    if (g_fw_boot_deferred) {
+        g_fw_boot_deferred = 0;
+        if (g_ad.firmware.state == IWM_FW_LOADING) {
+            int boot = start_init_firmware();
+            dprintf(0, "iwm: deferred boot of init-time firmware rc %d state %d\n",
+                    boot, (int)g_ad.firmware.state);
+        }
+    }
     handle_deauth();
     /* d119: host rate adaptation moves the start of the rate table; report
      * the current one (XWLAN polls OID_GEN_LINK_SPEED every 500 ms). */
