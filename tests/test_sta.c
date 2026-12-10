@@ -608,6 +608,33 @@ int main(void)
     iwm_sta_teardown(&sta);
     teardown_all();
     setup();
+    /* d132: the same AP for a card whose capabilities allow less: width_max
+     * 80 takes the 80 MHz block (center 58, position 1 + 4), 40 the HT40
+     * pair (control below the center: position 4), 20 only the primary. */
+    {
+        static const unsigned wm[3] = { 80U, 40U, 20U };
+        static const uint8_t ew[3] = { IWM_STA_PHY_WIDTH_80,
+                                       IWM_STA_PHY_WIDTH_40,
+                                       IWM_STA_PHY_WIDTH_20 };
+        static const uint8_t ep[3] = { 5U, 4U, 0U };
+        unsigned j;
+        for (j = 0; j < 3U; ++j) {
+            sta.width_max = (uint8_t)wm[j];
+            assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_OK);
+            assert(sta.channel_width == ew[j] && sta.ctrl_pos == ep[j] &&
+                   hw.last_phy[21] == ew[j] && hw.last_phy[22] == ep[j]);
+            iwm_sta_teardown(&sta);
+            teardown_all();
+            setup();
+        }
+        /* 0 and anything above the build limit change nothing */
+        sta.width_max = 160;
+        assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_OK &&
+               sta.channel_width == IWM_STA_PHY_WIDTH_160);
+        iwm_sta_teardown(&sta);
+        teardown_all();
+        setup();
+    }
 #endif
 #endif
 
@@ -625,6 +652,14 @@ int main(void)
     assert(iwm_sta_build(&sta, &iwm_sta_seq_up[2], buf) == IWM_OK &&
            ((get32(buf + IWM_STA_STAFLAGS_OFF) >> IWM_STA_FLG_FAT_POS) & 3U) ==
            IWM_STA_FLG_FAT_40);
+    iwm_sta_teardown(&sta);
+    teardown_all();
+    setup();
+    /* d132: a card without 802.11n (width_max 20) stays at 20 MHz here */
+    sta.width_max = 20;
+    assert(iwm_sta_prepare(&sta, &bss, OWN) == IWM_OK &&
+           sta.channel_width == IWM_STA_PHY_WIDTH_20 && sta.ctrl_pos == 0 &&
+           hw.last_phy[21] == IWM_STA_PHY_WIDTH_20);
     iwm_sta_teardown(&sta);
     teardown_all();
     setup();
@@ -1342,12 +1377,15 @@ int main(void)
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         /* In flight: slots 0 and 1.  A response for slot 1 reclaims both, a
-         * second one for slot 1 and one for slot 2 do not. */
+         * second one for slot 1 and one for slot 2 do not.  d135: the
+         * repeated slot 1 is behind read (already reclaimed): late; slot 2
+         * was never sent: stale. */
         iwm_tx_frame_done(&tx, DQS(1));
         assert(sq->read == 2 && sq->done == 1U);
         iwm_tx_frame_done(&tx, DQS(1));
         iwm_tx_frame_done(&tx, DQS(2));
-        assert(sq->read == 2 && sq->done == 1U && sq->stale == 5U);
+        assert(sq->read == 2 && sq->done == 1U && sq->stale == 4U &&
+               sq->late == 1U);
         /* Index wrap: reclaim across 255 -> 0. */
         sq->read = 254; sq->write = 2; sq->done = 0;
         iwm_tx_frame_done(&tx, DQS(0));
@@ -1373,7 +1411,32 @@ int main(void)
         for (i = 1; i < IWM_TX_FRAME_WINDOW - 1U; ++i)
             assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_EBUSY);
+        /* d135: the data path refuses a full window before converting the
+         * frame: no CCMP PN, no sequence number used, counted as busy. */
+        assert(iwm_tx_frame_full(&tx, IWM_TX_DATA_QUEUE) == 1 &&
+               iwm_tx_frame_full(&tx, 3) == 0);
+        {
+            static struct iwm_data dd;
+            static const uint8_t own[6] = { 2, 0, 0, 0, 0, 1 };
+            static const uint8_t ap[6] = { 2, 0, 0, 0, 0, 2 };
+            static uint8_t eth[60], key[16];
+            uint32_t pn_lo;
+            uint16_t sq;
+            memset(eth, 0, sizeof(eth));
+            memcpy(eth, ap, 6);
+            memcpy(eth + 6, own, 6);
+            eth[12] = 0x08;                       /* IPv4 */
+            iwm_data_init(&dd, &tx);
+            iwm_data_link(&dd, own, ap);
+            assert(iwm_data_set_ptk(&dd, key, 0) == IWM_OK);
+            pn_lo = dd.ptk_pn_lo;
+            sq = dd.seq;
+            assert(iwm_data_tx(&dd, eth, sizeof(eth)) == IWM_EBUSY);
+            assert(dd.ptk_pn_lo == pn_lo && dd.seq == sq &&
+                   dd.tx_busy == 1U && dd.tx_err == 0U && dd.tx_ok == 0U);
+        }
         iwm_tx_frame_done(&tx, DQS(0));
+        assert(iwm_tx_frame_full(&tx, IWM_TX_DATA_QUEUE) == 0);
         assert(iwm_tx_send_frame(&tx, IWM_TX_DATA_QUEUE, tc, f, 60, 26, &seq) == IWM_OK);
         /* d98: reclaim by BA scd_ssn.  read is 1, write is the window. */
         {
@@ -1386,6 +1449,9 @@ int main(void)
             assert(iwm_tx_reclaim_to(&tx, IWM_TX_DATA_QUEUE,
                                      IWM_TX_FRAME_WINDOW + 3U) == 0 &&
                    fq->read == 6 && fq->stale == st + 1U);
+            /* d135: an ssn behind read (already reclaimed): late */
+            assert(iwm_tx_reclaim_to(&tx, IWM_TX_DATA_QUEUE, 5) == 0 &&
+                   fq->read == 6 && fq->stale == st + 1U && fq->late == 1U);
             memset(ba, 0, sizeof(ba));
             ba[20] = IWM_TX_DATA_QUEUE;
             ba[22] = 0x09;                /* scd_ssn 0x109: index 9 */
@@ -1436,12 +1502,34 @@ int main(void)
         memset(&ls, 0, sizeof(ls));
         ls.band5 = 1;
         ls.rate_base = IWM_RATE_PLCP_6M;
-        assert(iwm_sta_rates_from_assoc(&ls, ar, sizeof(ar), 1) == 12);
-        assert(ls.lq_valid && ls.lq_ht == 2 && ls.lq_mimo == 2);
-        assert(ls.lq[0] == 0x4800c10dUL && ls.lq[1] == 0x4800c10cUL);
-        assert(ls.lq[2] == 0x4802c107UL && ls.lq[9] == 0x4802c100UL);
-        assert(ls.lq[10] == 0x4009UL && ls.lq[11] == 0x8005UL);
-        assert(ls.lq[12] == 0x400dUL && ls.lq[15] == 0x800dUL);
+        /* d135: MCS 15 is the top (the AP receives MCS 0-15), four MIMO2
+         * entries 15..12 (each faster than SISO MCS 7), and short GI: HT
+         * cap 0x09ef announces SGI 20 MHz (bit 5). */
+        assert(iwm_sta_rates_from_assoc(&ls, ar, sizeof(ar), 1) == 14);
+        assert(ls.lq_valid && ls.lq_ht == 2 && ls.lq_mimo == 4);
+        assert(ls.lq[0] == 0x4800e10fUL && ls.lq[1] == 0x4800e10eUL &&
+               ls.lq[2] == 0x4800e10dUL && ls.lq[3] == 0x4800e10cUL);
+        assert(ls.lq[4] == 0x4802e107UL && ls.lq[11] == 0x4802e100UL);
+        assert(ls.lq[12] == 0x4009UL && ls.lq[13] == 0x8005UL);
+        assert(ls.lq[14] == 0x400dUL && ls.lq[15] == 0x800dUL);
+        assert(iwm_rate_kbps(ls.lq[0]) == 144444UL);   /* MCS 15, SGI */
+        /* d135: an AP that receives MCS 8-13 only and has no SGI 20 MHz:
+         * top MCS 13, long GI, MIMO2 13 and 12 (MCS 11 is slower than
+         * SISO MCS 7). */
+        {
+            static uint8_t ar2[sizeof(ar)];
+            static struct iwm_sta l2;
+            memcpy(ar2, ar, sizeof(ar));
+            assert(ar2[52] == 45U && ar2[58] == 0xffU);
+            ar2[54] = 0xcf;                     /* HT cap: SGI 20 off */
+            ar2[58] = 0x3f;                     /* MCS 8-13 */
+            memset(&l2, 0, sizeof(l2));
+            l2.band5 = 1;
+            l2.rate_base = IWM_RATE_PLCP_6M;
+            assert(iwm_sta_rates_from_assoc(&l2, ar2, sizeof(ar2), 1) == 12);
+            assert(l2.lq_mimo == 2 && l2.lq[0] == 0x4800c10dUL &&
+                   l2.lq[1] == 0x4800c10cUL && l2.lq[2] == 0x4802c107UL);
+        }
         /* the LQ command carries it only once lq_use is set */
         {
             unsigned q;
@@ -1452,7 +1540,7 @@ int main(void)
             assert(get32(lqb + 20) == 0x400dUL && lqb[5] == 0);
             ls.lq_use = 1;
             assert(iwm_sta_build(&ls, &iwm_sta_seq_up[q], lqb) == IWM_OK);
-            assert(get32(lqb + 20) == 0x4800c10dUL && lqb[5] == 2 &&
+            assert(get32(lqb + 20) == 0x4800e10fUL && lqb[5] == 4 &&
                    get32(lqb + 80) == 0x800dUL);
         }
         /* d87: with the captured 80 MHz PHY context and VHT capabilities,
@@ -1526,6 +1614,161 @@ int main(void)
                ls.lq[8] == 0x426eUL && ls.lq[11] == 0x820aUL &&
                ls.lq[12] == 0x420aUL);
         assert(iwm_sta_rates_from_assoc(0, ar, 4, 1) == IWM_EINVAL);
+
+        /* d132: device limits.  Reference: the unlimited table of the same
+         * AP (HT path at 20 MHz, then the VHT path at 80 MHz). */
+        {
+            static struct iwm_sta ref, dv;
+            uint32_t lq_ref[IWM_STA_LQ_RATES];
+            unsigned i, nref;
+            int r;
+            memset(&ref, 0, sizeof(ref));
+            ref.band5 = 1;
+            ref.rate_base = IWM_RATE_PLCP_6M;
+            nref = (unsigned)iwm_sta_rates_from_assoc(&ref, ar, sizeof(ar), 1);
+            memcpy(lq_ref, ref.lq, sizeof(lq_ref));
+            /* two streams on two chains: identical to no limit */
+            memset(&dv, 0, sizeof(dv));
+            dv.band5 = 1;
+            dv.rate_base = IWM_RATE_PLCP_6M;
+            dv.nss_max = 2;
+            dv.tx_ant = 3;
+            assert((unsigned)iwm_sta_rates_from_assoc(&dv, ar, sizeof(ar), 1) ==
+                   nref);
+            assert(memcmp(dv.lq, lq_ref, sizeof(lq_ref)) == 0 &&
+                   dv.lq_mimo == ref.lq_mimo && dv.lq_ht == ref.lq_ht);
+            /* one stream, chain A only: HT MCS 7..0, nothing but chain A, no
+             * STBC, no two-stream entry */
+            dv.nss_max = 1;
+            dv.tx_ant = 1;
+            r = iwm_sta_rates_from_assoc(&dv, ar, sizeof(ar), 1);
+            assert(r > 0 && dv.lq_ht == 1 && dv.lq_mimo == 0);
+            /* SISO MCS 7, short GI, chain A, no STBC (unlimited: 0x4802e107) */
+            assert(dv.lq[0] == 0x48006107UL && lq_ref[4] == 0x4802e107UL);
+            for (i = 0; i < IWM_STA_LQ_RATES; ++i) {
+                assert((dv.lq[i] & IWM_RATE_ANT_AB) == IWM_RATE_ANT_A);
+                assert(!(dv.lq[i] & IWM_RATE_STBC));
+                assert(!(dv.lq[i] & IWM_RATE_VHT_NSS2));
+            }
+            assert(dv.lq[0] != lq_ref[0]);
+            /* chain B only */
+            dv.tx_ant = 2;
+            r = iwm_sta_rates_from_assoc(&dv, ar, sizeof(ar), 1);
+            assert(r > 0 && dv.lq_mimo == 0);
+            for (i = 0; i < IWM_STA_LQ_RATES; ++i)
+                assert((dv.lq[i] & IWM_RATE_ANT_AB) == IWM_RATE_ANT_B);
+            /* the management frame rate follows the chain, too */
+            {
+                static uint8_t mtc[IWM_TX_TXCMD_SIZE];
+                dv.tx_ant = 1;
+                iwm_sta_mgmt_txcmd_build(&dv, 0xb0U, mtc);
+                assert((get32(mtc + IWM_STA_TXCMD_RATE_OFF) &
+                        IWM_RATE_ANT_AB) == IWM_RATE_ANT_A);
+                dv.tx_ant = 3;
+                iwm_sta_mgmt_txcmd_build(&dv, 0xb0U, mtc);
+                assert((get32(mtc + IWM_STA_TXCMD_RATE_OFF) &
+                        IWM_RATE_ANT_AB) == IWM_RATE_ANT_B);
+            }
+            /* PHY_CONTEXT: the captured words (tx 3, rx valid 3 << 1 with idle
+             * and active count 1: 0x1406) stay without limits and with the
+             * two-chain limits; one chain A takes tx 1 and rx 0x1402 */
+            {
+                static uint8_t pc[160];
+                unsigned q;
+                for (q = 0; q < IWM_STA_PRE && iwm_sta_seq_pre[q].id != 0x008U; ++q)
+                    ;
+                assert(q < IWM_STA_PRE);
+                memset(&dv, 0, sizeof(dv));
+                dv.channel = 36;
+                assert(iwm_sta_build(&dv, &iwm_sta_seq_pre[q], pc) == IWM_OK);
+                assert(get32(pc + IWM_STA_PHY_TXCHAIN_OFF) == 3UL &&
+                       get32(pc + IWM_STA_PHY_RXCHAIN_OFF) == 0x1406UL);
+                dv.tx_ant = 3;
+                dv.rx_ant = 3;
+                assert(iwm_sta_build(&dv, &iwm_sta_seq_pre[q], pc) == IWM_OK);
+                assert(get32(pc + IWM_STA_PHY_TXCHAIN_OFF) == 3UL &&
+                       get32(pc + IWM_STA_PHY_RXCHAIN_OFF) == 0x1406UL);
+                dv.tx_ant = 1;
+                dv.rx_ant = 1;
+                assert(iwm_sta_build(&dv, &iwm_sta_seq_pre[q], pc) == IWM_OK);
+                assert(get32(pc + IWM_STA_PHY_TXCHAIN_OFF) == 1UL &&
+                       get32(pc + IWM_STA_PHY_RXCHAIN_OFF) == 0x1402UL);
+                dv.tx_ant = 2;                 /* tx alone leaves rx as captured */
+                dv.rx_ant = 0;
+                assert(iwm_sta_build(&dv, &iwm_sta_seq_pre[q], pc) == IWM_OK);
+                assert(get32(pc + IWM_STA_PHY_TXCHAIN_OFF) == 2UL &&
+                       get32(pc + IWM_STA_PHY_RXCHAIN_OFF) == 0x1406UL);
+                dv.rx_ant = 2;                 /* chain B only: 2 << 1 = 4 */
+                assert(iwm_sta_build(&dv, &iwm_sta_seq_pre[q], pc) == IWM_OK);
+                assert(get32(pc + IWM_STA_PHY_TXCHAIN_OFF) == 2UL &&
+                       get32(pc + IWM_STA_PHY_RXCHAIN_OFF) == 0x1404UL);
+                /* the channel words are untouched by the chain words */
+                assert(get32(pc + IWM_STA_PHY_CHAN_OFF) == 36UL);
+            }
+            /* MIMO disabled by the SKU on a two-chain card: one stream, both
+             * chains still alternate, no STBC */
+            dv.nss_max = 1;
+            dv.tx_ant = 3;
+            r = iwm_sta_rates_from_assoc(&dv, ar, sizeof(ar), 1);
+            assert(r > 0 && dv.lq_mimo == 0 && dv.lq_ht == 1);
+            {
+                unsigned a_n = 0, b_n = 0;
+                for (i = 0; i < IWM_STA_LQ_RATES; ++i) {
+                    assert(!(dv.lq[i] & IWM_RATE_STBC));
+                    a_n += (dv.lq[i] & IWM_RATE_ANT_AB) == IWM_RATE_ANT_A;
+                    b_n += (dv.lq[i] & IWM_RATE_ANT_AB) == IWM_RATE_ANT_B;
+                }
+                assert(a_n > 0 && b_n > 0);
+            }
+            /* VHT at 80 MHz, one stream on chain A: no NSS2 entry, VHT MCS
+             * up to the AP's one-stream limit (9), chain A only */
+            memset(&dv, 0, sizeof(dv));
+            dv.band5 = 1;
+            dv.rate_base = IWM_RATE_PLCP_6M;
+            dv.channel_width = IWM_STA_PHY_WIDTH_80;
+            dv.nss_max = 1;
+            dv.tx_ant = 1;
+            r = iwm_sta_rates_from_assoc(&dv, ar, sizeof(ar), 1);
+            assert(r > 0 && dv.lq_vht == 1 && dv.lq_mimo == 0 &&
+                   dv.lq_ht == 1);
+            assert((dv.lq[0] & IWM_RATE_VHT) && (dv.lq[0] & 0xfUL) == 9UL);
+            for (i = 0; i < IWM_STA_LQ_RATES; ++i) {
+                assert((dv.lq[i] & IWM_RATE_ANT_AB) == IWM_RATE_ANT_A);
+                assert(!(dv.lq[i] & IWM_RATE_STBC));
+                assert(!(dv.lq[i] & IWM_RATE_VHT_NSS2));
+            }
+            /* an AP whose two-stream limit (MCS 8) is below its one-stream
+             * one (MCS 9): a one-stream card still reaches MCS 9 */
+            {
+                static uint8_t ar3[sizeof(ar)];
+                unsigned q;
+                memcpy(ar3, ar, sizeof(ar));
+                for (q = 0; q + 14U < sizeof(ar3) &&
+                            !(ar3[q] == 0xbfU && ar3[q + 1U] == 0x0cU); ++q)
+                    ;
+                assert(q + 14U < sizeof(ar3) && ar3[q + 6U] == 0xfaU);
+                ar3[q + 6U] = 0xf6U;           /* stream 1: 0-9, stream 2: 0-8 */
+                memset(&dv, 0, sizeof(dv));
+                dv.band5 = 1;
+                dv.rate_base = IWM_RATE_PLCP_6M;
+                dv.channel_width = IWM_STA_PHY_WIDTH_80;
+                assert(iwm_sta_rates_from_assoc(&dv, ar3, sizeof(ar3), 1) > 0);
+                assert(dv.lq_mimo > 0 && (dv.lq[0] & IWM_RATE_VHT_NSS2) &&
+                       (dv.lq[0] & 0xfUL) == 8UL);
+                dv.nss_max = 1;
+                dv.tx_ant = 1;
+                assert(iwm_sta_rates_from_assoc(&dv, ar3, sizeof(ar3), 1) > 0);
+                assert(dv.lq_mimo == 0 && !(dv.lq[0] & IWM_RATE_VHT_NSS2) &&
+                       (dv.lq[0] & 0xfUL) == 9UL);
+            }
+            /* and unlimited, the same AP gets the two-stream entries */
+            memset(&dv, 0, sizeof(dv));
+            dv.band5 = 1;
+            dv.rate_base = IWM_RATE_PLCP_6M;
+            dv.channel_width = IWM_STA_PHY_WIDTH_80;
+            r = iwm_sta_rates_from_assoc(&dv, ar, sizeof(ar), 1);
+            assert(r > 0 && dv.lq_mimo > 0 && (dv.lq[0] & IWM_RATE_VHT_NSS2));
+        }
     }
 
     puts("station tests passed");

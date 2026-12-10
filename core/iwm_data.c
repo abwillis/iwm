@@ -401,6 +401,14 @@ int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
         ++d->tx_held;
         return IWM_ESTATE;
     }
+    /* d135: refuse a full window before any work.  check.log: 12991805
+     * sends were converted, given a CCMP PN (PN 23218709 = 10226904 sent
+     * + 12991805 refused) and copied, only for the queue to answer EBUSY;
+     * the NDIS software queue then retries the same frame. */
+    if (iwm_tx_frame_full(d->tx, IWM_TX_DATA_QUEUE)) {
+        ++d->tx_busy;
+        return d->tx_last_rc = IWM_EBUSY;
+    }
     flen = iwm_data_eth_to_80211(d, eth, len, g_data_frame,
                                  (uint16_t)sizeof(g_data_frame));
     if (!flen) {
@@ -457,6 +465,8 @@ int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
             if (cls != 7)
                 d->eapol_tx_info = info;
         }
+    } else if (rc == IWM_EBUSY) {
+        ++d->tx_busy;
     } else {
         ++d->tx_err;
     }

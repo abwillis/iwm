@@ -19,6 +19,7 @@
 #include "iwm_ndis.h"
 #include "iwm_os2.h"
 #include "iwm_d32.h"
+#include "iwm_version.h"
 
 /* d120/d122 (moved here in d124) */
 #ifndef IWM_PMF_KEY_FLAG
@@ -508,8 +509,8 @@ int iwm_d32_fw_attach(void)
         /* d124: this file's build time and the rate-table switches, so a
          * log shows which build ran (bup.log: the d123 floor and "lq live"
          * lines were absent; the only build stamp was iwm_d32_ndis.c's) */
-        dprintf(0, "iwm: fw build d127-h2e-pmf (%s %s) lq legacy-head %d siso-ant %d max-width %d ldpc %d mimo-max %u multi-down %d pmf-txba %d\n",
-                __DATE__, __TIME__, (int)IWM_LQ_LEGACY_HEAD,
+        dprintf(0, "iwm: fw build %s (%s %s) lq legacy-head %d siso-ant %d max-width %d ldpc %d mimo-max %u multi-down %d pmf-txba %d\n",
+                IWM_VERSION, __DATE__, __TIME__, (int)IWM_LQ_LEGACY_HEAD,
                 (int)IWM_LQ_SISO_ANT, (int)IWM_LQ_MAX_WIDTH, (int)IWM_LQ_LDPC,
                 (unsigned)IWM_LQ_MIMO_MAX, (int)IWM_LQ_MULTI_DOWN,
                 (int)IWM_PMF_TXBA);
@@ -528,6 +529,7 @@ int iwm_d32_fw_attach(void)
             (unsigned)g_ad.cfg->device_id, g_ad.cfg->name,
             (unsigned)g_ad.cfg->xtal_latency,
             (unsigned)((g_ad.cfg->phy_flags & IWM_CFG_SHARED_CLK) != 0));
+    silicon_log();                                    /* d132 */
     {
         static uint32_t raw[4];   /* static: see W112 note */
         int mrc = iwm_adapter_read_csr_mac(&g_ad, IWM_9000_MAC_CSR_BASE, raw);
@@ -2280,8 +2282,9 @@ static void log_data(const char *why)
     unsigned i;
 #endif
     dprintf(0,
-        "iwm: data %s up %u tx ok %lu err %lu rc %ld rx ok %lu (ucast %lu bcast %lu mcast %lu) dhcp %lu notdata %lu otherbss %lu echo %lu prot %lu amsdu %lu null %lu bad %lu isr drains %lu\n",
+        "iwm: data %s up %u tx ok %lu err %lu busy %lu rc %ld rx ok %lu (ucast %lu bcast %lu mcast %lu) dhcp %lu notdata %lu otherbss %lu echo %lu prot %lu amsdu %lu null %lu bad %lu isr drains %lu\n",
         why, (unsigned)g_data.up, (ULONG)g_data.tx_ok, (ULONG)g_data.tx_err,
+        (ULONG)g_data.tx_busy,
         (long)g_data.tx_last_rc, (ULONG)g_data.rx_ok, (ULONG)g_data.rx_ucast,
         (ULONG)g_data.rx_bcast, (ULONG)g_data.rx_mcast, g_dhcp_replies,
         (ULONG)g_data.rx_not_data, (ULONG)g_data.rx_other_bss,
@@ -2331,9 +2334,13 @@ static void log_data(const char *why)
         (ULONG)g_data.eapol_tx[5], (ULONG)g_data.eapol_tx[6],
         (ULONG)g_data.eapol_tx[7], (unsigned)g_data.eapol_tx_info,
         (ULONG)g_ad.key_oids);
-    dprintf(0, "iwm: txq stale data %lu mgmt %lu nested rx drains %lu drain max %lu capped %lu deferred %lu passes max %lu repeat %lu lockwait %lu\n",
+    /* d135: late = TX responses for frames a block-ack notification had
+     * already reclaimed (normal under aggregation); stale = the rest. */
+    dprintf(0, "iwm: txq stale data %lu late %lu mgmt %lu late %lu nested rx drains %lu drain max %lu capped %lu deferred %lu passes max %lu repeat %lu lockwait %lu\n",
             (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->stale,
+            (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->late,
             (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_MGMT_QUEUE)->stale,
+            (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_MGMT_QUEUE)->late,
             (ULONG)g_rxq.nested_drains, (ULONG)g_rxq.drain_iter_max,
             (ULONG)g_rxq.drain_capped, g_rx_deferred, g_isr_pass_max,
             g_isr_repeat, g_data_lock_waits);
@@ -2448,9 +2455,10 @@ static void crash_probe(const char *tag, int force)
         const struct iwm_tx_fq *dq = iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE);
         const struct iwm_tx_fq *mq = iwm_tx_fq_get(&g_tx, IWM_TX_MGMT_QUEUE);
         dprintf(0,
-            "iwm: crashq %s data wr %u rd %u sent %lu done %lu stale %lu | mgmt wr %u rd %u sent %lu done %lu | cmd wr %u rd %u\n",
+            "iwm: crashq %s data wr %u rd %u sent %lu done %lu stale %lu late %lu | mgmt wr %u rd %u sent %lu done %lu | cmd wr %u rd %u\n",
             tag, (unsigned)dq->write, (unsigned)dq->read, (ULONG)dq->sent,
-            (ULONG)dq->done, (ULONG)dq->stale, (unsigned)mq->write,
+            (ULONG)dq->done, (ULONG)dq->stale, (ULONG)dq->late,
+            (unsigned)mq->write,
             (unsigned)mq->read, (ULONG)mq->sent, (ULONG)mq->done,
             (unsigned)g_tx.write, (unsigned)g_tx.read);
     }
@@ -2654,6 +2662,43 @@ static void run_xwlan_scan(void)
 #ifndef IWM_HT
 #define IWM_HT 0
 #endif
+/* d130: wmake -f makefile.wat driver IWM_DEFS=-dIWM_CAPS=0
+ * IWM_CAPS=1 builds the HT and VHT capabilities elements of the association
+ * request from the firmware PHY_SKU TLV and the NVM sections the INIT image
+ * read (iwm_caps.c), and drops them when the SKU disables 802.11n/ac.  On the
+ * 9560 the result is byte for byte the element previously replayed from a
+ * Linux capture; the "iwm: caps" log lines state whether it is on this card.
+ * 0 announces the captured elements as before.  A card whose NVM sections are
+ * unusable always keeps the captured elements. */
+#ifndef IWM_CAPS
+#define IWM_CAPS 1
+#endif
+/* d132: with IWM_CAPS=1 and valid capabilities, the card's own limits also
+ * reach the rest of the driver.  IWM_CAPS_CHAINS=1: the chains the firmware
+ * and the NVM both allow go into TX_ANT_CONFIGURATION, SCAN_CFG_CMD,
+ * PHY_CONFIGURATION and the replayed PHY_CONTEXT commands, and the rate
+ * table sends no more streams than the transmitter has chains and uses only
+ * its chain.  IWM_CAPS_WIDTH=1: no channel wider than the capabilities allow
+ * (160 MHz needs a 160 MHz channel flag in the NVM).  On a 2x2 card with
+ * 160 MHz channels both change nothing; 0 restores the unlimited d131
+ * behaviour. */
+#ifndef IWM_CAPS_CHAINS
+#define IWM_CAPS_CHAINS 1
+#endif
+#ifndef IWM_CAPS_WIDTH
+#define IWM_CAPS_WIDTH 1
+#endif
+/* d132: 1 = skip LTR_CONFIG while PCIe Device Control 2 has LTR Mechanism
+ * Enable clear, as Linux does.  Off by default: this driver never sets that
+ * bit and no log shows its state on the a370, where every OS/2 run so far
+ * sent LTR_CONFIG, so skipping it could change a tested sequence.  The
+ * "iwm: ltr" line reports the bit either way. */
+#ifndef IWM_LTR_FOLLOW_BUS
+#define IWM_LTR_FOLLOW_BUS 0
+#endif
+static struct iwm_caps g_caps;
+static void silicon_log(void);          /* d132 */
+static void caps_apply_sta(void);       /* d132 */
 /* Experiment, off by default: wmake -f makefile.wat driver IWM_DEFS=-dIWM_RXPROMISC=1
  * ORs the promiscuous and control/management filter bits into filter_flags of
  * every replayed MAC context (struct iwm_sta.filter_or), so the firmware hands
@@ -4088,13 +4133,14 @@ static void as_down(void *c)
         (ULONG)g_sta.lq_last_rate);
     /* d98: BA notifications as the station layer took them */
     dprintf(0,
-        "iwm: ba agg notifs %lu mpdus %lu acked %lu reclaimed %lu all-lost %lu partial %lu ampdu-exp %d | txq data sent %lu done %lu stale %lu window %u\n",
+        "iwm: ba agg notifs %lu mpdus %lu acked %lu reclaimed %lu all-lost %lu partial %lu ampdu-exp %d | txq data sent %lu done %lu stale %lu late %lu window %u\n",
         (ULONG)g_sta.ba_notifs, (ULONG)g_sta.ba_mpdus, (ULONG)g_sta.ba_acked,
         (ULONG)g_sta.ba_reclaimed, (ULONG)g_sta.ba_all_lost,
         (ULONG)g_sta.ba_partial, (int)g_sta.vht_ampdu,
         (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->sent,
         (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->done,
         (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->stale,
+        (ULONG)iwm_tx_fq_get(&g_tx, IWM_TX_DATA_QUEUE)->late,
         (unsigned)IWM_TX_FRAME_WINDOW);
     dprintf(0,
         "iwm: ba reclaim hist 1 %lu 2-4 %lu 5-8 %lu 9-16 %lu 17-32 %lu 33-48 %lu 49-63 %lu 64+ %lu\n",
@@ -4597,6 +4643,7 @@ static void run_associate(void)
         iwm_assoc_init(&g_as, &g_ad, &g_as_ops, 0);
         g_as.seq = g_as_seq_keep;
         g_as.ht = IWM_HT;
+        g_as.caps = IWM_CAPS ? &g_caps : 0;
         wpa_prepare();
         g_sta.filter_or = IWM_RXPROMISC ? (IWM_MAC_FILTER_IN_PROMISC |
                                            IWM_MAC_FILTER_IN_CONTROL_AND_MGMT) : 0UL;
@@ -4699,6 +4746,7 @@ static void start_runtime_firmware(void)
     iwm_rt_fw_init(&g_rt, &g_ad, &g_rxq, &g_tx, &g_init);
     iwm_rt_fw_set_mgmt_cb(&g_rt, as_mgmt_rx, 0);
     iwm_sta_init(&g_sta, &g_rt, &g_tx);
+    caps_apply_sta();                                 /* d132 */
 #if IWM_DIAG
     iwm_sta_set_cmd_hook(&g_sta, cmdx_hook, 0);
 #endif
@@ -4784,6 +4832,10 @@ static void start_runtime_firmware(void)
                 (ULONG)(g_rt.notif_log[i] >> 16));
     if (rc == IWM_OK) {
         dprintf(0, "iwm: runtime firmware configured\n");
+        dprintf(0, "iwm: runtime phy-cfg %08lx tx-ant %lx rx %lx ltr skipped %u\n",
+                (ULONG)g_rt.phy_cfg, (ULONG)((g_rt.phy_cfg >> 16) & 0xfUL),
+                (ULONG)((g_rt.phy_cfg >> 20) & 0xfUL),
+                (unsigned)g_rt.ltr_skipped);
         rc = run_scan_probe();
         /* Runtime ALIVE, configuration and one complete scan: the firmware
          * session becomes RUNNING, which opens OID_802_11_BSSID_LIST_SCAN. */
@@ -4794,6 +4846,136 @@ static void start_runtime_firmware(void)
             iwm_d32_int_dump("running");
         }
     }
+}
+
+/* d132: what this silicon is, by the fields Linux decides on, and what Linux
+ * would call and load for it.  Logged at attach, before any firmware. */
+static void silicon_log(void)
+{
+    static struct iwm_silicon sil;
+    unsigned w = iwm_silicon_decode(&sil, (uint32_t)iwm_m1_hwrev,
+                                    (uint32_t)iwm_m1_rfid,
+                                    (uint16_t)iwm_m1_subdevice);
+    dprintf(0,
+        "iwm: silicon mac %03x step %u rf %03x step %u dash %u flavor %u cdb %u subsys %04x rfid %x bwlim %u model %s fw '%s'\n",
+        (unsigned)sil.mac_type, (unsigned)sil.mac_step, (unsigned)sil.rf_type,
+        (unsigned)sil.rf_step, (unsigned)sil.rf_dash, (unsigned)sil.rf_flavor,
+        (unsigned)sil.cdb, (unsigned)sil.subsystem, (unsigned)sil.sub_rf_id,
+        (unsigned)sil.bw_limited, sil.model,
+        sil.fw_pre[0] ? sil.fw_pre : "?");
+    if (w & IWM_SIL_W_STEP)
+        dprintf(0, "iwm: WARNING silicon step %u: Linux refuses 9000-family steps other than B and C\n",
+                (unsigned)sil.mac_step);
+    if (w & IWM_SIL_W_MAC)
+        dprintf(0, "iwm: WARNING MAC type %03x is not the 9000 PU (31x) this driver's image and boot sequence were run on\n",
+                (unsigned)sil.mac_type);
+    if (w & IWM_SIL_W_RF)
+        dprintf(0, "iwm: WARNING RF type %03x is not JF1 (108) or JF2 (105)%s\n",
+                (unsigned)sil.rf_type,
+                sil.rf_type == 0U ? " (zero: blank OTP, Linux reads the RF ID another way)" : "");
+    if (w & IWM_SIL_W_CDB)
+        dprintf(0, "iwm: WARNING CDB RF: not a 9000-family JF part\n");
+}
+
+/* d132: LTR state of the bus, and the limits the NVM-derived capabilities put
+ * on the rest of the driver. */
+static void caps_apply_adapter(void)
+{
+    unsigned bus = iwm_m1_devctl2 == 0xFFFFU ? 0U :
+                   ((iwm_m1_devctl2 & 0x0400U) ? 2U : 1U);
+    const struct iwm_caps *c = &g_caps;
+    g_ad.ltr_bus = (uint8_t)bus;
+    g_ad.ltr_follow = (uint8_t)(IWM_LTR_FOLLOW_BUS ? 1 : 0);
+    g_ad.tx_chains = 0;
+    g_ad.rx_chains = 0;
+    dprintf(0, "iwm: ltr devctl2 %04x bus %s follow %u\n",
+            (unsigned)iwm_m1_devctl2,
+            bus == 0U ? "unknown" : (bus == 2U ? "enabled" : "disabled"),
+            (unsigned)g_ad.ltr_follow);
+    if (IWM_CAPS && IWM_CAPS_CHAINS && c->valid) {
+        unsigned fwtx = (g_ad.firmware.catalog.phy_config >> 16) & 0xfU;
+        unsigned fwrx = (g_ad.firmware.catalog.phy_config >> 20) & 0xfU;
+        g_ad.tx_chains = c->tx_chains;
+        g_ad.rx_chains = c->rx_chains;
+        dprintf(0, "iwm: chains tx %x rx %x (firmware tx %x rx %x)%s\n",
+                (unsigned)c->tx_chains, (unsigned)c->rx_chains, fwtx, fwrx,
+                (c->tx_chains != fwtx || c->rx_chains != fwrx) ?
+                " WARNING: fewer than the firmware states, commands and rates follow the NVM" : "");
+    }
+}
+
+static void caps_apply_sta(void)
+{
+    const struct iwm_caps *c = &g_caps;
+    g_sta.width_max = 0;
+    g_sta.nss_max = 0;
+    g_sta.tx_ant = 0;
+    g_sta.rx_ant = 0;
+    if (IWM_CAPS && c->valid && IWM_CAPS_WIDTH)
+        g_sta.width_max = (uint8_t)iwm_caps_max_width(c);
+    if (IWM_CAPS && IWM_CAPS_CHAINS && c->valid) {
+        g_sta.nss_max = (uint8_t)iwm_caps_tx_streams(c);
+        g_sta.tx_ant = c->tx_chains;
+        g_sta.rx_ant = c->rx_chains;
+    }
+    dprintf(0, "iwm: sta limits width %u nss %u tx-ant %x rx-ant %x (0 = none)\n",
+            (unsigned)g_sta.width_max, (unsigned)g_sta.nss_max,
+            (unsigned)g_sta.tx_ant, (unsigned)g_sta.rx_ant);
+}
+
+/* d130: one line with what the firmware and the NVM state, then whether the
+ * computed HT and VHT elements equal the captured ones (when not, the
+ * computed bytes). */
+static void caps_log_element(const char *what, const uint8_t *got,
+                             const uint8_t *ref, unsigned n)
+{
+    static char hex[2U * IWM_CAPS_HT_LEN + 1U];
+    char *o = hex;
+    unsigned i, diff = 0;
+    for (i = 0; i < n; ++i)
+        if (got[i] != ref[i])
+            ++diff;
+    if (!diff) {
+        dprintf(0, "iwm: caps %s element equals the captured one\n", what);
+        return;
+    }
+    for (i = 0; i < n; ++i)
+        o = put_hex(o, (unsigned long)got[i], 2);
+    *o = 0;
+    dprintf(0, "iwm: caps %s element differs from the captured one in %u bytes: %s\n",
+            what, diff, hex);
+}
+
+static void caps_derive(void)
+{
+    uint8_t ht[IWM_CAPS_HT_LEN];
+    uint8_t vht[IWM_CAPS_VHT_LEN];
+    uint16_t pl = 0, rl = 0;
+    const uint8_t *phy = iwm_init_fw_nvm(&g_init, IWM_NVM_SEC_PHY_SKU, &pl);
+    const uint8_t *reg = iwm_init_fw_nvm(&g_init, IWM_NVM_SEC_REGULATORY, &rl);
+    int rc;
+    rc = iwm_caps_derive(&g_caps, (uint8_t)(g_ad.cfg ? g_ad.cfg->mq_rx : 0),
+                         g_ad.firmware.catalog.phy_config, phy, pl, reg, rl);
+    dprintf(0,
+        "iwm: caps rc %d valid %u fw %08lx radio %08lx sku %08lx tx %x rx %x ht %u vht %u vht160 %u mimo-off %u mq-rx %u nvm phy %u/%u reg %u/%u use %u\n",
+        rc, (unsigned)g_caps.valid, (ULONG)g_caps.fw_phy,
+        (ULONG)g_caps.radio_cfg, (ULONG)g_caps.sku,
+        (unsigned)g_caps.tx_chains, (unsigned)g_caps.rx_chains,
+        (unsigned)g_caps.ht, (unsigned)g_caps.vht, (unsigned)g_caps.vht160,
+        (unsigned)g_caps.mimo_off, (unsigned)g_caps.mq_rx,
+        (unsigned)g_caps.nvm_phy, (unsigned)pl, (unsigned)g_caps.nvm_reg,
+        (unsigned)rl, (unsigned)(IWM_CAPS && g_caps.valid));
+    caps_apply_adapter();                             /* d132 */
+    if (rc != IWM_OK)
+        return;
+    if (iwm_caps_build_ht(&g_caps, ht))
+        caps_log_element("ht", ht, iwm_assoc_fixed_ht(), IWM_CAPS_HT_LEN);
+    else
+        dprintf(0, "iwm: caps ht not announced (SKU)\n");
+    if (iwm_caps_build_vht(&g_caps, vht))
+        caps_log_element("vht", vht, iwm_assoc_fixed_vht(), IWM_CAPS_VHT_LEN);
+    else
+        dprintf(0, "iwm: caps vht not announced (SKU)\n");
 }
 
 static void run_init_sequence(void)
@@ -4835,6 +5017,8 @@ static void run_init_sequence(void)
         (ULONG)txd.scd_cmd_rdptr, (ULONG)txd.scd_cmd_wrptr,
         (ULONG)g_rxq.packets, (ULONG)g_rxq.malformed);
     iwm_d32_int_dump("initseq");
+    if (rc == IWM_OK)
+        caps_derive();
     if (rc == IWM_OK) {
         rc = iwm_init_fw_stop(&g_init);
         dprintf(0, "iwm: init firmware stopped rc %d\n", rc);

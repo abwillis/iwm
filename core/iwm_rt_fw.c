@@ -331,6 +331,24 @@ int iwm_rt_soc_config(const struct iwm_device_config *cfg, uint8_t *out)
     return IWM_OK;
 }
 
+/* d132: chains for the commands that carry them.  Linux
+ * iwl_mvm_get_valid_tx_ant() / iwl_mvm_get_valid_rx_ant(): the firmware's,
+ * ANDed with the NVM's.  The OS layer stores that result in the adapter; with
+ * none stored the firmware PHY_SKU TLV applies, as before. */
+static uint32_t rt_tx_chains(const struct iwm_rt_fw *rt)
+{
+    const struct iwm_fw_image *im = &rt->adapter->firmware.catalog;
+    uint32_t fw = (im->phy_config >> IWM_RT_PHY_TX_CHAIN_POS) & 0xfUL;
+    return rt->adapter->tx_chains ? (fw & rt->adapter->tx_chains) : fw;
+}
+
+static uint32_t rt_rx_chains(const struct iwm_rt_fw *rt)
+{
+    const struct iwm_fw_image *im = &rt->adapter->firmware.catalog;
+    uint32_t fw = (im->phy_config >> IWM_RT_PHY_RX_CHAIN_POS) & 0xfUL;
+    return rt->adapter->rx_chains ? (fw & rt->adapter->rx_chains) : fw;
+}
+
 /* Send one replayed command: payload from the table (zero-filled past the
  * stored bytes), adapter MAC patched in, result appended to cmd_log.
  * x001: SOC_CONFIGURATION is built from the probed device config instead
@@ -350,6 +368,20 @@ static int send_seq(struct iwm_rt_fw *rt, const struct iwm_rt_seq_cmd *c)
         rc = iwm_rt_soc_config(rt->adapter->cfg, g_rt_cmd);
         if (rc != IWM_OK)
             return rc;
+    }
+    /* d132: LTR_CONFIG only when the bus has LTR enabled (Linux
+     * iwl_mvm_config_ltr()); only when the OS layer asked for it. */
+    if (c->id == IWM_RT_CMD_LTR_CONFIG && rt->adapter->ltr_follow &&
+        rt->adapter->ltr_bus == 1U) {
+        rt->ltr_skipped = 1;
+        return IWM_OK;
+    }
+    /* d132: SCAN_CFG_CMD tx_chains / rx_chains (Linux iwl_mvm_config_scan(),
+     * the layout of struct iwl_scan_config_v1: flags, tx, rx at 0, 4, 8). */
+    if (c->id == IWM_RT_CMD_SCAN_CFG && c->len >= 12U &&
+        (rt->adapter->tx_chains || rt->adapter->rx_chains)) {
+        put_le32(g_rt_cmd + 4, rt_tx_chains(rt));
+        put_le32(g_rt_cmd + 8, rt_rx_chains(rt));
     }
     if (c->mac_off != IWM_RT_SEQ_NO_MAC) {
         if ((uint32_t)c->mac_off + 6U > c->len || !rt->adapter->mac_valid)
@@ -538,7 +570,7 @@ int iwm_rt_fw_run(struct iwm_rt_fw *rt)
     }
 
     rt->stage = IWM_RT_TX_ANT;
-    put_le32(g_rt_cmd, (im->phy_config >> 16) & 0xfUL);
+    put_le32(g_rt_cmd, rt_tx_chains(rt));       /* d132: NVM chains too */
     rc = cmd_wait(rt, IWM_CMD_TX_ANT_CONFIGURATION, 0, g_rt_cmd, 4);
     if (rc != IWM_OK)
         goto out;
@@ -558,6 +590,11 @@ int iwm_rt_fw_run(struct iwm_rt_fw *rt)
 
     rt->stage = IWM_RT_PHY_CFG;
     rt->phy_cfg = im->phy_config;
+    /* d132: Linux iwl_mvm_get_phy_config(): the chain fields are the
+     * firmware's masked with the valid chains. */
+    rt->phy_cfg = (im->phy_config & ~IWM_RT_PHY_CHAIN_MASK) |
+                  (rt_tx_chains(rt) << IWM_RT_PHY_TX_CHAIN_POS) |
+                  (rt_rx_chains(rt) << IWM_RT_PHY_RX_CHAIN_POS);
     if (rt->adapter->cfg && (rt->adapter->cfg->phy_flags & IWM_CFG_SHARED_CLK))
         rt->phy_cfg |= IWM_FW_PHY_CFG_SHARED_CLK;
     rt->flow_trigger = im->calib_flow[IWM_UCODE_TYPE_REGULAR];

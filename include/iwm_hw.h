@@ -108,6 +108,17 @@ struct iwm_adapter {
     /* d127: OID_IWM_RADIO (iwm_iwpa_oid.h); 1 while the radio is switched
      * off: no association and no firmware scan is started. */
     uint8_t radio_off;
+    /* d132: transmit and receive chains the firmware and the NVM both allow
+     * (iwm_caps.h), set by the OS layer after the INIT image has read the NVM.
+     * 0: not known, the chains of the firmware PHY_SKU TLV apply.  Linux:
+     * iwl_mvm_get_valid_tx_ant() / iwl_mvm_get_valid_rx_ant(). */
+    uint8_t tx_chains;
+    uint8_t rx_chains;
+    /* d132: PCIe Device Control 2 "LTR Mechanism Enable" at probe: 0 not read,
+     * 1 clear, 2 set.  ltr_follow = 1 makes the runtime sequence skip
+     * LTR_CONFIG while it is clear, as Linux iwl_mvm_config_ltr() does. */
+    uint8_t ltr_bus;
+    uint8_t ltr_follow;
     uint8_t req_bssid_valid;
     uint8_t req_bssid[6];
     /* OID_802_11_ASSOCIATION_INFORMATION, see iwm_genmac_set_assoc_info() */

@@ -291,6 +291,48 @@ static const uint8_t g_vht_ie[IWM_ASSOC_VHT_BLOCK] = {
     0xfa, 0xff, 0x00, 0x20
 };
 
+const uint8_t *iwm_assoc_fixed_ht(void)
+{
+    return g_ht20_ie;
+}
+
+const uint8_t *iwm_assoc_fixed_vht(void)
+{
+    return g_vht_ie;
+}
+
+/* d130: with the card's computed capabilities (as->caps, iwm_caps.h) the SKU
+ * decides whether HT and VHT are announced and the two capabilities elements
+ * come from the computation.  Without them (NULL or not valid) the captured
+ * elements above are announced unchanged. */
+static int caps_known(const struct iwm_assoc *as)
+{
+    return as->caps != NULL && as->caps->valid;
+}
+
+static int caps_allow_ht(const struct iwm_assoc *as)
+{
+    return !caps_known(as) || as->caps->ht;
+}
+
+static int caps_allow_vht(const struct iwm_assoc *as)
+{
+    return !caps_known(as) || as->caps->vht;
+}
+
+/* Replaces the HT capabilities element (the first 28 bytes of the block just
+ * copied to dst) by the computed one. */
+static void caps_overlay_ht(const struct iwm_assoc *as, uint8_t *dst)
+{
+#if IWM_ASSOC_HT_LINUX
+    if (caps_known(as))
+        (void)iwm_caps_build_ht(as->caps, dst);
+#else
+    (void)as;
+    (void)dst;
+#endif
+}
+
 uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
 {
     static uint8_t bssr[16];   /* static: ring-0 stack is small */
@@ -342,11 +384,14 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
     if (as->sae_h2e) {                           /* RSNXE: SAE H2E bit 5 */
         *p++ = 244; *p++ = 1; *p++ = 0x20;
     }
-    if (as->ht && (as->bss.ht ||
-                   (bss_find_ie(&as->bss, 45, &hl) != NULL && hl >= 26U))) {
+    if (as->ht && caps_allow_ht(as) &&
+        (as->bss.ht ||
+         (bss_find_ie(&as->bss, 45, &hl) != NULL && hl >= 26U))) {
 #if IWM_ASSOC_HT_LINUX
         if (as->beacon_prot) {
-            memcpy(p, g_ht20_ie, 28); p += 28;    /* HT element only */
+            memcpy(p, g_ht20_ie, 28);             /* HT element only */
+            caps_overlay_ht(as, p);
+            p += 28;
             *p++ = 127; *p++ = 11;
             memcpy(p, g_ht20_ie + 30, 8);         /* existing Linux bits */
             memset(p + 8, 0, 3); p[10] = 0x10; p += 11;
@@ -354,16 +399,20 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
 #endif
         {
         memcpy(p, g_ht20_ie, sizeof(g_ht20_ie));
+        caps_overlay_ht(as, p);
         p += sizeof(g_ht20_ie);
         }
     } else if (as->beacon_prot) {                /* Ext Cap: bit 84 */
         *p++ = 127; *p++ = 11;
         memset(p, 0, 11); p[10] = 0x10; p += 11;
     }
-    if (as->ht && as->bss.network_type == IWM_NETWORK_TYPE_OFDM5 &&
+    if (as->ht && caps_allow_ht(as) && caps_allow_vht(as) &&
+        as->bss.network_type == IWM_NETWORK_TYPE_OFDM5 &&
         (as->bss.vht ||
          (bss_find_ie(&as->bss, 191, &hl) != NULL && hl >= 12U))) {
         memcpy(p, g_vht_ie, sizeof(g_vht_ie));
+        if (caps_known(as))
+            (void)iwm_caps_build_vht(as->caps, p);
         p += sizeof(g_vht_ie);
     }
     if (as->sec_len && as->sec[0] == 221U) {     /* WPA vendor element */
@@ -734,6 +783,28 @@ static int32_t band_score(const struct iwm_scan_result *r)
            (r->ds_config_khz >= 3000000UL ? (int32_t)IWM_ASSOC_5GHZ_BOOST : 0);
 }
 
+/* d135: 5 GHz and at least IWM_ASSOC_5GHZ_FLOOR dBm. */
+static int good_5ghz(const struct iwm_scan_result *r)
+{
+#if IWM_ASSOC_5GHZ_FLOOR
+    return r->ds_config_khz >= 3000000UL &&
+           r->rssi_dbm >= (int32_t)IWM_ASSOC_5GHZ_FLOOR;
+#else
+    (void)r;
+    return 0;
+#endif
+}
+
+/* Nonzero when a is the better choice than b. */
+static int bss_better(const struct iwm_scan_result *a,
+                      const struct iwm_scan_result *b)
+{
+    int ga = good_5ghz(a), gb = good_5ghz(b);
+    if (ga != gb)
+        return ga;
+    return band_score(a) > band_score(b);
+}
+
 int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
                            const uint8_t *ssid, uint8_t ssid_length,
                            const uint8_t *bssid, uint32_t min_khz,
@@ -758,8 +829,7 @@ int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
                    memcmp(r->ssid, ssid, ssid_length) != 0) {
             continue;
         }
-        if (best < 0 ||
-            band_score(r) > band_score(&cache->result[best]))
+        if (best < 0 || bss_better(r, &cache->result[best]))
             best = (int)i;
     }
     if (best < 0)

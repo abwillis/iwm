@@ -128,7 +128,8 @@ struct iwm_data {
     uint8_t bssid[6];
     uint16_t seq;             /* 802.11 sequence number for IWM_DATA_TID */
     uint32_t tx_ok;
-    uint32_t tx_err;
+    uint32_t tx_err;          /* d135: real failures only, not tx_busy */
+    uint32_t tx_busy;         /* d135: refused, data window full (EBUSY) */
     int32_t tx_last_rc;
     uint32_t rx_ok;
     uint32_t rx_ucast;        /* of rx_ok: addressed to this station */

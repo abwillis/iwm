@@ -39,6 +39,11 @@ static ULONG g_nd_xmit;
 static ULONG g_nd_xmit_ok;
 static ULONG g_nd_xmit_unassoc;
 static ULONG g_nd_xmit_err;
+/* d135: OUT_OF_RESOURCE because the window and the software queue were both
+ * full.  Normal NDIS back-pressure (the protocol retries), not a hardware
+ * send failure: kept out of g_nd_xmit_err and MssSFHW.  check.log: "err
+ * 5812455" was exactly "swq ... full 5812455". */
+static ULONG g_nd_xmit_bp;
 /* d101: MultiMac-compatible backpressure telemetry.  e1000e/r8169/nveth
  * return OUT_OF_RESOURCE when their TX resource is unavailable, so measure
  * d100's pressure before changing that contract. */
@@ -945,6 +950,8 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
         ++g_nd_xmit_ok;
     else if (rc == IWM_ESTATE)
         ++g_nd_xmit_unassoc;
+    else if (rc == IWM_EBUSY)
+        ++g_nd_xmit_bp;
     else
         ++g_nd_xmit_err;
     if (rc == IWM_OK) {
@@ -959,8 +966,8 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
                 AdapterSS.MssFSMCByt += used;
             }
         }
-    } else {
-        ++AdapterSS.MssSFHW;
+    } else if (rc != IWM_EBUSY && rc != IWM_ESTATE) {
+        ++AdapterSS.MssSFHW;            /* d135: not back-pressure */
     }
     t2 = iwm_d32_tsc();
     tx_release();                   /* d116 */
@@ -1049,9 +1056,10 @@ void iwm_d32_log_msg(unsigned num, const char *ins)
 void iwm_d32_ndis_log(const char *why)
 {
     dprintf(0,
-        "iwm: ndis %s reg %d open %lu xmit %lu ok %lu unassoc %lu err %lu rc %d last %02x:%02x:%02x:%02x:%02x:%02x type %04x len %u ind %lu busy %lu fail %lu type %04x\n",
+        "iwm: ndis %s reg %d open %lu xmit %lu ok %lu unassoc %lu err %lu backpressure %lu rc %d last %02x:%02x:%02x:%02x:%02x:%02x type %04x len %u ind %lu busy %lu fail %lu type %04x\n",
         why, g_registered, g_nd_open, g_nd_xmit, g_nd_xmit_ok,
-        g_nd_xmit_unassoc, g_nd_xmit_err, g_nd_xmit_rc, g_nd_xmit_dst[0],
+        g_nd_xmit_unassoc, g_nd_xmit_err, g_nd_xmit_bp, g_nd_xmit_rc,
+        g_nd_xmit_dst[0],
         g_nd_xmit_dst[1], g_nd_xmit_dst[2], g_nd_xmit_dst[3], g_nd_xmit_dst[4],
         g_nd_xmit_dst[5], (unsigned)g_nd_xmit_type, (unsigned)g_nd_xmit_len,
         g_nd_ind, g_nd_ind_busy, g_nd_ind_rc, (unsigned)g_nd_ind_type);

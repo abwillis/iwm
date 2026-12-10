@@ -124,6 +124,10 @@ struct iwm_tx_fq {
     uint32_t sent;
     uint32_t done;
     uint32_t stale;           /* responses outside the in-flight window */
+    /* d135: of those, the ones for a slot at most one frame window behind
+     * read: already reclaimed by a block-ack notification (aggregation),
+     * normal.  stale now counts only the others. */
+    uint32_t late;
 };
 
 struct iwm_tx_dump {
@@ -199,14 +203,18 @@ int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
                          const uint8_t *txcmd, const uint8_t *frame,
                          uint16_t length, uint16_t hdr_len, uint16_t mh_len,
                          uint16_t *seq);
+/* d135: nonzero when iwm_tx_send_frame_mh() on queue would refuse the next
+ * frame with IWM_EBUSY (window full).  0 for an unknown or unprepared queue,
+ * so the send path still reports those itself. */
+int iwm_tx_frame_full(struct iwm_tx_transport *tx, unsigned queue);
 /* TX response for seq (queue << 8 | index): reclaim through that slot.  A
  * response for a slot that is not in flight is ignored and counted in
- * iwm_tx_fq.stale. */
+ * iwm_tx_fq.late (up to one window behind read) or iwm_tx_fq.stale. */
 void iwm_tx_frame_done(struct iwm_tx_transport *tx, uint16_t seq);
 /* d98: reclaim every in-flight frame of queue before index ssn (the BA
  * notification's scd_ssn, the first frame not yet resolved).  Returns the
  * number of frames reclaimed; an ssn outside the in-flight window reclaims
- * nothing and counts as stale. */
+ * nothing and counts as late or stale, as for iwm_tx_frame_done(). */
 unsigned iwm_tx_reclaim_to(struct iwm_tx_transport *tx, unsigned queue,
                            uint16_t ssn);
 /* Software indices of a frame queue back to 0 (queue (re)enabled at 0). */

@@ -13,3 +13,4 @@ build/
 *.patch
 SSIDConnect/
 out-*/
+package/

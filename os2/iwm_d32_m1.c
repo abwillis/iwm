@@ -14,6 +14,9 @@ static const USHORT g_ids[] = { 0xA370, 0x9DF0, 0x30DC, 0x31DC };
 #define CSR_INT          0x008
 #define CSR_INT_MASK     0x00C
 #define CSR_HW_REV       0x028
+#define CSR_HW_RF_ID     0x09C                       /* d132 */
+#define PCI_CAP_ID_EXP   0x10                         /* d132: PCI Express */
+#define PCI_EXP_DEVCTL2  0x28                         /* d132: offset in the cap */
 #define CSR_FH_INT_STATUS 0x010
 #define IWM_INT_FH_TX    0x08000000UL
 #define IWM_FH_INT_TX_MASK 0x00000003UL
@@ -62,6 +65,8 @@ static USHORT g_msi_data_off;
 /* Exported for the strategy READ handler.             M1 read-out */
 volatile unsigned long iwm_m1_rc = 0xFFFFFFFFUL;
 volatile unsigned long iwm_m1_hwrev;
+volatile unsigned long iwm_m1_rfid;                   /* d132 */
+volatile unsigned short iwm_m1_devctl2 = 0xFFFF;      /* d132 */
 volatile unsigned long iwm_m1_irq;
 volatile unsigned long iwm_m1_irq_count;
 volatile unsigned short iwm_m1_vendor;
@@ -289,11 +294,12 @@ int iwm_d32_msi_rearm(const char *tag)
     return 1;
 }
 
-/* x001: walk the PCI capability list for MSI (ID 0x05).  Returns the
- * capability offset, or 0 when the list is absent, malformed or has no MSI.
+/* x001: walk the PCI capability list for capability ID "want" (MSI 0x05; d132:
+ * also PCI Express 0x10).  Returns the capability offset, or 0 when the list
+ * is absent, malformed or has no such capability.
  * Config reads are 16-bit at even offsets: ID in the low byte, next pointer
  * in the high byte.  Bounded to 48 entries against a looping list. */
-static USHORT find_msi_cap(USHORT bdf)
+static USHORT find_cap(USHORT bdf, USHORT want)
 {
     static USHORT sts, w;   /* static: see W112 note */
     USHORT ptr;
@@ -307,13 +313,30 @@ static USHORT find_msi_cap(USHORT bdf)
     for (n = 0; n < 48 && ptr >= 0x40; ++n) {
         w = 0;
         PciReadConfig(bdf, ptr, 2, &w);
-        if ((w & 0xFF) == PCI_CAP_ID_MSI)
+        if ((w & 0xFF) == want)
             return ptr;
         if ((w & 0xFF) == 0xFF)
             return 0;   /* function gone / all-ones read */
         ptr = (USHORT)((w >> 8) & 0xFC);
     }
     return 0;
+}
+
+static USHORT find_msi_cap(USHORT bdf)
+{
+    return find_cap(bdf, PCI_CAP_ID_MSI);
+}
+
+/* d132: PCIe Device Control 2.  0xFFFF when there is no PCIe capability. */
+static USHORT read_devctl2(USHORT bdf)
+{
+    static USHORT cap, v;   /* static: see W112 note */
+    cap = find_cap(bdf, PCI_CAP_ID_EXP);
+    v = 0xFFFF;
+    /* PciReadConfig() takes the register as a UCHAR: stay inside 0xFF */
+    if (cap && cap + PCI_EXP_DEVCTL2 + 2 <= 0x100)
+        PciReadConfig(bdf, cap + PCI_EXP_DEVCTL2, 2, &v);
+    return v;
 }
 
 /* x001: first supported 9560-class function; *dev gets its device ID. */
@@ -396,8 +419,11 @@ int iwm_d32_m1(void)
         g_tsc_ms = (iwm_tsc() - t0) / 2UL;
     }
     iwm_m1_hwrev = g_csr[CSR_HW_REV / 4];             /* M1 read-out */
-    dprintf(0, "iwm: HW_REV %08lx HW_IF_CONFIG %08lx\n",
-            iwm_m1_hwrev, g_csr[CSR_HW_IF_CONFIG / 4]);
+    iwm_m1_rfid = g_csr[CSR_HW_RF_ID / 4];            /* d132 */
+    iwm_m1_devctl2 = read_devctl2(bdf);               /* d132 */
+    dprintf(0, "iwm: HW_REV %08lx HW_IF_CONFIG %08lx RF_ID %08lx DEVCTL2 %04x\n",
+            iwm_m1_hwrev, g_csr[CSR_HW_IF_CONFIG / 4], iwm_m1_rfid,
+            (unsigned)iwm_m1_devctl2);
     if (iwm_m1_hwrev == 0xFFFFFFFFUL) { rc = 8; goto unmap; }
 
     /* 5. Keep the device silent, then allocate and hook the MSI. */

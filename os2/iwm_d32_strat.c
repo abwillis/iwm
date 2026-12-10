@@ -2,6 +2,7 @@
  * Pattern: Drv32 Driver.c sample and the GPL NDIS strat.c (Azarewicz). */
 #include "Dev32lib.h"
 #include "iwm_d32.h"
+#include "iwm_version.h"
 
 /* XWLAN and IWMFWLD.EXE open \DEV\WRND32$. Only one driver may own it. */
 char cDevName[] = "WRND32$";
@@ -72,7 +73,8 @@ static void StratInit(REQPACKET *prp)
     UtSetDriverName(cDevName);
     D32g_DbgLevel = 2;
     D32g_DbgFlags |= D32DBGF_TIMESTAMP;
-    dprintf(0, "iwm: M1 probe build, args '%s'\n",
+    dprintf(0, "iwm: M1 probe build %s (%s %s), args '%s'\n",
+            IWM_VERSION, __DATE__, __TIME__,
             Far16ToFlat(prp->init_in.szArgs));
     parse_args((const char *)Far16ToFlat(prp->init_in.szArgs));
     IWM_BT1("init, autoload %s", g_fw_auto ? "on (/FWAUTO)" : "off");

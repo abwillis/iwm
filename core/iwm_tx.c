@@ -522,8 +522,7 @@ int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
         return IWM_EOVERFLOW;
     idx = q->write;
     next = (uint16_t)((idx + 1U) & (IWM_TX_HW_QUEUE_SIZE - 1U));
-    if (((uint16_t)(idx - q->read) & (IWM_TX_HW_QUEUE_SIZE - 1U)) >=
-        IWM_TX_FRAME_WINDOW - 1U)
+    if (iwm_tx_frame_full(tx, queue))
         return IWM_EBUSY;
     slot = (uint16_t)(idx & (IWM_TX_FRAME_WINDOW - 1U));
     sequence = (uint16_t)(((queue & 0x1fU) << 8) | (idx & 0xffU));
@@ -588,6 +587,28 @@ int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
     return IWM_OK;
 }
 
+int iwm_tx_frame_full(struct iwm_tx_transport *tx, unsigned queue)
+{
+    struct iwm_tx_fq *q = iwm_tx_fq_get(tx, queue);
+    if (!q || !tx->allocated || !tx->scheduler_started || !q->bufs.vaddr)
+        return 0;
+    return ((uint16_t)(q->write - q->read) & (IWM_TX_HW_QUEUE_SIZE - 1U)) >=
+           IWM_TX_FRAME_WINDOW - 1U;
+}
+
+/* d135: off = (index - read) mod ring size is outside the in-flight window.
+ * An index at most one frame window behind read was in flight and has been
+ * reclaimed already (a block-ack notification moved read past it before the
+ * aggregate's TX response came): late, not an error.  Anything else (d27:
+ * responses replayed after a queue reset) is stale. */
+static void count_outside(struct iwm_tx_fq *q, uint16_t off)
+{
+    if (off >= IWM_TX_HW_QUEUE_SIZE - IWM_TX_FRAME_WINDOW)
+        ++q->late;
+    else
+        ++q->stale;
+}
+
 void iwm_tx_frame_done(struct iwm_tx_transport *tx, uint16_t seq)
 {
     struct iwm_tx_fq *q = iwm_tx_fq_get(tx, (seq >> 8) & 0x1fU);
@@ -603,7 +624,7 @@ void iwm_tx_frame_done(struct iwm_tx_transport *tx, uint16_t seq)
     inflight = (uint16_t)((q->write - q->read) & (IWM_TX_HW_QUEUE_SIZE - 1U));
     off = (uint16_t)(((seq & 0xffU) - q->read) & (IWM_TX_HW_QUEUE_SIZE - 1U));
     if (off >= inflight) {
-        ++q->stale;
+        count_outside(q, off);
         return;
     }
     q->read = (uint16_t)(((seq & 0xffU) + 1U) & (IWM_TX_HW_QUEUE_SIZE - 1U));
@@ -622,7 +643,7 @@ unsigned iwm_tx_reclaim_to(struct iwm_tx_transport *tx, unsigned queue,
     if (!off)
         return 0;                         /* nothing new resolved */
     if (off > inflight) {
-        ++q->stale;
+        count_outside(q, off);
         return 0;
     }
     q->read = (uint16_t)(ssn & 0xffU);

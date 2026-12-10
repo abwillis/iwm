@@ -23,6 +23,26 @@ static void put_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+/* d132: the widest channel the build and this card both allow. */
+static unsigned width_cap(const struct iwm_sta *sta)
+{
+    unsigned w = (unsigned)IWM_CHANNEL_WIDTH_MAX;
+    if (sta->width_max && (unsigned)sta->width_max < w)
+        w = (unsigned)sta->width_max;
+    return w;
+}
+
+/* d132: antenna bits for the k-th single-antenna entry: the one transmit
+ * chain of a card that has only one, else A and B alternating. */
+static uint32_t dev_ant(const struct iwm_sta *sta, unsigned k)
+{
+    if (sta && sta->tx_ant == 1U)
+        return IWM_RATE_ANT_A;
+    if (sta && sta->tx_ant == 2U)
+        return IWM_RATE_ANT_B;
+    return (k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A;
+}
+
 void iwm_sta_init(struct iwm_sta *sta, struct iwm_rt_fw *rt,
                   struct iwm_tx_transport *tx)
 {
@@ -117,7 +137,7 @@ void iwm_sta_mgmt_txcmd_build(const struct iwm_sta *sta, uint8_t fc0,
                         (fc0 == 0xd0 ? 0U : 2U)));
     if (sta && sta->rate_base)
         put_le32(out + IWM_STA_TXCMD_RATE_OFF,
-                 sta->rate_base | (uint32_t)IWM_RATE_ANT_B);
+                 sta->rate_base | dev_ant(sta, 1U));   /* d132: B unless A only */
 }
 
 /* DTIM period from the information elements of a scan result (a beacon has a
@@ -182,6 +202,7 @@ static void channel_width_from_ies(struct iwm_sta *sta, const uint8_t *ies,
                                    unsigned n)
 {
     unsigned pos = IWM_80211_FIXED_LEN;
+    unsigned wmax = width_cap(sta);
     uint8_t ht_primary = 0, ht_info = 0, vht_width = 0, vht_center = 0;
     uint8_t vht_center1 = 0;
     sta->channel_width = IWM_STA_PHY_WIDTH_20;
@@ -206,13 +227,13 @@ static void channel_width_from_ies(struct iwm_sta *sta, const uint8_t *ies,
         }
         pos += 2U + l;
     }
-    if (IWM_CHANNEL_WIDTH_MAX >= 40U && ht_primary == sta->channel &&
+    if (wmax >= 40U && ht_primary == sta->channel &&
         (ht_info & 0x04U) &&
         ((ht_info & 3U) == 1U || (ht_info & 3U) == 3U)) {
         sta->channel_width = IWM_STA_PHY_WIDTH_40;
         sta->ctrl_pos = (uint8_t)((ht_info & 3U) == 3U ? 4U : 0U);
     }
-    if (IWM_CHANNEL_WIDTH_MAX >= 80U && sta->band5 &&
+    if (wmax >= 80U && sta->band5 &&
         sta->channel_width == IWM_STA_PHY_WIDTH_40 &&
         vht_width == 1U && vht_center) {
         int d = (int)sta->channel - (int)vht_center;
@@ -230,7 +251,7 @@ static void channel_width_from_ies(struct iwm_sta *sta, const uint8_t *ies,
      * (CCFS1 more than 8 away) stays at 80.  Position: 20 MHz steps from
      * the center, 0-3, plus 4 above it, as at 80 MHz.  The fradypondfarms
      * AP: channel 36, CCFS0 42, CCFS1 50 -> position 3 (Linux sent 3). */
-    if (IWM_CHANNEL_WIDTH_MAX >= 160U && sta->band5 &&
+    if (wmax >= 160U && sta->band5 &&
         sta->channel_width >= IWM_STA_PHY_WIDTH_40) {
         uint8_t c160 = 0;
         if (vht_width == 1U && vht_center1 &&
@@ -347,6 +368,18 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
                                                 : IWM_STA_PHY_BAND_24;
         out[IWM_STA_PHY_WIDTH_OFF] = sta->channel_width;
         out[IWM_STA_PHY_CTRL_OFF] = sta->ctrl_pos;
+        /* d132: the chains of this card instead of the captured two-chain
+         * words: txchain_info is the mask, rxchain_info keeps the idle and
+         * active counts and takes the valid mask (Linux
+         * iwl_mvm_phy_ctxt_set_rxchain()). */
+        if (c->len >= IWM_STA_PHY_RXCHAIN_OFF + 4U) {
+            if (sta->tx_ant)
+                put_le32(out + IWM_STA_PHY_TXCHAIN_OFF, sta->tx_ant);
+            if (sta->rx_ant)
+                put_le32(out + IWM_STA_PHY_RXCHAIN_OFF,
+                         (iwm_get_le32(out + IWM_STA_PHY_RXCHAIN_OFF) &
+                          ~(0x7UL << 1)) | ((uint32_t)sta->rx_ant << 1));
+        }
     }
     if (c->flags & IWM_SS_MACCTX) {
         if (c->len < IWM_STA_MAC_AID_OFF + 4U)
@@ -431,8 +464,7 @@ int iwm_sta_build(const struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c,
         unsigned k;
         for (k = 0; k < IWM_STA_LQ_RATES; ++k)
             put_le32(out + IWM_STA_LQ_RATE_OFF + 4U * k,
-                     sta->rate_base |
-                     (uint32_t)((k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A));
+                     sta->rate_base | dev_ant(sta, k));
     }
     if (c->flags & IWM_SS_TE_REMOVE) {
         if (c->len < IWM_STA_TE_ID_OFF + 4U)
@@ -1303,8 +1335,9 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
     static const uint8_t order[12] = { 108, 96, 72, 48, 36, 24, 18, 12,
                                        22, 11, 4, 2 };
     unsigned pos = 0, i, k = 0, have_ht = 0, have_vht = 0;
-    unsigned streams = 0, vht_streams = 0, vht_hi = 0, hi;
+    unsigned streams = 0, vht_streams = 0, vht_hi = 0, vht_hi1 = 0, hi;
     uint16_t htcap = 0;
+    uint8_t ht_mcs1 = 0;      /* d135: AP's RX MCS bitmap, MCS 8-15 */
     uint32_t vcap = 0;
     uint8_t rset[128];
     uint32_t pad, ant;
@@ -1323,6 +1356,7 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
             have_ht = 1;
             htcap = (uint16_t)(v[0] | (v[1] << 8));
             streams = v[3 + 1] ? 2U : (v[3] ? 1U : 0U);  /* rx MCS bitmap */
+            ht_mcs1 = v[3 + 1];
         } else if (ies[pos] == 191U && l >= 12U) {
             uint16_t map = (uint16_t)(v[4] | (v[5] << 8));
             unsigned m0 = map & 3U, m1 = (map >> 2) & 3U;
@@ -1331,6 +1365,7 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
             if (m0 != 3U) {
                 vht_streams = 1;
                 vht_hi = m0 == 0U ? 7U : (m0 == 1U ? 8U : 9U);
+                vht_hi1 = vht_hi;
             }
             if (m1 != 3U) {
                 unsigned h1 = m1 == 0U ? 7U : (m1 == 1U ? 8U : 9U);
@@ -1340,6 +1375,16 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
             }
         }
         pos += 2U + l;
+    }
+    /* d132: this card sends at most nss_max streams, whatever the AP takes;
+     * with one stream the top MCS is the AP's one-stream limit. */
+    if (sta->nss_max) {
+        if (streams > (unsigned)sta->nss_max)
+            streams = (unsigned)sta->nss_max;
+        if (vht_streams > (unsigned)sta->nss_max) {
+            vht_streams = (unsigned)sta->nss_max;
+            vht_hi = vht_hi1;
+        }
     }
     /* d99: the association response always carries the AP's VHT
      * capabilities; the scan copy of the beacon may be cut before them
@@ -1365,6 +1410,8 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
                       sta->channel_width == IWM_STA_PHY_WIDTH_80 ? 2U : 1U;
         uint32_t ext;
         unsigned stbc = (htcap >> 8) & 3U;
+        if (sta->nss_max == 1U)
+            stbc = 0;                     /* d132: STBC needs two chains */
         if (bw > (unsigned)IWM_LQ_MAX_WIDTH && IWM_LQ_MAX_WIDTH >= 1)
             bw = (unsigned)IWM_LQ_MAX_WIDTH;
         ext = IWM_RATE_VHT | IWM_RATE_LINUX_B30 | IWM_RATE_ANT_AB |
@@ -1374,6 +1421,8 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
         if (IWM_VHT_SGI &&
             ((bw == 2U && (vcap & 0x20UL)) || (bw == 3U && (vcap & 0x40UL))))
             ext |= IWM_RATE_SGI;
+        if (sta->tx_ant == 1U || sta->tx_ant == 2U)
+            ext = (ext & ~IWM_RATE_ANT_AB) | dev_ant(sta, 0U);   /* d132 */
         hi = vht_hi > 9U ? 9U : vht_hi;
         sta->lq_vht = 1;
         sta->lq_ht = (uint8_t)(vht_streams > 1U ? 2U : 1U);
@@ -1408,20 +1457,36 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
                        (sta->channel_width == IWM_STA_PHY_WIDTH_40 ?
                         IWM_RATE_WIDTH_40 : 0UL);
         unsigned stbc = (htcap >> 8) & 3U;      /* AP receives STBC */
+        if (sta->nss_max == 1U)
+            stbc = 0;                           /* d132 */
+        if (IWM_HT_SGI &&
+            (htcap & (sta->channel_width == IWM_STA_PHY_WIDTH_40 ? 0x40U
+                                                                : 0x20U)))
+            ext |= IWM_RATE_SGI;               /* d135 */
         hi = IWM_LQ_HT_MAX > 15U ? 15U : IWM_LQ_HT_MAX;
         if (streams < 2U && hi > 7U)
             hi = 7U;
+        if (hi > 7U) {                          /* d135: what the AP receives */
+            unsigned m = 7U;
+            while (m > 0U && !(ht_mcs1 & (1U << m)))
+                --m;
+            if (8U + m < hi)
+                hi = 8U + m;
+        }
         sta->lq_ht = (uint8_t)(hi > 7U ? 2U : 1U);
-        /* the two highest MIMO2 MCS from hi (8-15): both antennas, no STBC */
-        for (i = hi; i > 7U && k < 2U; --i) {
+        /* MIMO2 MCS from hi down (8-15): both antennas, no STBC.  d135: as
+         * many as are faster than SISO MCS 7 (MCS 15..12; d134 took only
+         * two, so MCS 15/14 would have fallen straight to SISO 7), at most
+         * IWM_LQ_MIMO_MAX. */
+        for (i = hi; i > 7U && k + 1U <= IWM_LQ_MIMO_MAX &&
+                     2U * g_mcs_b6[i - 8U] > g_mcs_b6[7]; --i) {
             sta->lq[k++] = ext | IWM_RATE_ANT_AB | i;
             ++sta->lq_mimo;
         }
         /* SISO MCS 7..0 (or hi..0): STBC on both antennas when the AP takes
          * it, else alternating single antennas */
         for (i = hi > 7U ? 7U : hi; k < IWM_STA_LQ_RATES; --i) {
-            ant = stbc ? (IWM_RATE_ANT_AB | IWM_RATE_STBC) :
-                  ((k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A);
+            ant = stbc ? (IWM_RATE_ANT_AB | IWM_RATE_STBC) : dev_ant(sta, k);
             sta->lq[k++] = ext | ant | i;
             if (i == 0U)
                 break;
@@ -1435,14 +1500,14 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
             continue;
         if ((sta->lq_ht || sta->lq_vht) && order[i] != 48U && order[i] != 24U)
             continue;
-        sta->lq[k] = code | ((k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A);
+        sta->lq[k] = code | dev_ant(sta, k);
         ++k;
     }
     i = k;
     pad = sta->rate_base ? sta->rate_base :
           (sta->band5 ? IWM_RATE_PLCP_6M : IWM_RATE_PLCP_9M);
     for (; k < IWM_STA_LQ_RATES; ++k)
-        sta->lq[k] = pad | ((k & 1U) ? IWM_RATE_ANT_B : IWM_RATE_ANT_A);
+        sta->lq[k] = pad | dev_ant(sta, k);
     sta->lq_valid = 1;
     return (int)i;
 }

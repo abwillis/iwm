@@ -2,6 +2,7 @@
 #ifndef IWM_ASSOC_H
 #define IWM_ASSOC_H
 #include "iwm_scan.h"
+#include "iwm_caps.h"
 
 /* Milestone E1: 802.11 open-system authentication and association.
  *
@@ -150,6 +151,12 @@ struct iwm_assoc {
     uint8_t sae_h2e;          /* add RSNXE SAE-H2E capability */
     uint8_t beacon_prot;      /* add Extended Capabilities bit 84 */
     uint8_t comebacks;        /* status 30 answers waited out */
+    /* Device capabilities computed from firmware and NVM (iwm_caps.h), set by
+     * the OS layer after iwm_assoc_init().  NULL or not valid: the fixed
+     * Linux-capture elements are announced, as before.  Valid: the HT and VHT
+     * capabilities elements are built from it, and are left out when the SKU
+     * disables 802.11n or 802.11ac. */
+    const struct iwm_caps *caps;
 };
 
 /* ---- WPA / WPA2 (PSK and 802.1X): the association side only.  The 4-way
@@ -211,6 +218,12 @@ int iwm_assoc_set_pmkid(struct iwm_assoc *as, const uint8_t pmkid[16]);
 void iwm_assoc_set_security(struct iwm_assoc *as, const uint8_t *ie,
                             unsigned len);
 
+/* The fixed Linux-capture HT capabilities (IWM_CAPS_HT_LEN bytes) and VHT
+ * capabilities (IWM_CAPS_VHT_LEN bytes) elements announced when no computed
+ * capabilities are attached; for comparison with iwm_caps_build_*(). */
+const uint8_t *iwm_assoc_fixed_ht(void);
+const uint8_t *iwm_assoc_fixed_vht(void);
+
 void iwm_assoc_init(struct iwm_assoc *as, struct iwm_adapter *adapter,
                     const struct iwm_assoc_ops *ops, void *ctx);
 
@@ -235,6 +248,14 @@ int iwm_assoc_select_band(const struct iwm_scan_cache *cache,
  * 0 = plain RSSI. */
 #ifndef IWM_ASSOC_5GHZ_BOOST
 #define IWM_ASSOC_5GHZ_BOOST 10
+#endif
+/* d135: a 5 GHz BSS at or above this RSSI (dBm) is taken over any 2.4 GHz
+ * one, whatever their difference; the strongest such 5 GHz BSS wins.  Below
+ * the floor the IWM_ASSOC_5GHZ_BOOST score decides as before.  check.log:
+ * Link_to_Nowhere 2.4 GHz at -20 dBm won over its 5 GHz BSS at -36 dBm.
+ * 0 = off (d84-d134 behaviour: boost only). */
+#ifndef IWM_ASSOC_5GHZ_FLOOR
+#define IWM_ASSOC_5GHZ_FLOOR (-70)
 #endif
 int iwm_assoc_select_range(const struct iwm_scan_cache *cache,
                            const uint8_t *ssid, uint8_t ssid_length,

@@ -157,9 +157,25 @@ int main(void)
     cache.result[0].rssi_dbm = -51;
     assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, NULL, &sel) == IWM_OK);
     assert(memcmp(sel.bssid, AP2, 6) == 0);
-    cache.result[0].rssi_dbm = -50 - IWM_ASSOC_5GHZ_BOOST - 1;
+    /* d135: at or above IWM_ASSOC_5GHZ_FLOOR the 5 GHz BSS wins however
+     * much stronger the 2.4 GHz one is (check.log: -36 against -20) */
+    cache.result[0].rssi_dbm = -36;
+    cache.result[1].rssi_dbm = -20;
+    if (IWM_ASSOC_5GHZ_FLOOR) {
+        assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, NULL, &sel) == IWM_OK);
+        assert(memcmp(sel.bssid, AP2, 6) == 0);
+    }
+    /* below the floor the boost score decides again */
+    cache.result[1].rssi_dbm = -50;
+    cache.result[0].rssi_dbm = (IWM_ASSOC_5GHZ_FLOOR ? IWM_ASSOC_5GHZ_FLOOR : -60) - 1;
+    if (cache.result[0].rssi_dbm + IWM_ASSOC_5GHZ_BOOST < -50) {
+        assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, NULL, &sel) == IWM_OK);
+        assert(memcmp(sel.bssid, AP1, 6) == 0);
+    }
+    cache.result[1].rssi_dbm = -90;           /* weak 2.4: weak 5 GHz wins */
     assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, NULL, &sel) == IWM_OK);
-    assert(memcmp(sel.bssid, AP1, 6) == 0);
+    assert(memcmp(sel.bssid, AP2, 6) == 0);
+    cache.result[1].rssi_dbm = -50;
     assert(iwm_assoc_select(&cache, (const uint8_t *)"lab", 3, AP2, &sel) == IWM_OK &&
            memcmp(sel.bssid, AP2, 6) == 0);
     cache.result[0].ds_config_khz = 2412000UL;

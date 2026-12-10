@@ -24,6 +24,8 @@ Fallback isolation builds:
 - `IWM_DEFS=-dIWM_CHANNEL_WIDTH_MAX=160` (d96) allows 160 MHz when the AP's VHT operation element announces it; the default stays 80.
 - `IWM_DEFS=-dIWM_LQ_MIMO_MAX=2` (d100) restores the d99 rate table (two-stream VHT MCS 9 and 8 only); the default is 5.
 - `IWM_DEFS=-dIWM_LQ_ADAPT=0` keeps the table at its first entry (no host rate adaptation).
+- `IWM_DEFS="-dIWM_LQ_HT_MAX=13 -dIWM_HT_SGI=0"` (d135) restores the d134 HT table top (MCS 13, long GI); the default is MCS 15, capped by the AP's MCS set, with short GI when the AP announces it.
+- `IWM_DEFS=-dIWM_ASSOC_5GHZ_FLOOR=0` (d135) restores d84-d134 BSS selection (5 GHz +10 dB score only); the default takes any 5 GHz BSS at or above -70 dBm over 2.4 GHz.
 
 ## 2. 5 GHz VHT80, transmit BA, and aggregation
 

@@ -36,6 +36,10 @@
 #define IWM_STA_PHY_BAND_OFF   20U
 #define IWM_STA_PHY_WIDTH_OFF  21U
 #define IWM_STA_PHY_CTRL_OFF   22U
+/* d132: PHY_CONTEXT txchain_info and rxchain_info (rxchain: valid chains
+ * << 1, idle count << 10, active count << 12). */
+#define IWM_STA_PHY_TXCHAIN_OFF 24U
+#define IWM_STA_PHY_RXCHAIN_OFF 28U
 #define IWM_STA_PHY_BAND_24    1U   /* capture value for 2412 MHz */
 #define IWM_STA_PHY_BAND_5     0U   /* Linux PHY_BAND_5; IWM_PHY_BAND_5 in the BSD header */
 #define IWM_STA_PHY_WIDTH_20   0U
@@ -45,10 +49,11 @@
  * 50) sent PHY_CONTEXT dword 5 = 0x00030300: band 0, width 3, position 3. */
 #define IWM_STA_PHY_WIDTH_160  3U
 /* Widest channel selected from HT/VHT operation elements: 20, 40, 80 or
- * 160 (d96; 160 is opt-in with -dIWM_CHANNEL_WIDTH_MAX=160). */
-#define IWM_CHANNEL_WIDTH_MAX  160U
+ * 160.  The default is 160; -dIWM_CHANNEL_WIDTH_MAX=80 lowers it (d132: a
+ * command-line value now takes effect; the unconditional define above the
+ * #ifndef used to override it). */
 #ifndef IWM_CHANNEL_WIDTH_MAX
-#define IWM_CHANNEL_WIDTH_MAX  80U
+#define IWM_CHANNEL_WIDTH_MAX  160U
 #endif
 #define IWM_STA_MAC_CCK_OFF    32U  /* MAC context cck_rates (ACK/CTS response set) */
 #define IWM_STA_MAC_OFDM_OFF   36U  /* MAC context ofdm_rates */
@@ -169,6 +174,18 @@ struct iwm_sta {
     uint8_t bssid[6];
     uint8_t channel;
     uint8_t channel_width;    /* firmware channel mode: 0=20, 1=40, 2=80, 3=160 */
+    /* d132: limits of this card (iwm_caps.h), set by the OS layer after
+     * iwm_sta_init(); 0 = none.  width_max: widest channel in MHz the
+     * association may use (below IWM_CHANNEL_WIDTH_MAX it lowers it).
+     * nss_max: spatial streams the transmitter can send (1 or 2); with 1 no
+     * rate entry uses STBC.  tx_ant / rx_ant: transmit and receive chain
+     * masks (A = 1, B = 2); they replace the two-chain words of the replayed
+     * PHY_CONTEXT commands, and a card with a single transmit chain has every
+     * rate entry name that chain. */
+    uint8_t width_max;
+    uint8_t nss_max;
+    uint8_t tx_ant;
+    uint8_t rx_ant;
     uint8_t ctrl_pos;         /* firmware control-channel position */
     uint8_t te_active;        /* time event added and not yet removed */
     uint8_t te_started;       /* TIME_EVENT notification seen */
@@ -442,8 +459,17 @@ uint32_t iwm_sta_rate_from_ies(const uint8_t *ies, unsigned n);
 #define IWM_LQ_MIMO_MAX        5U
 #endif
 #define IWM_STA_CMD_BA_NOTIF   0xc5U
+/* d135: 15 (was 13).  The 9560 is 2x2 and sends HT MCS 0-15; the table
+ * also stops at the highest MCS the AP's Supported MCS Set receives.  Build
+ * with -dIWM_LQ_HT_MAX=13 -dIWM_HT_SGI=0 for the d134 HT table. */
 #ifndef IWM_LQ_HT_MAX
-#define IWM_LQ_HT_MAX          13U
+#define IWM_LQ_HT_MAX          15U
+#endif
+/* d135: 1 = short GI on HT entries when the AP's HT capabilities announce
+ * it for the channel width (bit 5 for 20 MHz, bit 6 for 40 MHz), as
+ * IWM_VHT_SGI does for VHT; 0 = long GI (d134). */
+#ifndef IWM_HT_SGI
+#define IWM_HT_SGI             1
 #endif
 /* Build the association's rate table from the association response elements
  * (supported rates 1/50, HT capabilities 45): HT MIMO2 and SISO MCS from the

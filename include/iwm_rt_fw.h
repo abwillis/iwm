@@ -137,6 +137,7 @@ struct iwm_rt_fw {
     uint16_t phydb_skipped;           /* superseded PAPD/TXP channel groups */
     uint32_t phydb_bytes;
     uint32_t phy_cfg;
+    uint8_t ltr_skipped;              /* d132: LTR_CONFIG left out (bus LTR off) */
     uint32_t flow_trigger;
     uint32_t event_trigger;
     uint32_t notif_count;
@@ -207,6 +208,12 @@ int iwm_rt_fw_scan(struct iwm_rt_fw *rt);
 /* Build the FW_PAGING_BLOCK_CMD payload (IWM_PAGING_CMD_SIZE bytes);
  * exposed for host tests. */
 void iwm_rt_fw_paging_cmd(const struct iwm_rt_fw *rt, uint8_t *out);
+#define IWM_RT_CMD_SCAN_CFG           0x10cU   /* d132: SCAN_CFG_CMD, UMAC */
+#define IWM_RT_CMD_LTR_CONFIG         0x0eeU   /* d132 */
+/* d132: chain fields of the firmware PHY_SKU TLV / PHY_CONFIGURATION. */
+#define IWM_RT_PHY_TX_CHAIN_POS       16U
+#define IWM_RT_PHY_RX_CHAIN_POS       20U
+#define IWM_RT_PHY_CHAIN_MASK         0x00ff0000UL
 /* x001: SOC_CONFIGURATION_CMD (SYSTEM group 0x01, id 0x201), Linux
  * fw/init.c iwl_send_soc_conf(): le32 flags (DISCRETE when the transport
  * is not integrated), le32 latency = cfg->xtal_latency.  The captured
@@ -218,4 +225,5 @@ void iwm_rt_fw_paging_cmd(const struct iwm_rt_fw *rt, uint8_t *out);
 #define IWM_RT_SOC_FLAG_DISCRETE      0x00000001UL
 int iwm_rt_soc_config(const struct iwm_device_config *cfg, uint8_t *out);
 #endif
+
 

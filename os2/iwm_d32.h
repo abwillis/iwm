@@ -128,6 +128,12 @@ extern volatile unsigned short iwm_m1_vendor;
 extern volatile unsigned short iwm_m1_device;
 extern volatile unsigned short iwm_m1_subvendor;
 extern volatile unsigned short iwm_m1_subdevice;
+/* d132: CSR_HW_RF_ID read with CSR_HW_REV (iwm_silicon_decode() in
+ * iwm_caps.h), and PCIe Device Control 2 (capability offset +0x28): 0xffff
+ * when the function has no PCIe capability.  Bit 10 is LTR Mechanism Enable,
+ * the condition under which Linux sends LTR_CONFIG. */
+extern volatile unsigned long iwm_m1_rfid;
+extern volatile unsigned short iwm_m1_devctl2;
 
 #endif
 

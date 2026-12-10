@@ -28,6 +28,10 @@ struct mock_hw {
     uint8_t phy_cfg[12];
     unsigned aux_ptr_at;      /* command count when HBUS_TARG_WRPTR = 0x100 */
     uint8_t scan_cfg_mac[6];
+    uint32_t tx_ant;          /* d132: TX_ANT_CONFIGURATION payload */
+    uint32_t scan_cfg_tx;     /* d132: SCAN_CFG_CMD tx_chains / rx_chains */
+    uint32_t scan_cfg_rx;
+    unsigned ltr_seen;        /* d132: LTR_CONFIG commands */
     uint8_t scan_req_mac[6];
     uint8_t mac_ctx_mac[6];
     uint16_t scan_req_len;
@@ -133,8 +137,14 @@ static void fw_cmd(struct mock_hw *m, uint16_t idx)
         memcpy(m->phy_cfg, pl, 12);
         /* An unrelated notification arrives while waiting. */
         push(m, 0x77, 0, 0x8001, r, 4);
+    } else if (group == 0 && cmd == IWM_CMD_TX_ANT_CONFIGURATION) {
+        m->tx_ant = get32(pl);
+    } else if (group == 0 && cmd == 0xee) {
+        ++m->ltr_seen;
     } else if (group == 1 && cmd == 0x0c) {
         memcpy(m->scan_cfg_mac, pl + 28, 6);
+        m->scan_cfg_tx = get32(pl + 4);
+        m->scan_cfg_rx = get32(pl + 8);
     } else if (group == 0 && cmd == 0x28) {
         memcpy(m->mac_ctx_mac, pl + 16, 6);
     } else if (group == 1 && cmd == 0x0d) {
@@ -441,6 +451,10 @@ int main(void)
            a.scan_cache->result[0].rssi_dbm == -57 &&
            a.scan_cache->result[0].ds_config_khz == 2412000UL);
     assert(rt.scans == 1U);
+    /* d132: with no chains stored the firmware PHY_SKU TLV (TX 3, RX 3)
+     * applies and LTR_CONFIG is sent, as in d131. */
+    assert(hw.tx_ant == 3U && hw.scan_cfg_tx == 3U && hw.scan_cfg_rx == 3U);
+    assert(hw.ltr_seen == 1U && rt.ltr_skipped == 0);
     {
         int seen_mpdu = 0, seen_done = 0;
         for (i = 0; i < rt.hist_n; ++i) {
@@ -461,6 +475,58 @@ int main(void)
     assert(rt.stage == IWM_RT_SCAN_DONE && rt.scans == 2U);
     assert(rt.scan_parsed == 1U && a.scan_cache->count == 1U);
     teardown(&rt, &init, &tx, &q, &blob);
+
+    /* d132: chains from the NVM, and LTR_CONFIG following the bus.  Four
+     * runs of the whole sequence: (tx, rx, ltr_bus, ltr_follow) =
+     * (1, 1, 1, 1): one chain, LTR left out; (1, 1, 2, 1): LTR sent;
+     * (3, 3, 1, 0): LTR sent although the bus has it off (the default);
+     * (1, 3, 0, 1): bus unknown, LTR sent. */
+    {
+        static const struct {
+            uint8_t tx, rx, bus, follow;
+            uint32_t phy;
+            unsigned ltr;
+        } run[4] = {
+            { 1, 1, 1, 1, 0x00110018UL, 0 },
+            { 1, 1, 2, 1, 0x00110018UL, 1 },
+            { 3, 3, 1, 0, 0x00330018UL, 1 },
+            { 1, 3, 0, 1, 0x00310018UL, 1 },
+        };
+        unsigned r;
+        for (r = 0; r < 4U; ++r) {
+            memset(&hw, 0, sizeof(hw));
+            setup(&hw, &a, &q, &tx, &ms, &blob, &init, 0);
+            add_phydb(&init, IWM_PHY_DB_CFG, 0, 6);
+            add_phydb(&init, IWM_PHY_DB_CALIB_NCH, 0, 4);
+            a.tx_chains = run[r].tx;
+            a.rx_chains = run[r].rx;
+            a.ltr_bus = run[r].bus;
+            a.ltr_follow = run[r].follow;
+            iwm_rt_fw_init(&rt, &a, &q, &tx, &init);
+            assert(iwm_rt_fw_prepare_paging(&rt) == IWM_OK);
+            assert(iwm_rt_fw_run(&rt) == IWM_OK);
+            assert(hw.tx_ant == run[r].tx);
+            assert(get32(hw.phy_cfg) == run[r].phy && rt.phy_cfg == run[r].phy);
+            assert(iwm_rt_fw_scan_probe(&rt) == IWM_OK);
+            assert(hw.scan_cfg_tx == run[r].tx && hw.scan_cfg_rx == run[r].rx);
+            assert(hw.ltr_seen == run[r].ltr && rt.ltr_skipped == !run[r].ltr);
+            assert(rt.cmd_count == 3U + IWM_RT_POST_CMDS - (run[r].ltr ? 0U : 1U));
+            teardown(&rt, &init, &tx, &q, &blob);
+        }
+        /* chains that the firmware does not state are not added: NVM TX 7
+         * against firmware TX 3 stays 3 */
+        memset(&hw, 0, sizeof(hw));
+        setup(&hw, &a, &q, &tx, &ms, &blob, &init, 0);
+        add_phydb(&init, IWM_PHY_DB_CFG, 0, 6);
+        add_phydb(&init, IWM_PHY_DB_CALIB_NCH, 0, 4);
+        a.tx_chains = 7;
+        a.rx_chains = 7;
+        iwm_rt_fw_init(&rt, &a, &q, &tx, &init);
+        assert(iwm_rt_fw_prepare_paging(&rt) == IWM_OK);
+        assert(iwm_rt_fw_run(&rt) == IWM_OK);
+        assert(hw.tx_ant == 3U && get32(hw.phy_cfg) == 0x00330018UL);
+        teardown(&rt, &init, &tx, &q, &blob);
+    }
 
     /* No PAGING TLV: no paging command; missing CFG section is an error. */
     setup(&hw, &a, &q, &tx, &ms, &blob, &init, 0);

@@ -40,6 +40,28 @@ WATCOM_H  = $(WATCOM)\h;$(WATCOM)\h\os2
 DRV32LIB  = $(DRV32)\Drv32.lib
 KEELIB    = $(MINIDDK)\base32\lib\kee.lib
 
+# Driver version, set only here.  It goes to the compiler (include\iwm_version.h:
+# the "iwm: M1 probe build" and "iwm: fw build" log lines and the Resource
+# Manager version) and into the BLDLEVEL description of IWM32.OS2 written by
+# tools\bldlevel.cmd, so "bldlevel build\IWM32.OS2" shows the same version.
+# Raise IWM_VER_BUILD for every build handed out.  Override for a test build:
+#   wmake -f makefile.wat driver IWM_VER_BUILD=134
+!ifndef IWM_VER_MAJOR
+IWM_VER_MAJOR = 1
+!endif
+!ifndef IWM_VER_MINOR
+IWM_VER_MINOR = 0
+!endif
+!ifndef IWM_VER_BUILD
+IWM_VER_BUILD = 133
+!endif
+IWM_VERSION = $(IWM_VER_MAJOR).$(IWM_VER_MINOR).$(IWM_VER_BUILD)
+IWM_VER_DEFS = -dIWM_VER_MAJOR=$(IWM_VER_MAJOR) -dIWM_VER_MINOR=$(IWM_VER_MINOR) -dIWM_VER_BUILD=$(IWM_VER_BUILD)
+# BLDLEVEL vendor and description.  No '#' (wmake comment) and no single quote.
+IWM_BLD_VENDOR = Andy Willis
+IWM_BLD_DESC = IWM32 Intel Wireless-AC 9560 OS/2 NDIS MAC driver
+BLDLEVEL_CMD = tools\bldlevel.cmd
+
 # Extra compiler defines, e.g. wmake -f makefile.wat driver IWM_DEFS=-dIWM_INIT_SPLIT_GLOBAL=1
 !ifndef IWM_DEFS
 IWM_DEFS =
@@ -66,7 +88,8 @@ INC_R3 = -i=include -i=$(OS2TK_H) -i=$(WATCOM_H)
 # Do not add -zu: Drv32 interfaces intentionally accept addresses of locals
 # through near pointers on the 32-bit stack.
 CF_R0 = -q -bt=os2 -zq -wx -6s -zp4 -d__OS2__ -d1 -6 -obilmr -s &
-        -zp=1 -zl -ei -zff -zgf -dIWM_RING0 -fi=Dev32lib.h $(INC_R0) $(IWM_DEFS)
+        -zp=1 -zl -ei -zff -zgf -dIWM_RING0 -fi=Dev32lib.h $(INC_R0) &
+        $(IWM_VER_DEFS) $(IWM_DEFS)
 CF_R3 = -q -bt=os2 -zq -wx -6s -zp4 -d__OS2__ -bm -obilmr -we -ei &
         -zm -ox $(INC_R3)
 # ssidconnect and its copy of iwm_crypto.c: the same options build-ring3.cmd
@@ -78,7 +101,7 @@ R0_OBJS = $(O)\r0_strat.obj $(O)\r0_m1.obj $(O)\r0_rm.obj $(O)\r0_bar.obj $(O)\r
           $(O)\r0_d32_ndis.obj $(O)\r0_ndis.obj $(O)\r0_devices.obj $(O)\r0_crc32.obj $(O)\r0_fw_stream.obj $(O)\r0_fw_image.obj &
            $(O)\r0_fw_loader.obj $(O)\r0_transport.obj $(O)\r0_hw.obj $(O)\r0_rings.obj &
            $(O)\r0_rx.obj $(O)\r0_tx.obj $(O)\r0_genmac.obj $(O)\r0_init_fw.obj $(O)\r0_rt_fw.obj $(O)\r0_rt_seq.obj $(O)\r0_scan.obj $(O)\r0_assoc.obj $(O)\r0_sta.obj $(O)\r0_sta_seq.obj $(O)\r0_data.obj &
-           $(O)\r0_crypto.obj $(O)\r0_pmf.obj $(O)\r0_supp.obj $(O)\r0_ecc.obj $(O)\r0_sae.obj
+           $(O)\r0_crypto.obj $(O)\r0_pmf.obj $(O)\r0_supp.obj $(O)\r0_ecc.obj $(O)\r0_sae.obj $(O)\r0_caps.obj
 R3_OBJS = $(O)\r3_iwmfwld.obj $(O)\r3_crc32.obj
 SC_OBJS = $(O)\r3_ssidconnect.obj $(O)\r3_crypto.obj
 
@@ -102,15 +125,15 @@ check: .SYMBOLIC
     @if not exist $(MINIDDK_H)\strategy.h echo Missing $(MINIDDK_H)\strategy.h
     @if not exist $(KEELIB) echo Missing $(KEELIB)
 
-$(O)\r0_strat.obj: os2\iwm_d32_strat.c os2\iwm_d32.h .AUTODEPEND
+$(O)\r0_strat.obj: os2\iwm_d32_strat.c os2\iwm_d32.h include\iwm_version.h makefile.wat .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ os2\iwm_d32_strat.c
 $(O)\r0_m1.obj: os2\iwm_d32_m1.c os2\iwm_d32.h include\iwm_bar.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ os2\iwm_d32_m1.c
-$(O)\r0_rm.obj: os2\iwm_d32_rm.c os2\iwm_d32.h .AUTODEPEND
+$(O)\r0_rm.obj: os2\iwm_d32_rm.c os2\iwm_d32.h include\iwm_version.h makefile.wat .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ os2\iwm_d32_rm.c
 $(O)\r0_bar.obj: core\iwm_bar.c include\iwm_bar.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ core\iwm_bar.c
-$(O)\r0_fw.obj: os2\iwm_d32_fw.c os2\iwm_d32.h include\iwm_fw_loader.h .AUTODEPEND
+$(O)\r0_fw.obj: os2\iwm_d32_fw.c os2\iwm_d32.h include\iwm_fw_loader.h include\iwm_version.h makefile.wat .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ os2\iwm_d32_fw.c
 $(O)\r0_ioctl.obj: os2\iwm_os2_ioctl.c .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ os2\iwm_os2_ioctl.c
@@ -180,6 +203,9 @@ $(O)\r0_ecc.obj: core\iwm_ecc.c include\iwm_ecc.h .AUTODEPEND
 $(O)\r0_sae.obj: core\iwm_sae.c include\iwm_sae.h include\iwm_ecc.h include\iwm_crypto.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ core\iwm_sae.c
 
+$(O)\r0_caps.obj: core\iwm_caps.c include\iwm_caps.h .AUTODEPEND
+    $(CC) $(CF_R0) -fo=$@ core\iwm_caps.c
+
 $(O)\r3_iwmfwld.obj: tools\iwmfwld.c .AUTODEPEND
     $(CC) $(CF_R3) -fo=$@ tools\iwmfwld.c
 $(O)\r3_crc32.obj: core\iwm_crc32.c .AUTODEPEND
@@ -204,14 +230,14 @@ $(DRIVER): $(R0_OBJS) $(LNKFILE)
 $(MSGFILE): $(MSGSRC)
     $(MKMSGF) $(MSGSRC) $@
 
-$(LNKFILE): makefile.wat $(R0_OBJS)
+$(LNKFILE): makefile.wat $(BLDLEVEL_CMD) $(R0_OBJS)
     @%create $@
     @%append $@ name $(DRIVER)
     @%append $@ format os2 lx physdevice
     @%append $@ option mixed1632,nostub,align=4
     @%append $@ option verbose,caseexact,eliminate,nodefaultlibs
     @%append $@ option quiet,map=$(B)\IWM32.map,internalrelocs
-    @%append $@ option description 'Intel Wireless-AC 9560 OS/2 M2 loader'
+    $(BLDLEVEL_CMD) $@,$(IWM_BLD_VENDOR),$(IWM_VERSION),$(IWM_BLD_DESC)
     @%append $@ segment _TEXT PRELOAD CONFORMING IOPL DYNAMIC
     @%append $@ segment TYPE DATA SHARED
     @%append $@ file $(DRV32LIB)(header)
@@ -221,6 +247,7 @@ $(LNKFILE): makefile.wat $(R0_OBJS)
     @%append $@ libpath $(OS2TK_LIB)
 
 paths: .SYMBOLIC
+    @echo VERSION = $(IWM_VERSION)
     @echo WATCOM  = $(WATCOM)
     @echo OS2TK   = $(OS2TK)
     @echo MINIDDK = $(MINIDDK)

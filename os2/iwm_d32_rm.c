@@ -7,6 +7,7 @@
 #include "Dev32rmbase.h"
 #include "iwm_types.h"
 #include "iwm_d32.h"
+#include "iwm_version.h"
 
 static char g_rm_name[] = "IWM32.OS2";
 static char g_rm_description[] = "Intel Wireless-AC 9560 Wi-Fi adapter";
@@ -30,8 +31,8 @@ int iwm_d32_rm_create_driver(void)
     g_rm_driver.DrvrName = FlatToFar16(g_rm_name);
     g_rm_driver.DrvrDescript = FlatToFar16(g_rm_description);
     g_rm_driver.VendorName = FlatToFar16(g_rm_vendor);
-    g_rm_driver.MajorVer = 0;
-    g_rm_driver.MinorVer = 3;
+    g_rm_driver.MajorVer = IWM_VER_MAJOR;        /* makefile.wat */
+    g_rm_driver.MinorVer = IWM_VER_MINOR;
     g_rm_driver.Date.Year = 2026;
     g_rm_driver.Date.Month = 11;
     g_rm_driver.Date.Day = 15;

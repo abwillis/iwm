@@ -32,6 +32,13 @@ static int bip_mic(const uint8_t key[16], const uint8_t *f, uint16_t len,
     memcpy(bip_msg + 2, f + 4, 18);
     body = len - 24U;
     memcpy(bip_msg + 20, f + 24, body);
+    /* d135: a protected beacon is authenticated with its Timestamp masked
+     * to zero (IEEE 802.11 BIP for Beacon frames; Linux mac80211
+     * ieee80211_aes_cmac() does the same).  The AP fills the timestamp in
+     * at transmission time, after the MIC, so the raw value never
+     * verifies.  The fixed fields start with the 8-byte Timestamp. */
+    if ((f[0] & 0xfcU) == 0x80U && body >= 8U + IWM_BIP_MMIE_LEN)
+        memset(bip_msg + 20, 0, 8);
     memset(bip_msg + 20U + body - 8U, 0, 8);       /* MMIE MIC field */
     iwm_aes_cmac(key, bip_msg, 20U + body, out);
     iwm_crypto_wipe(bip_msg, 20U + body);

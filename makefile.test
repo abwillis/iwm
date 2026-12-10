@@ -20,11 +20,11 @@ CF_T  = -q -bt=os2 -zq -w3 -6s -zp4 -d__OS2__ -bm -od -d1 $(INC_T)
 TCC   = $(CC) $(CF_T)
 TCORE_OBJS = t_devices.obj t_crc32.obj t_fw_stream.obj t_fw_image.obj &
                t_fw_loader.obj t_transport.obj t_bar.obj t_hw.obj &
-               t_rings.obj t_rx.obj t_tx.obj t_genmac.obj t_ndis.obj t_init_fw.obj t_rt_fw.obj t_rt_seq.obj t_scan.obj t_assoc.obj t_sta.obj t_sta_seq.obj t_data.obj t_crypto.obj t_pmf.obj t_supp.obj t_ecc.obj t_sae.obj t_os2ioctl.obj t_os2adapter.obj
+               t_rings.obj t_rx.obj t_tx.obj t_genmac.obj t_ndis.obj t_init_fw.obj t_rt_fw.obj t_rt_seq.obj t_scan.obj t_assoc.obj t_sta.obj t_sta_seq.obj t_data.obj t_crypto.obj t_pmf.obj t_supp.obj t_ecc.obj t_sae.obj t_caps.obj t_os2ioctl.obj t_os2adapter.obj
 TEST_EXES = test_core.exe test_fw_fixes.exe test_fw_image.exe test_transport.exe &
-               test_oid.exe test_os2_adapter.exe test_bar.exe test_fw_loader.exe test_rx.exe test_tx.exe test_init_fw.exe test_rt_fw.exe test_scan.exe test_assoc.exe test_sta.exe test_data.exe test_supp.exe test_pmf.exe test_sae.exe test_assoc_sae.exe
+               test_oid.exe test_os2_adapter.exe test_bar.exe test_fw_loader.exe test_rx.exe test_tx.exe test_init_fw.exe test_rt_fw.exe test_scan.exe test_assoc.exe test_sta.exe test_data.exe test_supp.exe test_pmf.exe test_sae.exe test_assoc_sae.exe test_caps.exe
 RUN_TESTS = run_test_core run_test_fw_fixes run_test_fw_image run_test_transport &
-               run_test_oid run_test_os2_adapter run_test_bar run_test_fw_loader run_test_rx run_test_tx run_test_init_fw run_test_rt_fw run_test_scan run_test_assoc run_test_sta run_test_data run_test_supp run_test_pmf run_test_sae run_test_assoc_sae
+               run_test_oid run_test_os2_adapter run_test_bar run_test_fw_loader run_test_rx run_test_tx run_test_init_fw run_test_rt_fw run_test_scan run_test_assoc run_test_sta run_test_data run_test_supp run_test_pmf run_test_sae run_test_assoc_sae run_test_caps
 testbuild: .SYMBOLIC $(TEST_EXES)
 testinit: .SYMBOLIC
     @if exist testpass.txt del testpass.txt
@@ -122,6 +122,9 @@ t_ecc.obj: core\iwm_ecc.c .AUTODEPEND
 t_sae.obj: core\iwm_sae.c .AUTODEPEND
     @if exist $@ del $@
     -$(TCC) -fo=$@ core\iwm_sae.c
+t_caps.obj: core\iwm_caps.c .AUTODEPEND
+    @if exist $@ del $@
+    -$(TCC) -fo=$@ core\iwm_caps.c
 
 t_ndis.obj: core\iwm_ndis.c .AUTODEPEND
     @if exist $@ del $@
@@ -389,6 +392,21 @@ run_test_sae: .SYMBOLIC test_sae.exe
     @if exist test_sae.exe test_sae.exe > test_sae.log 2>&1 && echo test_sae>> testpass.txt || echo test_sae>> testfail.txt
     @if not exist test_sae.exe echo test_sae>> testnobld.txt
     @if exist test_sae.log type test_sae.log
+
+tm_caps.obj: tests\test_caps.c .AUTODEPEND
+    @if exist $@ del $@
+    @if exist test_caps.exe del test_caps.exe
+    -$(TCC) -fo=$@ tests\test_caps.c
+
+test_caps.exe: tm_caps.obj $(TCORE_OBJS)
+    @if exist $@ del $@
+    -$(LINK) name $@ system os2v2 option quiet,stack=128k file { tm_caps.obj $(TCORE_OBJS) } libpath $(OS2TK_LIB)
+
+run_test_caps: .SYMBOLIC test_caps.exe
+    @if exist test_caps.log del test_caps.log
+    @if exist test_caps.exe test_caps.exe > test_caps.log 2>&1 && echo test_caps>> testpass.txt || echo test_caps>> testfail.txt
+    @if not exist test_caps.exe echo test_caps>> testnobld.txt
+    @if exist test_caps.log type test_caps.log
 
 tm_assoc_sae.obj: tests\test_assoc_sae.c .AUTODEPEND
     @if exist $@ del $@
