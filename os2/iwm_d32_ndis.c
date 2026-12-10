@@ -656,11 +656,71 @@ static int parse_lan(const char *s)
     return n;
 }
 
+/* d136: LANNUMBER = 0 in PROTOCOL.INI was logged as "not set".  PROTMAN
+ * stores a value made of digits as a NUMERIC parameter (NDIS 2.0.1: type 0,
+ * a 32-bit integer); only quoted or non-numeric values are STRING (type 1).
+ * GetConfigString() returned no string for it, so every unquoted LANNUMBER
+ * was dropped.  The keyword entry is read here as the NDIS 2.0.1 spec lays it
+ * out, byte by byte (no dependence on the Drv32 structure names):
+ *   +0  next, +4 previous (far pointers)
+ *   +8  keyword, 16 bytes
+ *   +24 NumParams (USHORT)
+ *   +26 first parameter: ParamType (USHORT), +28 ParamLen (USHORT),
+ *   +30 value (numeric: 4 bytes little endian; string: ParamLen bytes).
+ * Returns 0..99, -1 when the entry has no usable value, -2 when the value is
+ * out of range or malformed; *kind says what was found, for the log. */
+#define IWM_KW_NUMPARAMS 24U
+#define IWM_KW_PTYPE     26U
+#define IWM_KW_PLEN      28U
+#define IWM_KW_PVALUE    30U
+static int keyword_lan(const void *entry, const char **kind)
+{
+    const unsigned char *k = (const unsigned char *)entry;
+    unsigned nparams, type, len;
+    ULONG v;
+
+    *kind = "not set";
+    if (!k)
+        return -1;
+    nparams = (unsigned)k[IWM_KW_NUMPARAMS] |
+              ((unsigned)k[IWM_KW_NUMPARAMS + 1U] << 8);
+    if (!nparams) {
+        *kind = "no value";
+        return -1;
+    }
+    type = (unsigned)k[IWM_KW_PTYPE] | ((unsigned)k[IWM_KW_PTYPE + 1U] << 8);
+    len = (unsigned)k[IWM_KW_PLEN] | ((unsigned)k[IWM_KW_PLEN + 1U] << 8);
+    if (type == 0U) {                               /* NUMERIC */
+        *kind = "numeric";
+        if (len < 4U)
+            return -2;
+        v = (ULONG)k[IWM_KW_PVALUE] | ((ULONG)k[IWM_KW_PVALUE + 1U] << 8) |
+            ((ULONG)k[IWM_KW_PVALUE + 2U] << 16) |
+            ((ULONG)k[IWM_KW_PVALUE + 3U] << 24);
+        return v <= 99UL ? (int)v : -2;
+    }
+    if (type == 1U) {                               /* STRING */
+        static char str[8];
+        unsigned i;
+        *kind = "string";
+        for (i = 0; i < len && i < sizeof(str) - 1U &&
+                    k[IWM_KW_PVALUE + i]; ++i)
+            str[i] = (char)k[IWM_KW_PVALUE + i];
+        str[i] = 0;
+        if (i < len && k[IWM_KW_PVALUE + i])
+            return -2;                              /* longer than 7 */
+        i = (unsigned)(parse_lan(str) + 1);         /* 0 = invalid */
+        return i ? (int)i - 1 : -2;
+    }
+    *kind = "unknown type";
+    return -2;
+}
+
 int __syscall NdisDriverProcessParms(struct ModCfg *config)
 {
     struct KeywordEntry *entry;
     char *driver_name;
-    char *lan;
+    const char *kind;
     unsigned i;
 
     if (!config)
@@ -672,11 +732,12 @@ int __syscall NdisDriverProcessParms(struct ModCfg *config)
     for (i = 0; i < NAME_LEN; ++i)
         AdapterCC.CcName[i] = config->ModName[i];
     entry = FindKey(config, "LANNUMBER");
-    lan = entry ? GetConfigString(entry) : 0;
-    g_cfg_lan = parse_lan(lan);
-    dprintf(0, "iwm: NDIS LANNUMBER %d (%s)\n", g_cfg_lan,
-            lan ? (g_cfg_lan >= 0 ? "PROTOCOL.INI" : "invalid, using 0")
-                : "not set, using 0");
+    g_cfg_lan = keyword_lan(entry, &kind);
+    dprintf(0, "iwm: NDIS LANNUMBER %d (%s%s)\n", g_cfg_lan, kind,
+            g_cfg_lan >= 0 ? ", PROTOCOL.INI" :
+            g_cfg_lan == -2 ? ", invalid, using 0" : ", using 0");
+    if (g_cfg_lan < 0)
+        g_cfg_lan = -1;
     if (g_adapter && g_cfg_lan >= 0)
         g_adapter->lan_number = (uint8_t)g_cfg_lan;
     return 0;
