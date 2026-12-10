@@ -347,15 +347,17 @@ int iwm_genmac_oid_set(struct iwm_adapter *a, struct iwm_oid_request *r)
         r->bytes_done = sizeof(*ssid);
         return IWM_OK;
     case OID_802_11_BSSID_LIST_SCAN:
-        if (a->firmware.state != IWM_FW_RUNNING) return IWM_ESTATE;
         /* d127: radio off - what a switched-off radio finds: nothing.  The
          * request succeeds (XWLAN keeps polling) and the OS layer starts no
-         * firmware scan (run_xwlan_scan). */
+         * firmware scan (run_xwlan_scan).  d135: tested before the firmware
+         * state, which is LOADING while /RADIO off has the NIC powered
+         * down. */
         if (a->radio_off) {
             iwm_genmac_scan_reset(a);
             ++a->status_generation;
             return IWM_OK;
         }
+        if (a->firmware.state != IWM_FW_RUNNING) return IWM_ESTATE;
         /* While associated the OS layer answers from the cache (an off-
          * channel firmware scan would interrupt the data path), so the
          * cache and the ASSOCIATED state are kept. */

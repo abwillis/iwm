@@ -97,6 +97,22 @@ int main(void)
     assert(a.firmware.state == IWM_FW_RUNNING);
     assert(iwm_genmac_oid_set(&a, &oid) == IWM_OK);
 
+    /* d135: /RADIO off stops the firmware on purpose: RUNNING -> LOADING
+     * with the image, catalog and store kept, so it boots again with no
+     * new transfer; scan is gated meanwhile; only RUNNING may be stopped. */
+    assert(iwm_fw_mark_stopped(&a.firmware) == IWM_OK);
+    assert(a.firmware.state == IWM_FW_LOADING);
+    assert(a.firmware.catalog.runtime_count == 1 &&
+           a.firmware.catalog.init_count == 1);
+    assert(a.firmware.store == &store && memcmp(ms.buf, image, len) == 0);
+    assert(iwm_genmac_oid_set(&a, &oid) == IWM_ESTATE);
+    assert(iwm_fw_mark_stopped(&a.firmware) == IWM_ESTATE);
+    regs[0x24 >> 2] = 0x0000000dUL;      /* CLOCK_READY | INIT_DONE | ACCESS_REQ */
+    assert(iwm_apm_stop(&a) == IWM_OK && regs[0x24 >> 2] == 0x00000009UL);
+    assert(iwm_adapter_fw_alive(&a) == IWM_OK);
+    assert(a.firmware.state == IWM_FW_RUNNING);
+    assert(iwm_genmac_oid_set(&a, &oid) == IWM_OK);
+
     /* RUNNING image cannot be overwritten, aborted or have its store swapped. */
     io.category = IWM_IOCTL_CATEGORY;
     io.function = IWM_IOCTL_FW_BEGIN; io.data = &begin; io.data_length = sizeof(begin);

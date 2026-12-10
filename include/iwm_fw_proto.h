@@ -93,6 +93,10 @@ int iwm_fw_abort(struct iwm_fw_session *s, int error);
 int iwm_fw_start_load(struct iwm_fw_session *s);
 /* LOADING -> RUNNING when the runtime image reports ALIVE. */
 int iwm_fw_mark_running(struct iwm_fw_session *s);
+/* d135: RUNNING -> LOADING when the driver stops the firmware on purpose
+ * (/RADIO off).  Unlike iwm_fw_abort() the image and catalog are kept, so
+ * iwm_fw_loader_start() can boot it again without a new transfer. */
+int iwm_fw_mark_stopped(struct iwm_fw_session *s);
 void iwm_fw_get_status(const struct iwm_fw_session *s,
                        struct iwm_fw_status *status);
 

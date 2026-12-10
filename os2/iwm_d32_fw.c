@@ -4743,7 +4743,14 @@ static void start_runtime_firmware(void)
     const uint32_t *e = g_loader.last_lmac_err;
     unsigned i;
     int rc;
+    /* d135: a /RADIO on boot runs this again; iwm_rt_fw_init() clears the
+     * structure, so keep the paging DMA (same image, same size) instead of
+     * leaking it and allocating again. */
+    struct iwm_dma_block keep_css = g_rt.css;
+    struct iwm_dma_block keep_pages = g_rt.pages;
     iwm_rt_fw_init(&g_rt, &g_ad, &g_rxq, &g_tx, &g_init);
+    g_rt.css = keep_css;
+    g_rt.pages = keep_pages;
     iwm_rt_fw_set_mgmt_cb(&g_rt, as_mgmt_rx, 0);
     iwm_sta_init(&g_sta, &g_rt, &g_tx);
     caps_apply_sta();                                 /* d132 */
@@ -4983,7 +4990,10 @@ static void run_init_sequence(void)
     struct iwm_tx_debug txd;
     unsigned i;
     int rc;
+    /* d135: kept across a /RADIO on boot, as the paging DMA above. */
+    struct iwm_dma_block keep_pool = g_init.pool;
     iwm_init_fw_init(&g_init, &g_ad, &g_rxq, &g_tx);
+    g_init.pool = keep_pool;
     g_msi_off_seen = 0;
     g_msi_watch = 1;
     rc = iwm_init_fw_run(&g_init);
@@ -5123,6 +5133,87 @@ static int start_init_firmware(void)
                 (ULONG)g_rxq.alive.lmac_minor);
     if (rc == IWM_OK)
         run_init_sequence();
+    return rc;
+}
+
+/* d135: radio power (airplane mode).
+ *
+ * d127's /RADIO off only refused scans and associations; the firmware kept
+ * running and the RF stayed powered.  Now off follows Linux's rfkill path
+ * (mac80211 stops the driver: iwl_mvm_stop_device() ->
+ * iwl_trans_pcie_stop_device()): interrupts masked, TX scheduler and RX DMA
+ * stopped, bus master stopped, software reset, then iwl_pcie_apm_stop()
+ * clears INIT_DONE.  The firmware no longer exists on the NIC, so nothing
+ * is transmitted or received and the NIC sits in its uninitialised
+ * low-power state.  On follows iwl_mvm_up() for a non-unified image: the
+ * INIT image again (NVM, calibration, PHY DB), then the runtime image and
+ * the one scan that marks the session RUNNING - the same path as the boot,
+ * from the copy of the firmware file the driver keeps.  Both run in the
+ * IOCTL thread, which owns RX (g_task_time) like any firmware command.
+ * The device stays in PCI D0; D3hot is not used. */
+static int g_rf_down;           /* hardware stopped by /RADIO off */
+static ULONG g_rf_cycles;       /* completed off -> on boots */
+
+static void radio_power_off(void)
+{
+    int rc, src;
+    if (g_rf_down)
+        return;
+    if (g_ad.firmware.state != IWM_FW_RUNNING) {
+        dprintf(0, "iwm: radio off: firmware state %d, nothing to power down\n",
+                (int)g_ad.firmware.state);
+        return;
+    }
+    /* Nothing may be left to send to a firmware that is going away. */
+    g_deauth_pending = 0;
+    g_sa_query_pending = 0;
+    /* The session first: the ISR drain, crash probe and every periodic
+     * path test RUNNING before they touch the NIC. */
+    src = iwm_fw_mark_stopped(&g_ad.firmware);
+    if (src != IWM_OK) {
+        dprintf(0, "iwm: radio off: session rc %d, hardware left running\n",
+                src);
+        return;
+    }
+    rc = iwm_init_fw_stop(&g_init);      /* ints, TX, RX, master, SW reset */
+    (void)iwm_apm_stop(&g_ad);
+    g_rf_down = 1;
+    dprintf(0, "iwm: radio off: firmware stopped rc %d, nic low power gp %08lx reset %08lx\n",
+            rc, (ULONG)d_rd(0, 0x024UL), (ULONG)d_rd(0, 0x020UL));
+    iwm_d32_int_dump("rfoff");
+}
+
+static int radio_power_on(void)
+{
+    int rc;
+    if (!g_rf_down)
+        return IWM_OK;
+    g_rf_down = 0;
+    if (g_ad.firmware.state != IWM_FW_LOADING) {
+        dprintf(0, "iwm: radio on: firmware state %d, cannot boot\n",
+                (int)g_ad.firmware.state);
+        return IWM_ESTATE;
+    }
+    (void)iwm_d32_msi_rearm("rfon");
+    rc = start_init_firmware();
+    g_health_seen = g_rt.cmd_timeouts;   /* new counters, not new timeouts */
+    if (rc == IWM_OK && g_ad.firmware.state != IWM_FW_RUNNING)
+        rc = IWM_EIO;
+    if (rc == IWM_OK)
+        ++g_rf_cycles;
+    dprintf(0, "iwm: radio on: boot rc %d state %d fw %d cycles %lu\n", rc,
+            (int)g_ad.state, (int)g_ad.firmware.state, g_rf_cycles);
+    if (rc != IWM_OK && g_ad.firmware.state == IWM_FW_LOADING) {
+        /* The image is still held (a runtime-stage failure does not abort
+         * the session): power the NIC down again, so the switch stays off
+         * in fact, and let the next /RADIO on retry the boot.  A load
+         * failure (session FAILED) has dropped the image: IWMFWLD must
+         * transfer it again. */
+        (void)iwm_init_fw_stop(&g_init);
+        (void)iwm_apm_stop(&g_ad);
+        g_rf_down = 1;
+        dprintf(0, "iwm: radio on failed: nic powered down again\n");
+    }
     return rc;
 }
 
@@ -5711,6 +5802,19 @@ static void ioctl_body(REQPACKET *prp)
         dprintf(0, "iwm: assoc request %u from oid %08lx\n",
                 (unsigned)g_ad.assoc_request, (ULONG)req.parameters[0]);
         run_associate();
+    }
+    /* d135: the radio's power follows the switch, after the disassociation
+     * above.  A failed boot leaves the switch off, so GET OID_IWM_RADIO (and
+     * SSIDCONNECT's read-back) reports that the radio did not come on. */
+    if (cat == GENMAC_CATEGORY && rc == IWM_OK &&
+        req.function == GENMAC_WRAPPER_OID_SET &&
+        req.parameters[0] == OID_IWM_RADIO) {
+        if (g_ad.radio_off)
+            radio_power_off();
+        else if (g_rf_down && radio_power_on() != IWM_OK) {
+            g_ad.radio_off = 1;
+            ++g_ad.status_generation;
+        }
     }
     if (cat == GENMAC_CATEGORY && rc == IWM_OK && g_ad.key_req.pending)
         run_key_request(&req.parameters[3]);

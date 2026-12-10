@@ -221,6 +221,13 @@ int main(void)
         a.state = IWM_ADAPTER_DOWN;
         assert(set_oid_value(&a, OID_IWM_RADIO, IWM_RADIO_OFF, NULL) == IWM_OK &&
                a.state == IWM_ADAPTER_DOWN && a.assoc_request == 0);
+        /* d135: while /RADIO off has the NIC powered down the session is
+         * LOADING; a scan request still succeeds with an empty list. */
+        a.firmware.state = IWM_FW_LOADING;
+        assert(iwm_genmac_scan_add(&a, &rr) == IWM_OK && rc_cache.count == 1);
+        assert(set_oid(&a, OID_802_11_BSSID_LIST_SCAN) == IWM_OK &&
+               rc_cache.count == 0);
+        a.firmware.state = 0;
         assert(set_oid_value(&a, OID_IWM_RADIO, IWM_RADIO_ON, NULL) == IWM_OK);
         iwm_genmac_bind_scan_cache(&a, &cache);   /* as bound above */
         a.ssid_length = 0;

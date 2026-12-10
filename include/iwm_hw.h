@@ -106,7 +106,8 @@ struct iwm_adapter {
      * the OS layer: 0 none, 1 associate, 2 disassociate. */
     uint8_t assoc_request;
     /* d127: OID_IWM_RADIO (iwm_iwpa_oid.h); 1 while the radio is switched
-     * off: no association and no firmware scan is started. */
+     * off: no association and no firmware scan is started.  d135: the OS
+     * layer also stops the firmware and powers the NIC down. */
     uint8_t radio_off;
     /* d132: transmit and receive chains the firmware and the NVM both allow
      * (iwm_caps.h), set by the OS layer after the INIT image has read the NVM.
@@ -157,6 +158,9 @@ int iwm_adapter_probe(struct iwm_adapter *adapter, uint16_t vendor,
                       uint16_t device, uint32_t bar0, uint8_t irq);
 int iwm_prepare_card_hw(struct iwm_adapter *adapter);
 int iwm_stop_device(struct iwm_adapter *adapter);
+/* d135: Linux iwl_pcie_apm_stop() tail: clear INIT_DONE after the caller
+ * stopped bus mastering and reset the NIC (D0A -> D0U, low power). */
+int iwm_apm_stop(struct iwm_adapter *adapter);
 int iwm_grab_nic_access(struct iwm_adapter *adapter);
 void iwm_release_nic_access(struct iwm_adapter *adapter);
 int iwm_plan_rings(const struct iwm_adapter *adapter,

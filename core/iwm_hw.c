@@ -373,6 +373,19 @@ int iwm_stop_device(struct iwm_adapter *a)
     return IWM_OK;
 }
 
+/* d135: /RADIO off.  Linux iwl_pcie_apm_stop() for 8000 and later (the
+ * 9000 parts have no lp_xtal workaround): after the bus master is stopped
+ * and the NIC software-reset, clearing INIT_DONE moves the adapter from D0A
+ * (powered-up active) to D0U (uninitialised): MAC clocks off, low power.
+ * iwm_prepare_card_hw() sets INIT_DONE again on the next firmware load. */
+int iwm_apm_stop(struct iwm_adapter *a)
+{
+    if (!a || !a->ops || !a->ops->mmio_read32 || !a->ops->mmio_write32)
+        return IWM_EINVAL;
+    wr(a, CSR_GP_CNTRL, rd(a, CSR_GP_CNTRL) & ~CSR_GP_INIT_DONE);
+    return IWM_OK;
+}
+
 int iwm_adapter_fw_alive(struct iwm_adapter *a)
 {
     int rc;

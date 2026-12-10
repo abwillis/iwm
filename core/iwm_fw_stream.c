@@ -140,6 +140,17 @@ int iwm_fw_mark_running(struct iwm_fw_session *s)
     return IWM_OK;
 }
 
+int iwm_fw_mark_stopped(struct iwm_fw_session *s)
+{
+    if (!s || s->state != IWM_FW_RUNNING)
+        return IWM_ESTATE;
+    if (!s->store || s->catalog.runtime_count == 0)
+        return IWM_ENOTSUP;
+    s->state = IWM_FW_LOADING;
+    s->last_error = IWM_OK;
+    return IWM_OK;
+}
+
 void iwm_fw_get_status(const struct iwm_fw_session *s,
                        struct iwm_fw_status *status)
 {

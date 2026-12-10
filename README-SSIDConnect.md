@@ -232,9 +232,16 @@ so nothing is transmitted:
 - `SSIDCONNECT` without `/RADIO on` refuses `/SCAN` and connect with
   "the radio is disabled; add /RADIO on" (exit code 3). `/DISC` still works.
 
-The firmware stays loaded and the receiver is not powered down; this is a
-transmit/association switch, not an RF power-off. The radio is on whenever the
-driver loads.
+With IWM driver d135 or later `/RADIO off` is an RF power-off (airplane
+mode, as Linux rfkill): after the disassociation the driver stops the
+firmware, stops DMA, resets the NIC and leaves it in its uninitialised
+low-power state, so nothing is transmitted or received. `/RADIO on` boots the
+firmware again from the copy the driver kept at load (no IWMFWLD run is
+needed) and returns when it is running, which takes a few seconds; if that
+boot fails the driver reports the radio still off and SSIDCONNECT says the
+driver did not confirm the radio on. Drivers d127 to d134 only refuse scans
+and associations: their firmware keeps running and the receiver stays
+powered. The radio is on whenever the driver loads.
 
 `/RADIO on` sets the OID to 1. Alone it only enables the radio; followed by a
 connect (any connect form) or `/SCAN`, the radio is enabled first and the
