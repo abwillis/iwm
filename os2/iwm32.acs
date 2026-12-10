@@ -1,5 +1,5 @@
 ;Numbers 1-9 are reserved for common code and must be the same for all drivers
-;Numbers 10-up are for this driver.
+;Numbers 10-up are for this driver. File Version:    1.0.134
 IWM
 IWM0001I: IWM32 NDIS device driver %1
 IWM0002I: IWM32 Error: Can't connect to Protocol Manager

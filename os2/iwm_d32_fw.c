@@ -4572,6 +4572,39 @@ static void assoc_fail_report(void)
 #ifndef IWM_ASSOC_PAUSE_MS
 #define IWM_ASSOC_PAUSE_MS 300UL
 #endif
+/* d135: an AP that requires management frame protection and still holds an
+ * association for this MAC (the previous OS/2 session ended without a
+ * protected deauthentication; our pre-deauthentication is unprotected and
+ * such an AP must ignore it) refuses a new authentication with status 30
+ * "rejected temporarily" while its SA Query to the old association runs.
+ * refuse.log: SAE commit refused with status 30 after 1 ms, no Timeout
+ * Interval element; the same connect a few seconds later succeeded.  The
+ * association-response form of status 30 is waited out inside iwm_assoc.c
+ * (d115 comeback); the authentication form fails the attempt, and is retried
+ * here after IWM_ASSOC_BUSY_PAUSE_MS, longer than an SA Query (802.11 default
+ * dot11AssociationSAQueryMaximumTimeout 1000 TU).  Separate from the timeout
+ * retries above.  Build with -dIWM_ASSOC_BUSY_RETRIES=0 to leave it out. */
+#ifndef IWM_ASSOC_BUSY_RETRIES
+#define IWM_ASSOC_BUSY_RETRIES 3U
+#endif
+#ifndef IWM_ASSOC_BUSY_PAUSE_MS
+#define IWM_ASSOC_BUSY_PAUSE_MS 2000UL
+#endif
+
+/* Nonzero when the failed attempt was an authentication refused with status
+ * 30: SAE (the AP's status in g_sae) or open/PSK (in g_as.status). */
+static int assoc_busy_refusal(void)
+{
+    if (g_as.fail == IWM_AF_SAE && g_as.sae &&
+        g_sae.last_err == IWM_SAE_E_STATUS &&
+        g_sae.status == IWM_80211_STATUS_TEMPORARY)
+        return 1;
+    if (g_as.fail == IWM_AF_AUTH_REFUSED &&
+        g_as.status == IWM_80211_STATUS_TEMPORARY)
+        return 1;
+    return 0;
+}
+
 /* Management sequence numbers restart at 0 with every attempt; Linux's keep
  * counting for the life of the interface.  Kept here across attempts. */
 static uint16_t g_as_seq_keep;
@@ -4580,8 +4613,8 @@ static uint16_t g_as_seq_keep;
 static void run_associate(void)
 {
     static char name[33];   /* static: see W112 note */
-    ULONG us;
-    unsigned k, attempt;
+    ULONG us, pause_ms;
+    unsigned k, attempt, timeouts = 0, busy = 0;
     int rc;
     if (g_ad.assoc_request == 2) {
         g_ad.assoc_request = 0;
@@ -4687,15 +4720,34 @@ static void run_associate(void)
         }
         cmdx_epoch_end();
         assoc_fail_report();
-        if (attempt + 1U > IWM_ASSOC_RETRIES ||
-            (g_as.fail != IWM_AF_AUTH_TIMEOUT && g_as.fail != IWM_AF_ASSOC_TIMEOUT))
+        if (assoc_busy_refusal()) {
+            /* d135: AP busy with the old association (status 30) */
+            if (busy >= IWM_ASSOC_BUSY_RETRIES) {
+                dprintf(0, "iwm: assoc refused temporarily (status 30) %u times, giving up\n",
+                        busy + 1U);
+                return;
+            }
+            ++busy;
+            pause_ms = IWM_ASSOC_BUSY_PAUSE_MS;
+            dprintf(0, "iwm: assoc refused temporarily (status 30, %s): AP still holds an old association, retry %u of %u in %lu ms\n",
+                    g_as.fail == IWM_AF_SAE ? "sae" : "auth", busy,
+                    (unsigned)IWM_ASSOC_BUSY_RETRIES, pause_ms);
+        } else if (g_as.fail == IWM_AF_AUTH_TIMEOUT ||
+                   g_as.fail == IWM_AF_ASSOC_TIMEOUT) {
+            if (timeouts >= IWM_ASSOC_RETRIES)
+                return;
+            ++timeouts;
+            pause_ms = IWM_ASSOC_PAUSE_MS;
+        } else {
             return;
-        for (us = 0; us < IWM_ASSOC_PAUSE_MS * 1000UL; us += 100UL) {
+        }
+        for (us = 0; us < pause_ms * 1000UL; us += 100UL) {
             (void)iwm_rx_drain(&g_rxq);
             d_delay(0, 100U);
         }
-        dprintf(0, "iwm: assoc retry %u of %u after fail %u\n", attempt + 1U,
-                (unsigned)IWM_ASSOC_RETRIES, (unsigned)g_as.fail);
+        dprintf(0, "iwm: assoc retry %u (timeouts %u of %u, busy %u of %u) after fail %u\n",
+                attempt + 1U, timeouts, (unsigned)IWM_ASSOC_RETRIES, busy,
+                (unsigned)IWM_ASSOC_BUSY_RETRIES, (unsigned)g_as.fail);
     }
 }
 
