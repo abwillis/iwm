@@ -1,5 +1,8 @@
 @echo off
 rem Open Watcom 2.0 ring-3 firmware-loader build.
+rem Quick build only: no version numbers are passed and no BLDLEVEL is
+rem written, so both programs report build 0.  For versioned programs use
+rem   wmake -f makefile.wat ring3
 if "%WATCOM%" == "" goto nowatcom
 if not exist build mkdir build
 wcl386 -q -bt=os2 -i=include -fe=build\iwmfwld.exe tools\iwmfwld.c core\iwm_crc32.c

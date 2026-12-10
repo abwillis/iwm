@@ -387,8 +387,15 @@ ssidconnect.exe /RADIO on [connect options]
 /BSSID xx:xx:xx:xx:xx:xx
                         Associate only to this BSSID (open networks only)
 /QUIET                  Print errors only
+/V | /VERSION           Show the program and driver-tree version
 /? | /H | /HELP         Show help
 ```
+
+The version is major.minor.build: major.minor is the SSIDCONNECT version
+(this file and CHANGES-SSIDConnect.md), build is the IWM driver build it was
+built with.  `wmake -f makefile.wat ring3` also writes it into the BLDLEVEL
+description (`bldlevel SSIDCONNECT.EXE`); `build-ring3.cmd` and the host
+simulator report build 0 and write no BLDLEVEL.
 
 A leading `-` can replace `/` for every option shown above. Long option values
 such as `dhclient`, `dhcpstrt`, and `none` are unchanged.

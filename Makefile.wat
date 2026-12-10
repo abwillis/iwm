@@ -62,6 +62,19 @@ IWM_BLD_VENDOR = Andy Willis
 IWM_BLD_DESC = IWM32 Intel Wireless-AC 9560 OS/2 NDIS MAC driver
 BLDLEVEL_CMD = tools\bldlevel.cmd
 
+# Ring-3 programs.  IWMFWLD.EXE is part of the driver package and carries the
+# driver version (IWM_VERSION).  SSIDCONNECT.EXE keeps its own major.minor
+# (CHANGES-SSIDConnect.md); the build field is the driver build, so
+# "bldlevel build\SSIDCONNECT.EXE" shows for example 0.17.133.  The
+# major.minor here must match SSIDCON_SRC_MAJOR/MINOR in tools\ssidconnect.c;
+# the compiler stops with an error when they differ.
+SSIDCON_VER_MAJOR = 0
+SSIDCON_VER_MINOR = 17
+SSIDCON_VERSION = $(SSIDCON_VER_MAJOR).$(SSIDCON_VER_MINOR).$(IWM_VER_BUILD)
+SSIDCON_VER_DEFS = -dSSIDCON_VER_MAJOR=$(SSIDCON_VER_MAJOR) -dSSIDCON_VER_MINOR=$(SSIDCON_VER_MINOR)
+IWMFWLD_BLD_DESC = IWMFWLD firmware loader for IWM32
+SSIDCON_BLD_DESC = SSIDCONNECT GenMAC wireless connect utility
+
 # Extra compiler defines, e.g. wmake -f makefile.wat driver IWM_DEFS=-dIWM_INIT_SPLIT_GLOBAL=1
 !ifndef IWM_DEFS
 IWM_DEFS =
@@ -80,6 +93,8 @@ SSIDCON = $(B)\SSIDCONNECT.EXE
 MSGSRC = os2\iwm32.acs
 MSGFILE = $(B)\IWM32.MSG
 LNKFILE = $(O)\IWM32.lnk
+LOADER_LNK = $(O)\IWMFWLD.lnk
+SSIDCON_LNK = $(O)\SSIDCON.lnk
 
 INC_R0 = -i=include -i=os2 -i=$(DRV32_H) -i=$(MINIDDK_H) -i=$(OS2TK_H) &
          -i=$(ACPITK_H) -i=$(DDK_H) -i=$(WATCOM_H)
@@ -91,11 +106,11 @@ CF_R0 = -q -bt=os2 -zq -wx -6s -zp4 -d__OS2__ -d1 -6 -obilmr -s &
         -zp=1 -zl -ei -zff -zgf -dIWM_RING0 -fi=Dev32lib.h $(INC_R0) &
         $(IWM_VER_DEFS) $(IWM_DEFS)
 CF_R3 = -q -bt=os2 -zq -wx -6s -zp4 -d__OS2__ -bm -obilmr -we -ei &
-        -zm -ox $(INC_R3)
+        -zm -ox $(INC_R3) $(IWM_VER_DEFS)
 # ssidconnect and its copy of iwm_crypto.c: the same options build-ring3.cmd
 # gives wcl386 (wcc386 defaults; no -wx/-we, which the ring-3 build of these
 # two files has not been run with).
-CF_SC = -q -bt=os2 -zq -d__OS2__ $(INC_R3)
+CF_SC = -q -bt=os2 -zq -d__OS2__ $(INC_R3) $(IWM_VER_DEFS) $(SSIDCON_VER_DEFS)
 
 R0_OBJS = $(O)\r0_strat.obj $(O)\r0_m1.obj $(O)\r0_rm.obj $(O)\r0_bar.obj $(O)\r0_fw.obj $(O)\r0_ioctl.obj &
           $(O)\r0_d32_ndis.obj $(O)\r0_ndis.obj $(O)\r0_devices.obj $(O)\r0_crc32.obj $(O)\r0_fw_stream.obj $(O)\r0_fw_image.obj &
@@ -206,22 +221,40 @@ $(O)\r0_sae.obj: core\iwm_sae.c include\iwm_sae.h include\iwm_ecc.h include\iwm_
 $(O)\r0_caps.obj: core\iwm_caps.c include\iwm_caps.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ core\iwm_caps.c
 
-$(O)\r3_iwmfwld.obj: tools\iwmfwld.c .AUTODEPEND
+$(O)\r3_iwmfwld.obj: tools\iwmfwld.c include\iwm_version.h makefile.wat .AUTODEPEND
     $(CC) $(CF_R3) -fo=$@ tools\iwmfwld.c
 $(O)\r3_crc32.obj: core\iwm_crc32.c .AUTODEPEND
     $(CC) $(CF_R3) -fo=$@ core\iwm_crc32.c
-$(O)\r3_ssidconnect.obj: tools\ssidconnect.c include\iwm_iwpa_oid.h .AUTODEPEND
+$(O)\r3_ssidconnect.obj: tools\ssidconnect.c include\iwm_iwpa_oid.h include\iwm_version.h makefile.wat .AUTODEPEND
     $(CC) $(CF_SC) -fo=$@ tools\ssidconnect.c
 $(O)\r3_crypto.obj: core\iwm_crypto.c include\iwm_crypto.h .AUTODEPEND
     $(CC) $(CF_SC) -fo=$@ core\iwm_crypto.c
 
-$(LOADER): $(R3_OBJS)
-    $(LINK) name $@ system os2v2 option quiet file { $(R3_OBJS) } &
-        libpath $(OS2TK_LIB)
+# The two programs are linked from response files so that tools\bldlevel.cmd
+# can add the BLDLEVEL description, as for IWM32.OS2.
+$(LOADER): $(R3_OBJS) $(LOADER_LNK)
+    $(LINK) @$(LOADER_LNK)
 
-$(SSIDCON): $(SC_OBJS)
-    $(LINK) name $@ system os2v2 option quiet file { $(SC_OBJS) } &
-        libpath $(OS2TK_LIB)
+$(SSIDCON): $(SC_OBJS) $(SSIDCON_LNK)
+    $(LINK) @$(SSIDCON_LNK)
+
+$(LOADER_LNK): makefile.wat $(BLDLEVEL_CMD) $(R3_OBJS)
+    @%create $@
+    @%append $@ name $(LOADER)
+    @%append $@ system os2v2
+    @%append $@ option quiet
+    $(BLDLEVEL_CMD) $@,$(IWM_BLD_VENDOR),$(IWM_VERSION),$(IWMFWLD_BLD_DESC)
+    @for %f in ($(R3_OBJS)) do @%append $@ file %f
+    @%append $@ libpath $(OS2TK_LIB)
+
+$(SSIDCON_LNK): makefile.wat $(BLDLEVEL_CMD) $(SC_OBJS)
+    @%create $@
+    @%append $@ name $(SSIDCON)
+    @%append $@ system os2v2
+    @%append $@ option quiet
+    $(BLDLEVEL_CMD) $@,$(IWM_BLD_VENDOR),$(SSIDCON_VERSION),$(SSIDCON_BLD_DESC)
+    @for %f in ($(SC_OBJS)) do @%append $@ file %f
+    @%append $@ libpath $(OS2TK_LIB)
 
 $(DRIVER): $(R0_OBJS) $(LNKFILE)
     $(LINK) @$(LNKFILE)
@@ -248,6 +281,7 @@ $(LNKFILE): makefile.wat $(BLDLEVEL_CMD) $(R0_OBJS)
 
 paths: .SYMBOLIC
     @echo VERSION = $(IWM_VERSION)
+    @echo SSIDCON = $(SSIDCON_VERSION)
     @echo WATCOM  = $(WATCOM)
     @echo OS2TK   = $(OS2TK)
     @echo MINIDDK = $(MINIDDK)
@@ -260,6 +294,8 @@ paths: .SYMBOLIC
 clean: .SYMBOLIC
     @if exist $(O)\*.obj del $(O)\*.obj
     @if exist $(LNKFILE) del $(LNKFILE)
+    @if exist $(LOADER_LNK) del $(LOADER_LNK)
+    @if exist $(SSIDCON_LNK) del $(SSIDCON_LNK)
     @if exist $(B)\IWM32.map del $(B)\IWM32.map
     @if exist $(DRIVER) del $(DRIVER)
     @if exist $(LOADER) del $(LOADER)

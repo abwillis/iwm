@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <time.h>
 #include "iwm_fw_proto.h"
+#include "iwm_version.h"
 
 #if defined(__OS2__)
 #define INCL_DOSFILEMGR
@@ -100,7 +101,7 @@ static void log_open(int argc, char **argv)
                 strerror(errno));
         return;
     }
-    fprintf(g_log, "---- %.24s:", ctime(&t));
+    fprintf(g_log, "---- %.24s: IWMFWLD %s:", ctime(&t), IWM_VERSION);
     for (i = 0; i < argc; ++i)
         fprintf(g_log, " %s", argv[i]);
     fputc('\n', g_log);
@@ -338,6 +339,31 @@ static int auto_load(const char *device, const char *dir)
     return 9;
 }
 
+/* "/V", "/VERSION" (or with '-'), any case. */
+static int is_version_option(const char *a)
+{
+    static const char ver[] = "VERSION";
+    unsigned i;
+
+    if (!a || (a[0] != '/' && a[0] != '-'))
+        return 0;
+    for (i = 0; a[i + 1]; ++i) {
+        char c = a[i + 1];
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 'a' + 'A');
+        if (i >= sizeof(ver) - 1 || c != ver[i])
+            return 0;
+    }
+    return i == 1 || i == sizeof(ver) - 1;
+}
+
+static void print_version(void)
+{
+    out("IWMFWLD %s (firmware IOCTL protocol %lu.%lu)\n", IWM_VERSION,
+        (unsigned long)(IWM_FW_PROTOCOL_VERSION >> 16),
+        (unsigned long)(IWM_FW_PROTOCOL_VERSION & 0xFFFFUL));
+}
+
 int main(int argc, char **argv)
 {
     static char dir[260];
@@ -345,9 +371,15 @@ int main(int argc, char **argv)
 
     find_exe_dir(argc > 0 ? argv[0] : 0);
     log_open(argc, argv);
+    if (argc == 2 && is_version_option(argv[1])) {
+        print_version();
+        return log_close(0);
+    }
     if (argc < 2 || argc > 3) {
-        err("usage: iwmfwld firmware.ucode [device]\n"
-            "       iwmfwld /AUTO[:dir] [device]\n");
+        err("IWMFWLD %s\n"
+            "usage: iwmfwld firmware.ucode [device]\n"
+            "       iwmfwld /AUTO[:dir] [device]\n"
+            "       iwmfwld /V | /VERSION\n", IWM_VERSION);
         return log_close(1);
     }
     if (argc == 3) device = argv[2];

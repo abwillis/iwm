@@ -1,5 +1,10 @@
 # Changes
 
+## 0.17
+
+- `/V` or `/VERSION` prints the version and exits 0, as `/HELP` does. The version is now major.minor.build, where build is the IWM driver build (`IWM_VER_BUILD`) the program was built with, for example `0.17.133`; the help header shows the same string.
+- `wmake -f makefile.wat ring3` writes a BLDLEVEL description into `SSIDCONNECT.EXE` (`bldlevel SSIDCONNECT.EXE`). The major.minor is set in `tools/ssidconnect.c` and repeated in `makefile.wat`; a mismatch stops the build.
+
 ## 0.16
 
 - `/RADIO off` and `/RADIO on`: the radio switch of the IWM driver (d127 or later, private OID `0xFFFFFF23`). Off ends the association, waits for confirmed link-down and, with `/INT lanN /SD`, cleans up the interface without restarting DHCP; while off the driver starts no scan and no association. On runs alone or in front of a connect or `/SCAN`.

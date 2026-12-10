@@ -39,6 +39,7 @@ typedef unsigned long APIRET;
 #endif
 
 #include "iwm_iwpa_oid.h"
+#include "iwm_version.h"
 
 /* 0.12: from core/iwm_crypto.c, linked into this program.  iwm_crypto.h is
  * not included: iwm_types.h and <stdint.h> would both define the
@@ -50,7 +51,23 @@ void iwm_pbkdf2_sha1(const unsigned char *pass, unsigned pass_len,
 void iwm_crypto_wipe(void *p, unsigned n);
 
 #define PROGRAM_NAME "ssidconnect"
-#define PROGRAM_VERSION "0.16"
+/* 0.17: program version major.minor, set here.  makefile.wat passes the same
+ * numbers (SSIDCON_VER_MAJOR/MINOR) for the BLDLEVEL description and the
+ * build is stopped if they differ.  The third field is the driver build
+ * (IWM_VER_BUILD from makefile.wat; 0 from build-ring3.cmd or the host
+ * simulator), so PROGRAM_VERSION is for example "0.17.133". */
+#define SSIDCON_SRC_MAJOR 0
+#define SSIDCON_SRC_MINOR 17
+#if defined(SSIDCON_VER_MAJOR) || defined(SSIDCON_VER_MINOR)
+#if !defined(SSIDCON_VER_MAJOR) || !defined(SSIDCON_VER_MINOR)
+#error makefile.wat must pass both SSIDCON_VER_MAJOR and SSIDCON_VER_MINOR
+#elif SSIDCON_VER_MAJOR != SSIDCON_SRC_MAJOR || SSIDCON_VER_MINOR != SSIDCON_SRC_MINOR
+#error SSIDCON_VER_MAJOR/MINOR in makefile.wat differ from tools/ssidconnect.c
+#endif
+#endif
+#define PROGRAM_VERSION IWM_VER_STR(SSIDCON_SRC_MAJOR) "." \
+                        IWM_VER_STR(SSIDCON_SRC_MINOR) "." \
+                        IWM_VER_STR(IWM_VER_BUILD)
 #define DEFAULT_DEVICE "\\DEV\\WRND32$"
 #define DEFAULT_TIMEOUT_SECONDS 30UL
 #define DEFAULT_POLL_MS 250UL
@@ -263,8 +280,15 @@ static void usage(FILE *stream)
         "                           or dhcpmon -r/-t; both if none is recorded)\n"
         "  /NOSCAN                 Use the driver's existing scan cache\n"
         "  /QUIET                  Print errors only\n"
+        "  /V | /VERSION           Show the program and driver-tree version\n"
         "  /? | /H | /HELP         Show this help\n",
         PROGRAM_VERSION);
+}
+
+static void print_version(FILE *stream)
+{
+    fprintf(stream, "SSIDCONNECT %s (IWM driver tree %s)\n",
+            PROGRAM_VERSION, IWM_VERSION);
 }
 
 static int parse_unsigned(const char *text, unsigned long minimum,
@@ -417,6 +441,11 @@ static int parse_options(int argc, char **argv, struct options *opt)
         if (option_equal(argv[i], "-?") || option_equal(argv[i], "-H") ||
             option_equal(argv[i], "-HELP") || ascii_equal(argv[i], "--HELP")) {
             usage(stdout);
+            return 1;
+        } else if (option_equal(argv[i], "-V") ||
+                   option_equal(argv[i], "-VERSION") ||
+                   ascii_equal(argv[i], "--VERSION")) {
+            print_version(stdout);
             return 1;
         } else if (option_equal(argv[i], "-SSID")) {
             if (!require_value(argc, argv, &i, &value) ||

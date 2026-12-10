@@ -7,7 +7,9 @@
  * them to the compiler and writes the same version into the BLDLEVEL
  * description of IWM32.OS2 (tools\bldlevel.cmd).  A ring-0 build without
  * them is an error, so the log and BLDLEVEL cannot disagree; host builds
- * (unit tests) get 0.0.0. */
+ * (unit tests) get 0.0.0.  The ring-3 programs (IWMFWLD.EXE, SSIDCONNECT.EXE)
+ * use the same numbers when built by makefile.wat, which also writes their
+ * BLDLEVEL; build-ring3.cmd passes none, so its programs report 0.0.0. */
 #if defined(IWM_RING0) && \
     (!defined(IWM_VER_MAJOR) || !defined(IWM_VER_MINOR) || !defined(IWM_VER_BUILD))
 #error IWM_VER_MAJOR, IWM_VER_MINOR and IWM_VER_BUILD come from makefile.wat
