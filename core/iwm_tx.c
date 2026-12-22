@@ -508,7 +508,7 @@ int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
                          uint16_t *seq)
 {
     struct iwm_tx_fq *q = iwm_tx_fq_get(tx, queue);
-    uint16_t idx, next, slot, sequence, pad, bc;
+    uint16_t idx, next, slot, sequence, pad, bc, mic;
     uint32_t total, tb0, first_pa, off;
     uint8_t *buf, *tc, *tfd, *bct;
     if (!q || !tx->allocated || !tx->scheduler_started || !q->bufs.vaddr)
@@ -571,8 +571,11 @@ int iwm_tx_send_frame_mh(struct iwm_tx_transport *tx, unsigned queue,
     tfd[3] = 2;
     /* Linux iwl_pcie_txq_update_byte_cnt_tbl(), bc_table_dword: frame length
      * plus CRC and delimiter, in dwords, station in bits 15:12; entries below
-     * 64 are mirrored at 256 + index. */
-    bc = (uint16_t)((((uint32_t)length + 8U + 3U) / 4U) |
+     * 64 are mirrored at 256 + index.  d142: plus the trailer the hardware
+     * appends, as Linux does from sec_ctl (TX_CMD_SEC_MSK 0x07): the 8-byte
+     * CCMP MIC for CCM (pcie/gen1_2/tx.c: len += IEEE80211_CCMP_MIC_LEN). */
+    mic = (txcmd[IWM_TX_TXCMD_STA_OFF + 1U] & 0x07U) == 0x02U ? 8U : 0U;
+    bc = (uint16_t)((((uint32_t)length + 8U + mic + 3U) / 4U) |
                     ((uint32_t)(txcmd[IWM_TX_TXCMD_STA_OFF] & 0xfU) << 12));
     bct = (uint8_t *)tx->scd_bc_table.vaddr +
           (uint32_t)queue * IWM_TX_BC_ENTRIES * IWM_TX_BC_ENTRY_SIZE;
@@ -690,4 +693,41 @@ void iwm_tx_debug_snapshot(struct iwm_tx_transport *tx,
                                              SCD_QUEUE_STATUS(IWM_TX_CMD_QUEUE));
     debug->hbus_wrptr = rd(tx, HBUS_TARG_WRPTR);
     iwm_release_nic_access(tx->adapter);
+}
+
+/* d137: rate_n_flags bits as in iwm_sta.h (not included here). */
+void iwm_rate_hist_add(struct iwm_rate_hist *h, uint32_t r, uint32_t att,
+                       uint32_t ok)
+{
+    unsigned m, mcs, nss;
+    if (!h)
+        return;
+    if (!r) {
+        h->norate += ok;
+        return;
+    }
+    m = (r & 0x04000000UL) ? IWM_RH_VHT :
+        (r & 0x00000100UL) ? IWM_RH_HT : IWM_RH_LEGACY;
+    h->att[m] += att;
+    h->ok[m] += ok;
+    h->last = r;
+    if (m == IWM_RH_LEGACY || !ok)
+        return;
+    if (m == IWM_RH_VHT) {
+        mcs = (unsigned)(r & 0x0fU);
+        nss = (unsigned)((r >> 4) & 3U);
+    } else {
+        mcs = (unsigned)(r & 0x07U);
+        nss = (unsigned)((r >> 3) & 3U);
+    }
+    h->bw[(r >> 11) & 3U] += ok;
+    h->nss[nss ? 1U : 0U] += ok;
+    if (mcs < 10U)
+        h->mcs[mcs] += ok;
+    if (r & 0x00002000UL)
+        h->sgi += ok;
+    if (r & 0x08000000UL)
+        h->ldpc += ok;
+    if (r & 0x00020000UL)
+        h->stbc += ok;
 }

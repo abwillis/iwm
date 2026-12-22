@@ -249,6 +249,13 @@ struct iwm_sta {
     uint16_t lq_succ[16];
     int8_t lq_sr[16];
     uint16_t lq_age[16];
+    /* d138: current age limit for entries above the head (0 = not set:
+     * IWM_LQ_STALE_UP); probe = the head moved up onto an entry with no
+     * current ratio and has not been decided there yet (entry + 1). */
+    uint16_t lq_up_stale;
+    uint8_t lq_probe;
+    uint32_t lq_probe_ok;
+    uint32_t lq_probe_fail;
     uint32_t lq_agg_rate;     /* initial rate of the last A-MPDU TX response */
     uint32_t lq_decisions;
     uint32_t lq_hold;         /* decisions that kept the rate */
@@ -275,6 +282,10 @@ struct iwm_sta {
     uint32_t ba_reclaim_hist[8];
     uint32_t ba_all_lost;     /* d99: BAs with txed > 0 and nothing acked */
     uint32_t ba_partial;      /* d99: BAs with 0 < acked < txed */
+    /* d137: data-queue MPDUs by rate: A-MPDUs from the BA notification
+     * (txed / acked at the rate of the aggregate's TX response), single
+     * frames from their TX response (one attempt at the reported rate). */
+    struct iwm_rate_hist tx_rates;
     uint32_t lq_updates;
     uint32_t lq_down;
     uint32_t lq_up;
@@ -411,6 +422,19 @@ uint32_t iwm_sta_rate_from_ies(const uint8_t *ies, unsigned n);
 #ifndef IWM_LQ_STALE
 #define IWM_LQ_STALE           256U
 #endif
+/* d138: decisions after which the ratio of an entry ABOVE the table head
+ * (a faster rate, which the firmware never tries while the head is below
+ * it) is forgotten, so the faster rate is probed again.  check.log: one
+ * window at 66 % moved the head from NSS2 MCS 9 to MCS 8; IWM_LQ_STALE (256
+ * decisions, about 33000 MPDUs) had not run out when the session ended, so
+ * MCS 9 was never tried again (down 1 up 0 hold 1936, sr[0] still 66).  A
+ * probe that is answered by a step straight back down doubles the limit
+ * (up to IWM_LQ_STALE); a probe that holds restores it.  Entries below the
+ * head keep IWM_LQ_STALE: the firmware falls back through them per frame
+ * and refreshes them.  IWM_LQ_STALE_UP = IWM_LQ_STALE: d137 behaviour. */
+#ifndef IWM_LQ_STALE_UP
+#define IWM_LQ_STALE_UP        32U
+#endif
 /* d100: VHT two-stream entries at the top of the table (Linux: mimo_delim
  * 6, MCS 9 9 8 8 7 7 in its 160 MHz LQ_CMD).  Only MCS faster than the
  * one-stream top rate are used, so the table falls monotonically.  d99 had
@@ -490,6 +514,12 @@ int iwm_sta_rx_ba_start(struct iwm_sta *sta, uint8_t tid, uint16_t ssn,
                         uint16_t window);
 int iwm_sta_rx_ba_result(struct iwm_sta *sta, uint8_t *tid,
                          uint32_t *status);
+/* d140: end the firmware half of an RX agreement: ADD_STA MODIFY,
+ * modify_mask REMOVE_BA_TID (0x10), remove_immediate_ba_tid = tid (Linux
+ * iwl_mvm_sta_rx_agg(start = false)).  Sent without waiting; its response
+ * matches no pending sequence and is ignored.  Does not touch a pending
+ * iwm_sta_rx_ba_start(). */
+int iwm_sta_rx_ba_remove(struct iwm_sta *sta, uint8_t tid);
 /* Enable transmit aggregation for a negotiated TID.  The data queue is already
  * configured as an aggregation queue; this ADD_STA modify clears that TID in
  * tid_disable_tx and republishes the queue mask, matching the Linux capture. */

@@ -21,11 +21,12 @@ Fallback isolation builds:
 
 - `IWM_DEFS=-dIWM_DATA_AGG=0` disables transmit aggregation.
 - `IWM_DEFS=-dIWM_CHANNEL_WIDTH_MAX=20` forces 20 MHz.
-- `IWM_DEFS=-dIWM_CHANNEL_WIDTH_MAX=160` (d96) allows 160 MHz when the AP's VHT operation element announces it; the default stays 80.
+- `IWM_DEFS=-dIWM_CHANNEL_WIDTH_MAX=80` never goes above 80 MHz. The default is 160: 160 MHz is used when the AP's VHT operation element announces it and the card's NVM allows it.
 - `IWM_DEFS=-dIWM_LQ_MIMO_MAX=2` (d100) restores the d99 rate table (two-stream VHT MCS 9 and 8 only); the default is 5.
 - `IWM_DEFS=-dIWM_LQ_ADAPT=0` keeps the table at its first entry (no host rate adaptation).
 - `IWM_DEFS="-dIWM_LQ_HT_MAX=13 -dIWM_HT_SGI=0"` (d135) restores the d134 HT table top (MCS 13, long GI); the default is MCS 15, capped by the AP's MCS set, with short GI when the AP announces it.
 - `IWM_DEFS=-dIWM_ASSOC_5GHZ_FLOOR=0` (d135) restores d84-d134 BSS selection (5 GHz +10 dB score only); the default takes any 5 GHz BSS at or above -70 dBm over 2.4 GHz.
+- `IWM_DEFS=-dIWM_MCC_COUNTRY=0x5553` (d145) sends one more MCC_UPDATE after the start-up scan, country "US" (first character in the high byte), source `IWM_MCC_SOURCE` (default 5, as Linux sent it). Off by default: the firmware stays in the world domain "00". The `mcc` log lines show what the firmware answered to each update: `mcc N sent 5553 src 5 ... resp len 220 status S mcc 5553 ... flags n 4 F36 F40 F44 F48` (hex country; F36 to F48 are the raw flag words of channels 36, 40, 44 and 48).
 
 ## 2. 5 GHz VHT80, transmit BA, and aggregation
 
@@ -33,7 +34,8 @@ Connect to `Link_to_Nowhere` with its 5 GHz BSSID and run a large upload and dow
 
 Pass criteria:
 
-- PHY context: `width 2 ctrlpos 1` on channel 149.
+- `link use`: `chan 149 band5 1 width 2 ctrlpos 1` (an AP announcing 160 MHz: `width 3`). `link ap` shows the AP's VHT widths, short-GI and A-MPDU exponent bits that limit the choice.
+- `rates tx` and `rates rx` (with `lq live` and at disconnect): data MPDUs by modulation (acked/sent for TX), width, streams, short GI, LDPC and MCS. With the default `IWM_LQ_LEGACY_HEAD=1`, the TX `legacy` count is the part of the upload sent unaggregated at OFDM rates.
 - Associated ADD_STA: `fat 3`.
 - Data queue: `aggregate 1`.
 - Transmit ADDBA: request TID 0, AP response status 0/window 64, firmware status bit 0 set, `active 1`.
@@ -81,4 +83,7 @@ Pass criteria:
 
 ## 6. Diagnostic-volume check
 
-The default `IWM_DIAG=0` build must omit `cmdx`, `dqtxraw`, `rxafter`, `rxip`, and per-frame `txdump` output. Association, key, BA, rate-update, error, and disconnect summary lines remain. Build with `-dIWM_DIAG=1` only when raw investigation is needed.
+The default `IWM_DIAG=0` build must omit `cmdx`, `dqtxraw`, `rxafter`, `rxip`, and per-frame `txdump` output. Association, key, BA, rate-update, `link`, `rates`, `lq probe`, `addba why`/`addba sessions`/`addba rec`, `ndis rxhold`, error, and disconnect summary lines remain. Build with `-dIWM_DIAG=1` only when raw investigation is needed.
+
+
+

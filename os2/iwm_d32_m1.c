@@ -109,6 +109,11 @@ ULONG iwm_d32_tsc(void)
     return iwm_tsc();
 }
 
+ULONG iwm_d32_tsc_ms(void)
+{
+    return g_tsc_ms;
+}
+
 void iwm_d32_rx_periodic_arm(void)
 {
     KernAcquireSpinLock(&g_lock);

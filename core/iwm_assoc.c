@@ -87,6 +87,25 @@ uint16_t iwm_assoc_build_addba_response(struct iwm_assoc *as,
     return 33;
 }
 
+uint16_t iwm_assoc_build_delba(struct iwm_assoc *as, uint8_t tid,
+                               int initiator, uint16_t reason, uint8_t *out,
+                               uint16_t cap)
+{
+    uint8_t *b;
+    if (!as || !as->adapter || !out || as->state != IWM_AS_UP || cap < 30U ||
+        tid >= 16U)
+        return 0;
+    memset(out, 0, 30U);
+    b = put_hdr_to(as, out, IWM_FC0_ACTION);
+    b[0] = IWM_80211_CAT_BLOCK_ACK;
+    b[1] = IWM_80211_BA_DELBA;
+    /* DELBA parameter set: bit 11 initiator, bits 12-15 TID */
+    put_le16(b + 2, (uint16_t)((initiator ? 0x0800U : 0U) |
+                               ((uint16_t)tid << 12)));
+    put_le16(b + 4, reason);
+    return 30U;
+}
+
 uint16_t iwm_assoc_build_addba_request(struct iwm_assoc *as, uint8_t tid,
                                        uint8_t dialog, uint16_t ssn,
                                        uint16_t window, int amsdu,
@@ -291,6 +310,47 @@ static const uint8_t g_vht_ie[IWM_ASSOC_VHT_BLOCK] = {
     0xfa, 0xff, 0x00, 0x20
 };
 
+#if IWM_ASSOC_LINUX_REQ
+/* The elements below are copied from Linux's own association request on this
+ * AP (capture out-assoc, Dec 20 2026): data after the element id and length is
+ * exactly what Linux sent. */
+#if IWM_ASSOC_LINUX_REQ & 1
+static const uint8_t g_lx_power[4] = {
+    0x21, 0x02, 0x00, 0x16
+};
+static const uint8_t g_lx_channels[76] = {
+    0x24, 0x4a, 0x24, 0x01, 0x28, 0x01, 0x2c, 0x01, 0x30, 0x01, 0x34, 0x01,
+    0x38, 0x01, 0x3c, 0x01, 0x40, 0x01, 0x44, 0x01, 0x48, 0x01, 0x4c, 0x01,
+    0x50, 0x01, 0x54, 0x01, 0x58, 0x01, 0x5c, 0x01, 0x60, 0x01, 0x64, 0x01,
+    0x68, 0x01, 0x6c, 0x01, 0x70, 0x01, 0x74, 0x01, 0x78, 0x01, 0x7c, 0x01,
+    0x80, 0x01, 0x84, 0x01, 0x88, 0x01, 0x8c, 0x01, 0x90, 0x01, 0x95, 0x01,
+    0x99, 0x01, 0x9d, 0x01, 0xa1, 0x01, 0xa5, 0x01, 0xa9, 0x01, 0xad, 0x01,
+    0xb1, 0x01, 0xb5, 0x01
+};
+static const uint8_t g_lx_rm[7] = {
+    0x46, 0x05, 0x71, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t g_lx_opclasses[24] = {
+    0x3b, 0x16, 0x81, 0x51, 0x53, 0x54, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x00, 0x82, 0x80
+};
+#endif
+#if IWM_ASSOC_LINUX_REQ & 4
+static const uint8_t g_lx_extcap[12] = {
+    0x7f, 0x0a, 0x04, 0x00, 0xca, 0x02, 0x01, 0x40, 0x40, 0xc0, 0x01, 0x21
+};
+#endif
+#if IWM_ASSOC_LINUX_REQ & 8
+static const uint8_t g_lx_wfa[8] = {
+    0xdd, 0x06, 0x50, 0x6f, 0x9a, 0x23, 0x01, 0x04
+};
+#endif
+
+/* Room for n more bytes in as->frame (the builder does not check elsewhere). */
+#define LX_ROOM(as, p, n) \
+    ((unsigned)((p) - (as)->frame) + (unsigned)(n) <= IWM_ASSOC_FRAME_MAX)
+#endif /* IWM_ASSOC_LINUX_REQ */
+
 const uint8_t *iwm_assoc_fixed_ht(void)
 {
     return g_ht20_ie;
@@ -347,6 +407,14 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
                            IWM_80211_CAP_SHORT_SLOT));
     if (as->sec_len)
         cap |= IWM_80211_CAP_PRIVACY;       /* a secured association */
+#if IWM_ASSOC_LINUX_REQ & 1
+    /* Spectrum Management and Radio Measurement, when the AP has them (as
+     * mac80211 does) */
+    if (as->bss.network_type == IWM_NETWORK_TYPE_OFDM5 &&
+        as->bss.ie_length >= IWM_80211_FIXED_LEN)
+        cap |= (uint16_t)(iwm_get_le16(as->bss.ies + 10) &
+                          (0x0100U | 0x1000U));
+#endif
     as->req_cap = cap;
     put_le16(b, cap);
     put_le16(b + 2, IWM_ASSOC_LISTEN_INTERVAL);
@@ -377,6 +445,15 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
         for (i = 0; i < rest; ++i)
             *p++ = rates[first + i];
     }
+#if IWM_ASSOC_LINUX_REQ & 1
+    if ((cap & 0x0100U) && LX_ROOM(as, p, sizeof(g_lx_power) +
+                                          sizeof(g_lx_channels))) {
+        memcpy(p, g_lx_power, sizeof(g_lx_power));
+        p += sizeof(g_lx_power);
+        memcpy(p, g_lx_channels, sizeof(g_lx_channels));
+        p += sizeof(g_lx_channels);
+    }
+#endif
     if (as->sec_len && as->sec[0] == 48U) {      /* RSN follows the rates */
         memcpy(p, as->sec, as->sec_len);
         p += as->sec_len;
@@ -387,6 +464,21 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
     if (as->ht && caps_allow_ht(as) &&
         (as->bss.ht ||
          (bss_find_ie(&as->bss, 45, &hl) != NULL && hl >= 26U))) {
+#if IWM_ASSOC_LINUX_REQ & 4
+        if (LX_ROOM(as, p, 28U + sizeof(g_lx_extcap) + 1U)) {
+            memcpy(p, g_ht20_ie, 28);             /* HT element only */
+            caps_overlay_ht(as, p);
+            p += 28;
+            memcpy(p, g_lx_extcap, sizeof(g_lx_extcap));
+            if (as->beacon_prot) {                /* bit 84, as below */
+                p[1] = (uint8_t)(sizeof(g_lx_extcap) - 2U + 1U);
+                p[sizeof(g_lx_extcap)] = 0x10;
+                p += sizeof(g_lx_extcap) + 1U;
+            } else {
+                p += sizeof(g_lx_extcap);
+            }
+        } else
+#endif
 #if IWM_ASSOC_HT_LINUX
         if (as->beacon_prot) {
             memcpy(p, g_ht20_ie, 28);             /* HT element only */
@@ -413,8 +505,27 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
         memcpy(p, g_vht_ie, sizeof(g_vht_ie));
         if (caps_known(as))
             (void)iwm_caps_build_vht(as->caps, p);
+#if IWM_ASSOC_LINUX_REQ & 2
+        /* capability word at p[2..5], little endian: no beamforming, bits
+         * 11-20 (SU/MU beamformer and beamformee, STS, sounding dimensions) */
+        p[3] &= (uint8_t)~0xf8U;                  /* bits 11-15 */
+        p[4] &= (uint8_t)~0x1fU;                  /* bits 16-20 */
+#endif
         p += sizeof(g_vht_ie);
     }
+#if IWM_ASSOC_LINUX_REQ & 1
+    if (as->bss.network_type == IWM_NETWORK_TYPE_OFDM5) {
+        if ((cap & 0x1000U) && LX_ROOM(as, p, sizeof(g_lx_rm))) {
+            memcpy(p, g_lx_rm, sizeof(g_lx_rm));
+            p += sizeof(g_lx_rm);
+        }
+        if ((cap & (0x0100U | 0x1000U)) &&
+            LX_ROOM(as, p, sizeof(g_lx_opclasses))) {
+            memcpy(p, g_lx_opclasses, sizeof(g_lx_opclasses));
+            p += sizeof(g_lx_opclasses);
+        }
+    }
+#endif
     if (as->sec_len && as->sec[0] == 221U) {     /* WPA vendor element */
         memcpy(p, as->sec, as->sec_len);
         p += as->sec_len;
@@ -428,6 +539,13 @@ uint16_t iwm_assoc_build_assoc_req(struct iwm_assoc *as)
         *p++ = 1;                                    /* version */
         *p++ = 0;                                    /* QoS info: no U-APSD */
     }
+#if IWM_ASSOC_LINUX_REQ & 8
+    if (as->bss.network_type == IWM_NETWORK_TYPE_OFDM5 &&
+        LX_ROOM(as, p, sizeof(g_lx_wfa))) {
+        memcpy(p, g_lx_wfa, sizeof(g_lx_wfa));
+        p += sizeof(g_lx_wfa);
+    }
+#endif
     as->frame_len = (uint16_t)(p - as->frame);
     return as->frame_len;
 }

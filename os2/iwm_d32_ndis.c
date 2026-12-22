@@ -44,8 +44,8 @@ static ULONG g_nd_xmit_err;
  * send failure: kept out of g_nd_xmit_err and MssSFHW.  check.log: "err
  * 5812455" was exactly "swq ... full 5812455". */
 static ULONG g_nd_xmit_bp;
-/* d101: MultiMac-compatible backpressure telemetry.  e1000e/r8169/nveth
- * return OUT_OF_RESOURCE when their TX resource is unavailable, so measure
+/* d101: backpressure telemetry.  return OUT_OF_RESOURCE 
+ * when their TX resource is unavailable, so measure
  * d100's pressure before changing that contract. */
 static ULONG g_nd_xmit_busy;
 static ULONG g_nd_xmit_nomem;
@@ -65,6 +65,10 @@ static ULONG g_nd_busy_max_run;
 static UCHAR g_nd_busy_prev;
 static ULONG g_nd_busy_next_ok;
 static ULONG g_nd_next_ok_hist[9];       /* pre-send occupancy of next OK */
+/* d138: the same pre-send occupancy in the range the A-MPDUs live in
+ * (check.log: 251205 of 260k sends in the 0-31 bucket, about 7 MPDUs per
+ * aggregate): 0, 1, 2-3, 4-7, 8-15, 16-31, 32+. */
+static ULONG g_nd_occ_fine[7];
 static int g_nd_xmit_rc;
 static USHORT g_nd_xmit_type;
 static USHORT g_nd_xmit_len;
@@ -90,8 +94,22 @@ static USHORT g_nd_fail_first_len;
 static UCHAR g_nd_fail_first_cls = 0xffU;
 static USHORT g_nd_ind_lastrc;
 static USHORT g_nd_ind_type;
+/* d138: check.log "fail 499" were all OUT_OF_RESOURCE (6) from the
+ * protocol, IP class, 0.4 % of indications.  Whether they come in runs and
+ * how close they follow the previous indication separates a protocol buffer
+ * pool drained by back-to-back indications from isolated refusals.  Runs of
+ * consecutive refusals: 1, 2, 3-4, 5-8, 9+.  TSC cycles since the previous
+ * indication (convert with "isr time ... cycles/ms"): < 2^14, < 2^17,
+ * < 2^20, larger; for refused and for accepted frames. */
+static ULONG g_nd_fail_run;
+static ULONG g_nd_fail_run_hist[5];
+static ULONG g_nd_fail_run_max;
+static ULONG g_nd_fail_gap[4];
+static ULONG g_nd_ok_gap[4];
+static ULONG g_nd_ind_tsc;
+static UCHAR g_nd_ind_tsc_valid;
 static char g_message_file[] = "IWM32.MSG";
-/* %1 of lantran.log message 1 (multimac passes its BLDLEVEL string). */
+/* %1 of lantran.log message 1  */
 static char g_log_banner[] = "IWM32 d127 " __DATE__ " " __TIME__;
 static int g_cfg_lan = -1;      /* PROTOCOL.INI LANNUMBER; -1 = not set */
 
@@ -232,7 +250,7 @@ static void set_mac_tables(void)
 
 /* Return a flat address for an NDIS data block.  The MiniDDK NDIS 2.0.1
  * declaration defines type 0 as physical and type 1 as GDT virtual.  Some
- * later IBM/MultiMac code uses 2 for a virtual block, so both 1 and 2 are
+ * later IBM code uses 2 for a virtual block, so both 1 and 2 are
  * accepted here. */
 static void *data_pointer(UCHAR type, UCHAR FAR16DATA *pointer, USHORT len)
 {
@@ -264,7 +282,7 @@ static int append_bytes(UCHAR *frame, USHORT *used, const void *src, USHORT len)
  * 49.96 MB/s): all 151520 refused sends were IWM_EBUSY with queue 10 at
  * its 127-frame limit, in runs of mostly 17-64 calls, while the block-ack
  * notifications freed 17-63 frames at a time.  NDIS backpressure
- * (OUT_OF_RESOURCE) is the MultiMac pattern (e1000e, r8169, nveth), and so
+ * (OUT_OF_RESOURCE) , and so
  * is copying the TxBufDesc data before SUCCESS: a frame the hardware window
  * cannot take is copied here and accepted; nothing the protocol owns is
  * kept.  Frames leave in order: a new frame goes to the hardware only while
@@ -279,6 +297,29 @@ static int append_bytes(UCHAR *frame, USHORT *used, const void *src, USHORT len)
 #define IWM_NDIS_SWQ   128U
 #endif
 #define IWM_SWQ_STRIDE ((IWM_NDIS_FRAME_MAX + 2U + 3U) & ~3U)
+#ifndef IWM_NDIS_RXHOLD
+#define IWM_NDIS_RXHOLD     32U
+#endif
+#ifndef IWM_NDIS_RXHOLD_MS
+#define IWM_NDIS_RXHOLD_MS  200UL
+#endif
+#define IWM_RXH_TRIES_NOTSC 64U   /* retry limit if the TSC rate is unknown */
+#define IWM_RXH_STRIDE ((IWM_NDIS_FRAME_MAX + 6U + 3U) & ~3U)
+static UCHAR *g_rxh_mem;
+static unsigned g_rxh_cap;
+static unsigned g_rxh_head;
+static unsigned g_rxh_n;
+static unsigned g_rxh_tries;          /* re-offers of the head frame */
+static unsigned g_rxh_high;
+static ULONG g_rxh_held;              /* refused frames kept */
+static ULONG g_rxh_ok;                /* accepted (or declined) when re-offered */
+static ULONG g_rxh_refused;           /* re-offers refused again */
+static ULONG g_rxh_expired;           /* dropped after IWM_NDIS_RXHOLD_MS */
+static ULONG g_rxh_full;              /* dropped: queue full */
+static ULONG g_rxh_other;             /* re-offer failed another way: dropped */
+static ULONG g_rxh_behind;            /* new frames queued behind held ones */
+static ULONG g_rxh_wait_max;          /* longest hold until accepted, cycles */
+/* (d140 receive hold queue: see indicate_receive()) */
 static UCHAR *g_swq_mem;
 static unsigned g_swq_cap;
 static unsigned g_swq_head;
@@ -354,12 +395,20 @@ static int register_mac(void *context, struct iwm_adapter *adapter)
         dprintf(0, "iwm: ndis swq %u slots %s\n", (unsigned)IWM_NDIS_SWQ,
                 g_swq_mem ? "allocated" : "alloc failed, disabled");
     }
+    if (IWM_NDIS_RXHOLD && !g_rxh_mem) {  /* d140 */
+        ULONG phys;
+        g_rxh_mem = (UCHAR *)D32AllocMem((ULONG)IWM_NDIS_RXHOLD *
+                                         IWM_RXH_STRIDE, &phys, 0);
+        g_rxh_cap = g_rxh_mem ? IWM_NDIS_RXHOLD : 0U;
+        dprintf(0, "iwm: ndis rxhold %u slots %lu ms %s\n",
+                (unsigned)IWM_NDIS_RXHOLD, (ULONG)IWM_NDIS_RXHOLD_MS,
+                g_rxh_mem ? "allocated" : "alloc failed, disabled");
+    }
 
     rc = NdisInit(g_message_file); /* also opens LANTRAN.LOG, even on rc != 0 */
-    /* Same lantran.log sequence as multimac common32/driver.c:
-     * 1 = driver/build banner (%1), 2 = Protocol Manager error,
+    /* 1 = driver/build banner (%1), 2 = Protocol Manager error,
      * 4 = no supported hardware, 5 = invalid PROTOCOL.INI parameter.
-     * Requires IWM32.MSG next to IWM32.OS2 with the multimac numbering. */
+     * Requires IWM32.MSG next to IWM32.OS2 */
     NdisLogMsg(1, 1, 1, g_log_banner);
     if (rc < 0) {
         dprintf(0, "iwm: NDIS PROTMAN initialization failed %d\n", rc);
@@ -422,7 +471,7 @@ static UCHAR ndrx_classify(struct iwm_ndrx *r, const UCHAR *f, USHORT len)
     return NDRX_IPOTHER;
 }
 
-static int indicate_receive(void *context, const void *frame, uint16_t length)
+static int indicate_one(const void *frame, uint16_t length)
 {
     UCHAR indicate;
     ULONG rc;
@@ -430,7 +479,6 @@ static int indicate_receive(void *context, const void *frame, uint16_t length)
     UCHAR *zp;
     USHORT zi;
 
-    (void)context;
     if (!g_registered || !frame || length < ETH_HLEN ||
         length > IWM_NDIS_FRAME_MAX)
         return IWM_EINVAL;
@@ -499,6 +547,30 @@ static int indicate_receive(void *context, const void *frame, uint16_t length)
         g_ndrx[g_ndrx_n++] = rec;
 
     g_nd_ind_lastrc = (USHORT)rc;
+    {   /* d138 */
+        ULONG now = iwm_d32_tsc(), gap = now - g_nd_ind_tsc;
+        unsigned gb = gap < 0x4000UL ? 0U : gap < 0x20000UL ? 1U :
+                      gap < 0x100000UL ? 2U : 3U;
+        int refused = rc != SUCCESS && rc != FRAME_NOT_RECOGNIZED &&
+                      rc != FRAME_REJECTED;
+        if (!g_nd_ind_tsc_valid)
+            gb = 3U;
+        if (refused) {
+            ++g_nd_fail_gap[gb];
+            if (++g_nd_fail_run > g_nd_fail_run_max)
+                g_nd_fail_run_max = g_nd_fail_run;
+        } else {
+            ++g_nd_ok_gap[gb];
+            if (g_nd_fail_run)
+                ++g_nd_fail_run_hist[g_nd_fail_run <= 1UL ? 0U :
+                                     g_nd_fail_run <= 2UL ? 1U :
+                                     g_nd_fail_run <= 4UL ? 2U :
+                                     g_nd_fail_run <= 8UL ? 3U : 4U];
+            g_nd_fail_run = 0;
+        }
+        g_nd_ind_tsc = now;
+        g_nd_ind_tsc_valid = 1;
+    }
     if (rc == SUCCESS)
         ++g_nd_ind_ok;
     else if (rc == FRAME_NOT_RECOGNIZED || rc == FRAME_REJECTED)
@@ -528,6 +600,116 @@ static int indicate_receive(void *context, const void *frame, uint16_t length)
     return IWM_EIO;
 }
 
+/* d140: receive hold queue.  check1.log (iperf3 -R, -P 4): the protocol
+ * refused 908 of 152503 indications with OUT_OF_RESOURCE (6), 6 runs of 9
+ * or more (longest 292), 542 of them more than 240 us after the previous
+ * indication: its receive buffers stayed exhausted, and every refused
+ * frame was a lost TCP segment the sender had to time out on (the 0-byte
+ * intervals).  A refused frame is now copied here and offered again,
+ * oldest first, before any newer frame (order is kept), at the next
+ * indication and from each interrupt-time RX drain; isr_drain_n() arms the
+ * ~8 ms periodic interrupt while frames wait.  A frame still refused after
+ * IWM_NDIS_RXHOLD_MS is dropped, as before.  A full queue drops the new
+ * frame.  IWM_NDIS_RXHOLD: slots, 0 = d139 behaviour.  Storage is one
+ * D32AllocMem() block (not DGROUP): 2-byte length, 4-byte TSC of the first
+ * refusal, frame. */
+static int rxhold_put(const void *frame, uint16_t length, ULONG t)
+{
+    UCHAR *slot;
+    if (!g_rxh_cap || length > IWM_NDIS_FRAME_MAX)
+        return 0;
+    if (g_rxh_n >= g_rxh_cap) {
+        ++g_rxh_full;
+        return 0;
+    }
+    slot = g_rxh_mem + (ULONG)((g_rxh_head + g_rxh_n) % g_rxh_cap) *
+                       IWM_RXH_STRIDE;
+    slot[0] = (UCHAR)length;
+    slot[1] = (UCHAR)(length >> 8);
+    slot[2] = (UCHAR)t;
+    slot[3] = (UCHAR)(t >> 8);
+    slot[4] = (UCHAR)(t >> 16);
+    slot[5] = (UCHAR)(t >> 24);
+    copy_bytes(slot + 6, frame, length);
+    if (++g_rxh_n > g_rxh_high)
+        g_rxh_high = g_rxh_n;
+    return 1;
+}
+
+static void rxhold_pop(void)
+{
+    g_rxh_head = (g_rxh_head + 1U) % g_rxh_cap;
+    --g_rxh_n;
+    g_rxh_tries = 0;
+}
+
+static void rxhold_flush(void)
+{
+    ULONG per_ms = iwm_d32_tsc_ms();
+    while (g_rxh_n) {
+        UCHAR *slot = g_rxh_mem + (ULONG)g_rxh_head * IWM_RXH_STRIDE;
+        USHORT len = (USHORT)(slot[0] | (slot[1] << 8));
+        ULONG t = (ULONG)slot[2] | ((ULONG)slot[3] << 8) |
+                  ((ULONG)slot[4] << 16) | ((ULONG)slot[5] << 24);
+        ULONG age;
+        int rc = indicate_one(slot + 6, len);
+        if (rc == IWM_EBUSY)
+            return;                       /* an indication is in progress */
+        age = iwm_d32_tsc() - t;
+        if (rc == IWM_EIO && g_nd_ind_lastrc == OUT_OF_RESOURCE) {
+            ++g_rxh_refused;
+            ++g_rxh_tries;
+            if (per_ms ? age < per_ms * IWM_NDIS_RXHOLD_MS :
+                         g_rxh_tries < IWM_RXH_TRIES_NOTSC)
+                return;                   /* keep it; try again later */
+            ++g_rxh_expired;
+        } else if (rc == IWM_OK) {
+            ++g_rxh_ok;
+            if (age > g_rxh_wait_max)
+                g_rxh_wait_max = age;
+        } else {
+            ++g_rxh_other;
+        }
+        rxhold_pop();
+    }
+}
+
+static int indicate_receive(void *context, const void *frame, uint16_t length)
+{
+    int rc;
+
+    (void)context;
+    if (!g_rxh_cap)
+        return indicate_one(frame, length);
+    if (!g_registered || !frame || length < ETH_HLEN ||
+        length > IWM_NDIS_FRAME_MAX)
+        return IWM_EINVAL;
+    if (g_rxh_n) {
+        rxhold_flush();
+        if (g_rxh_n) {                    /* keep order: behind them */
+            if (rxhold_put(frame, length, iwm_d32_tsc()))
+                ++g_rxh_behind;
+            return IWM_OK;
+        }
+    }
+    rc = indicate_one(frame, length);
+    if (rc == IWM_EIO && g_nd_ind_lastrc == OUT_OF_RESOURCE &&
+        rxhold_put(frame, length, iwm_d32_tsc()))
+        ++g_rxh_held;
+    return rc;
+}
+
+int iwm_d32_ndis_rx_held(void)
+{
+    return g_rxh_n != 0;
+}
+
+void iwm_d32_ndis_rx_service(void)
+{
+    if (g_rxh_n)
+        rxhold_flush();
+}
+
 void iwm_d32_ndis_log_rx(const char *why)
 {
     unsigned i;
@@ -547,6 +729,20 @@ void iwm_d32_ndis_log_rx(const char *why)
             g_nd_fail_first_cls < NDRX_CLASSES ?
                 g_ndrx_cls_name[g_nd_fail_first_cls] : "-",
             (unsigned)g_nd_fail_first_len);
+    if (g_nd_ind_rc)                     /* d138 */
+        dprintf(0,
+            "iwm: ndis rx %s fail runs 1 %lu 2 %lu 3-4 %lu 5-8 %lu 9+ %lu open %lu max %lu | gap fail %lu %lu %lu %lu ok %lu %lu %lu %lu\n",
+            why, g_nd_fail_run_hist[0], g_nd_fail_run_hist[1],
+            g_nd_fail_run_hist[2], g_nd_fail_run_hist[3],
+            g_nd_fail_run_hist[4], g_nd_fail_run, g_nd_fail_run_max,
+            g_nd_fail_gap[0], g_nd_fail_gap[1], g_nd_fail_gap[2],
+            g_nd_fail_gap[3], g_nd_ok_gap[0], g_nd_ok_gap[1],
+            g_nd_ok_gap[2], g_nd_ok_gap[3]);
+    dprintf(0,
+        "iwm: ndis rxhold %s cap %u held %lu behind %lu ok %lu refused %lu expired %lu full %lu other %lu high %u cur %u | wait max %lu cycles\n",
+        why, g_rxh_cap, g_rxh_held, g_rxh_behind, g_rxh_ok, g_rxh_refused,
+        g_rxh_expired, g_rxh_full, g_rxh_other, g_rxh_high, g_rxh_n,
+        g_rxh_wait_max);                                   /* d140 */
     dprintf(0,
         "iwm: ndrx %s mode %d xfer calls %lu bytes %lu bad %lu outside %lu\n",
         why, (int)IWM_NDIS_RX_MODE, g_ndrx_xfer_calls, g_ndrx_xfer_bytes,
@@ -900,10 +1096,8 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
      * very context re-entered: a firmware-command wait that drains RX
      * inside data_tx() indicated a frame, and the protocol transmitted from
      * its receive upcall.  Taking the lock again would spin forever.  Refuse
-     * with NDIS back-pressure, as MultiMac does for a re-entered transmit
-     * (r8169: "DriverStartXmit: Reentered!" -> OUT_OF_RESOURCE).  On SMP the
-     * same test also turns a wait for another processor's transmit into a
-     * retry, which TCP/IP handles. */
+     * with NDIS back-pressure,  On SMP thesame test also turns a wait for 
+     * another processor's transmit into a retry, which TCP/IP handles. */
     if (g_tx_owned) {
         ++g_tx_reent;
         return OUT_OF_RESOURCE;
@@ -958,6 +1152,8 @@ int __syscall NdisDriverStartXmit(struct TxBufDesc *descriptor,
                       pre < 126U ? 6U : pre < 127U ? 7U : 8U;
         unsigned post;
         ++g_nd_try_hist[tb];
+        ++g_nd_occ_fine[pre == 0U ? 0U : pre == 1U ? 1U : pre < 4U ? 2U :
+                        pre < 8U ? 3U : pre < 16U ? 4U : pre < 32U ? 5U : 6U];
         if ((ULONG)pre > g_nd_fq_highwater)
             g_nd_fq_highwater = pre;
         rc = iwm_d32_data_tx(g_tx_frame, used);
@@ -1137,6 +1333,11 @@ void iwm_d32_ndis_log(const char *why)
         g_nd_busy_hist[0], g_nd_busy_hist[1], g_nd_busy_hist[2],
         g_nd_busy_hist[3], g_nd_busy_hist[4], g_nd_busy_hist[5],
         g_nd_busy_hist[6], g_nd_busy_hist[7], g_nd_busy_hist[8]);
+    dprintf(0,
+        "iwm: ndis txocc-fine %s 0 %lu 1 %lu 2-3 %lu 4-7 %lu 8-15 %lu 16-31 %lu 32+ %lu\n",
+        why, g_nd_occ_fine[0], g_nd_occ_fine[1], g_nd_occ_fine[2],
+        g_nd_occ_fine[3], g_nd_occ_fine[4], g_nd_occ_fine[5],
+        g_nd_occ_fine[6]);                                 /* d138 */
     dprintf(0,
         "iwm: ndis txruns 1 %lu 2 %lu 3-4 %lu 5-8 %lu 9-16 %lu 17-32 %lu 33-64 %lu 65+ %lu | next-occ %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
         g_nd_busy_run_hist[0], g_nd_busy_run_hist[1],

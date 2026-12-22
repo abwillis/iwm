@@ -323,6 +323,26 @@ int main(void)
     iwm_tx_free(&tx);
     assert(!tx.allocated && !tx.keep_warm.vaddr && !tx.cmd_tfds.vaddr);
 
+    /* d137: rate histogram.  HT MIMO2 MCS 12 (0x4800c10c, LDPC, 20 MHz):
+     * MCS 4, two streams; legacy OFDM counts only by modulation; a failed
+     * frame only as an attempt; rate 0 as norate. */
+    {
+        static struct iwm_rate_hist h;
+        memset(&h, 0, sizeof(h));
+        iwm_rate_hist_add(&h, 0x4800c10cUL, 3U, 2U);
+        iwm_rate_hist_add(&h, 0x0000800dUL, 1U, 1U);
+        iwm_rate_hist_add(&h, 0x04021012UL, 1U, 0U);
+        iwm_rate_hist_add(&h, 0UL, 1U, 1U);
+        iwm_rate_hist_add(NULL, 0x0000800dUL, 1U, 1U);
+        assert(h.att[IWM_RH_HT] == 3U && h.ok[IWM_RH_HT] == 2U &&
+               h.att[IWM_RH_LEGACY] == 1U && h.ok[IWM_RH_LEGACY] == 1U &&
+               h.att[IWM_RH_VHT] == 1U && h.ok[IWM_RH_VHT] == 0U &&
+               h.norate == 1U);
+        assert(h.mcs[4] == 2U && h.nss[1] == 2U && h.nss[0] == 0U &&
+               h.bw[0] == 2U && h.bw[2] == 0U && h.ldpc == 2U &&
+               h.stbc == 0U && h.sgi == 0U && h.last == 0x04021012UL);
+    }
+
     puts("tx transport tests passed");
     return 0;
 }

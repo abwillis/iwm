@@ -51,7 +51,27 @@
 #define IWM_RT_SEQ_AUX_PTR            0x02U  /* HBUS_TARG_WRPTR = aux queue first */
 #define IWM_RT_SEQ_SCAN               0x04U  /* then wait for scan complete */
 #define IWM_RT_PRE_CMDS               3U
+/* d145: experiment, 0 = off (the replay below, unchanged).  Linux 7.3.8 ends
+ * its start-up with a fourth MCC_UPDATE (0xc8) after the first scan: country
+ * "US", source 5 (MCC_SOURCE_WIFI), the regulatory domain cfg80211 holds;
+ * this driver sends only the "ZZ" query and the "00" default, so the
+ * firmware stays in the world domain "00" in every log.  Non-zero sends that
+ * update as the last command of the post sequence, after the scan.  The value
+ * is the country as Linux's mcc: first character in the high byte, so
+ * 0x5553 = "US" (build: IWM_DEFS=-dIWM_MCC_COUNTRY=0x5553).  The source is
+ * IWM_MCC_SOURCE (5 = MCC_SOURCE_WIFI, as Linux sent it). */
+#ifndef IWM_MCC_COUNTRY
+#define IWM_MCC_COUNTRY               0
+#endif
+#ifndef IWM_MCC_SOURCE
+#define IWM_MCC_SOURCE                5
+#endif
+#define IWM_RT_SCAN_IDX               20U   /* the scan (SCAN flag) entry */
+#if IWM_MCC_COUNTRY
+#define IWM_RT_POST_CMDS              22U
+#else
 #define IWM_RT_POST_CMDS              21U
+#endif
 
 struct iwm_rt_seq_cmd {
     uint16_t id;
@@ -79,6 +99,29 @@ struct iwm_rt_cmd_rec {
     uint16_t resp_len;
     uint32_t resp0;            /* first two response payload dwords */
     uint32_t resp1;
+};
+
+/* d145: what the firmware answered to each MCC_UPDATE (0xc8), from the
+ * iwl_mcc_update_resp layout: le32 status, le16 mcc, u8 cap, u8 source_id,
+ * le16 time, le16 geo_info, le32 n_channels, then one le32 of channel flags
+ * per channel (51 on the 9560).  flags[] are the entries 14-17, which in the
+ * NVM channel order of this family are channels 36, 40, 44 and 48. */
+#define IWM_RT_MCC_REC               4U
+#define IWM_RT_MCC_BUF               224U
+#define IWM_RT_MCC_FLAGS             4U
+#define IWM_RT_MCC_FLAG_FIRST        14U
+struct iwm_rt_mcc_rec {
+    uint16_t sent_mcc;         /* first two payload bytes, le16 */
+    uint8_t sent_source;       /* third payload byte */
+    int32_t rc;
+    uint16_t resp_len;
+    uint32_t status;
+    uint16_t mcc;
+    uint8_t cap;
+    uint8_t source;
+    uint32_t n_channels;
+    uint16_t flags_n;          /* how many flags[] the response held */
+    uint16_t flags[IWM_RT_MCC_FLAGS];
 };
 
 struct iwm_rt_hist {
@@ -143,6 +186,10 @@ struct iwm_rt_fw {
     uint32_t notif_count;
     uint32_t notif_log[IWM_RT_NOTIF_LOG]; /* cmd | group << 8 | len << 16 */
     uint8_t scratch[64];
+    /* d145: MCC_UPDATE responses (in the allocated state block, not DGROUP) */
+    uint8_t mcc_buf[IWM_RT_MCC_BUF];
+    struct iwm_rt_mcc_rec mcc[IWM_RT_MCC_REC];
+    uint8_t mcc_n;
     /* Every replayed command, in order. */
     struct iwm_rt_cmd_rec cmd_log[IWM_RT_CMD_LOG];
     uint16_t cmd_count;
@@ -210,6 +257,7 @@ int iwm_rt_fw_scan(struct iwm_rt_fw *rt);
 void iwm_rt_fw_paging_cmd(const struct iwm_rt_fw *rt, uint8_t *out);
 #define IWM_RT_CMD_SCAN_CFG           0x10cU   /* d132: SCAN_CFG_CMD, UMAC */
 #define IWM_RT_CMD_LTR_CONFIG         0x0eeU   /* d132 */
+#define IWM_RT_CMD_MCC_UPDATE         0x0c8U   /* d145 */
 /* d132: chain fields of the firmware PHY_SKU TLV / PHY_CONFIGURATION. */
 #define IWM_RT_PHY_TX_CHAIN_POS       16U
 #define IWM_RT_PHY_RX_CHAIN_POS       20U

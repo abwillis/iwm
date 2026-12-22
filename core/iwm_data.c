@@ -33,7 +33,7 @@ static uint8_t *reorder_data(struct iwm_data *d, unsigned si, unsigned slot)
 
 static uint8_t *reorder_spare(struct iwm_data *d)
 {
-    return d->reorder_mem + IWM_DATA_BA_SESSIONS * IWM_DATA_BA_WINDOW_MAX *
+    return d->reorder_mem + (uint32_t)d->reorder_n * IWM_DATA_BA_WINDOW_MAX *
                             IWM_DATA_ETH_MAX;
 }
 
@@ -110,6 +110,7 @@ void iwm_data_link(struct iwm_data *d, const uint8_t own[6],
     memcpy(d->bssid, bssid, 6);
     d->seq = 0;
     d->rx_last_valid = 0;
+    memset(&d->rx_rates, 0, sizeof(d->rx_rates));   /* d137 */
     reorder_clear(d);
     iwm_data_clear_ptk(d);
     d->secure = 0;
@@ -130,6 +131,12 @@ void iwm_data_set_secure(struct iwm_data *d, int secure)
 {
     if (d)
         d->secure = secure ? 1U : 0U;
+}
+
+void iwm_data_set_band(struct iwm_data *d, int band5)
+{
+    if (d)
+        d->band5 = band5 ? 1U : 0U;
 }
 
 int iwm_data_set_ptk(struct iwm_data *d, const uint8_t key[16], uint8_t keyid)
@@ -181,11 +188,18 @@ void iwm_data_clear_ptk(struct iwm_data *d)
 
 int iwm_data_reorder_bind(struct iwm_data *d, void *memory, uint32_t size)
 {
-    if (!d || !memory || size < IWM_DATA_REORDER_BYTES)
+    uint32_t n;
+    if (!d || !memory || size < IWM_DATA_REORDER_BYTES_N(1U))
         return IWM_EINVAL;
+    /* d140: as many sessions as the storage holds, at most the compiled
+     * number (the OS layer may bind a smaller fallback block) */
+    n = (size / IWM_DATA_ETH_MAX - 1UL) / IWM_DATA_BA_WINDOW_MAX;
+    if (n > IWM_DATA_BA_SESSIONS)
+        n = IWM_DATA_BA_SESSIONS;
+    reorder_clear(d);
     d->reorder_mem = (uint8_t *)memory;
     d->reorder_size = size;
-    reorder_clear(d);
+    d->reorder_n = (unsigned)n;
     return IWM_OK;
 }
 
@@ -194,17 +208,17 @@ int iwm_data_ba_start(struct iwm_data *d, uint8_t tid, uint16_t ssn,
 {
     struct iwm_reorder_session *s = NULL;
     unsigned i, k;
-    if (!d || !d->reorder_mem || d->reorder_size < IWM_DATA_REORDER_BYTES)
+    if (!d || !d->reorder_mem || !d->reorder_n)
         return IWM_ENOMEM;
     if (tid >= 8U || !window || window > IWM_DATA_BA_WINDOW_MAX)
         return IWM_ERANGE;
-    for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
+    for (i = 0; i < d->reorder_n; ++i)
         if (d->reorder[i].active && d->reorder[i].tid == tid) {
             s = &d->reorder[i];
             break;
         }
     if (!s)
-        for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
+        for (i = 0; i < d->reorder_n; ++i)
             if (!d->reorder[i].active) {
                 s = &d->reorder[i];
                 break;
@@ -217,7 +231,36 @@ int iwm_data_ba_start(struct iwm_data *d, uint8_t tid, uint16_t ssn,
     s->head = (uint16_t)(ssn & 0x0fffU);
     s->window = window;
     s->amsdu_open = 0;
+    s->last = d->rx_now;                  /* d140: idle from now */
+    s->frames = 0;
     s->active = 1;
+    return IWM_OK;
+}
+
+int iwm_data_ba_idlest(const struct iwm_data *d, uint32_t min_idle_us,
+                       uint8_t *tid)
+{
+    const struct iwm_reorder_session *best = NULL;
+    uint32_t best_idle = 0;
+    unsigned i;
+    if (!d || !tid || !d->reorder_n)
+        return IWM_EINVAL;
+    for (i = 0; i < d->reorder_n; ++i) {
+        const struct iwm_reorder_session *s = &d->reorder[i];
+        uint32_t idle;
+        if (!s->active)
+            return IWM_ENODEV;
+        idle = (uint32_t)(d->rx_now - s->last);
+        if (idle >= 0x80000000UL)         /* clock went back: not idle */
+            idle = 0;
+        if (!best || idle > best_idle) {
+            best = s;
+            best_idle = idle;
+        }
+    }
+    if (!best || best_idle < min_idle_us)
+        return IWM_EBUSY;
+    *tid = best->tid;
     return IWM_OK;
 }
 
@@ -416,6 +459,11 @@ int iwm_data_tx(struct iwm_data *d, const uint8_t *eth, uint16_t len)
         return d->tx_last_rc = IWM_EINVAL;
     }
     memcpy(g_data_txcmd, iwm_data_txcmd, IWM_TX_TXCMD_SIZE);
+#if !IWM_DATA_5G_BT_PRIO
+    if (d->band5)                     /* d141: Linux 5 GHz data: 0x18 */
+        g_data_txcmd[IWM_DATA_TXCMD_FLAGS_OFF + 1U] &=
+            (uint8_t)~(IWM_DATA_TX_FLG_BT_PRIO >> 8);
+#endif
     if (cls) {
         g_data_txcmd[IWM_DATA_TXCMD_PM_OFF] = (uint8_t)IWM_EAPOL_PM;
         g_data_txcmd[IWM_DATA_TXCMD_PM_OFF + 1U] = 0;
@@ -580,9 +628,14 @@ static int data_rx_convert(struct iwm_data *d, const uint8_t *p, uint32_t len,
                 d->eapol_rx_info = info;
         }
     }
-    if (!(eth[0] & 0x01U))
+    if (!(eth[0] & 0x01U)) {
         ++d->rx_ucast;
-    else if (mac_eq(eth, g_bcast))
+        /* d137: one count per MPDU, not per A-MSDU subframe */
+        if (!amsdu || !(p[IWM_RX_MPDU_AMSDU_INFO_OFF] &
+                        IWM_RX_MPDU_AMSDU_IDX_MASK))
+            iwm_rate_hist_add(&d->rx_rates,
+                              iwm_get_le32(p + IWM_RX_MPDU_RATE_OFF), 1U, 1U);
+    } else if (mac_eq(eth, g_bcast))
         ++d->rx_bcast;
     else
         ++d->rx_mcast;
@@ -603,6 +656,7 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
         return IWM_EINVAL;
     if (len >= IWM_RX_MPDU_GP2_OFF + 4U)
         now = iwm_get_le32(p + IWM_RX_MPDU_GP2_OFF);
+    d->rx_now = now;                      /* d140 */
     reorder_expire(d, now);
     if (iwm_rx_mpdu_frame(p, len, &f, &flen) == IWM_OK && flen >= 26U &&
         (f[0] & 0x8cU) == 0x88U) {
@@ -617,6 +671,8 @@ int iwm_data_rx(struct iwm_data *d, const uint8_t *p, uint32_t len,
         for (i = 0; i < IWM_DATA_BA_SESSIONS; ++i)
             if (d->reorder[i].active && d->reorder[i].tid == tid) {
                 s = &d->reorder[i];
+                s->last = now;            /* d140: in use */
+                ++s->frames;
                 break;
             }
     }

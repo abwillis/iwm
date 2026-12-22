@@ -91,6 +91,11 @@ void iwm_d32_ndis_log(const char *why);
 /* Receive-indication outcomes: how often the protocol accepted, declined or
  * failed a frame, and the last NdisRcvLkAhead return code. */
 void iwm_d32_ndis_log_rx(const char *why);
+/* d140: receive frames the protocol refused with OUT_OF_RESOURCE and that
+ * wait to be offered again (iwm_d32_ndis.c, IWM_NDIS_RXHOLD).  service
+ * offers them again, oldest first; call it as the RX drain owner. */
+int iwm_d32_ndis_rx_held(void);
+void iwm_d32_ndis_rx_service(void);
 /* CSR_INT_MASK writes from task level go through here: the ISR restores
  * this shadow instead of the value it read on entry, so a mask the task
  * changed while the ISR ran is not overwritten with a stale one. */
@@ -100,6 +105,8 @@ void iwm_d32_set_int_mask(unsigned long mask);
 void iwm_d32_isr_log(const char *why);
 /* d106: cycle counter (rdtsc, low 32 bits) for hold/wait measurements. */
 unsigned long iwm_d32_tsc(void);
+/* d140: TSC cycles per millisecond measured at probe time (0 = unknown). */
+unsigned long iwm_d32_tsc_ms(void);
 /* d117a: one-shot RX periodic interrupt in about 8 ms (Linux
  * iwl_pcie_irq_handler(): CSR_INT_PERIODIC_REG = CSR_INT_PERIODIC_ENA).
  * Used when an RX drain leaves buffers behind, so the next interrupt-time

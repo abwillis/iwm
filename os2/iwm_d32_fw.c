@@ -433,6 +433,41 @@ struct iwm_badiag {
     uint8_t on;
 };
 
+/* d139: data that used to be static and is only touched after
+ * iwm_d32_fw_attach() allocated g_big.  The d138 build linked DGROUP at
+ * 0x104b8 (66,744 bytes, 1,208 over 64 KB) and OS/2 refused to load it
+ * (SYS1719); the same limit as d41 (see "Data size budget" above).  EAPOL
+ * queue (2,056 bytes) and the d138 receive ADDBA records moved here. */
+#define IWM_EAPOLQ_N    4U
+#define IWM_EAPOLQ_LEN  512U
+#define IWM_ABR_N        12U
+#define IWM_ADDBA_LOG    16U
+struct iwm_addba_rec {
+    uint8_t tid;
+    uint8_t dialog;
+    uint8_t why;
+    uint8_t amsdu;
+    uint16_t win;              /* buffer size requested */
+    uint16_t use;              /* buffer size answered */
+    uint16_t timeout;
+    uint16_t ssn;
+    ULONG fw;                  /* ADD_STA status, if it got that far */
+    uint8_t evict;             /* d140: TID evicted for it + 1, 0 none */
+};
+struct iwm_addba_diag {
+    ULONG evicted;             /* d140: idle sessions given up for a request */
+    ULONG evict_busy;          /* d140: all full, none idle long enough */
+    int evict_rc;              /* d140: DELBA send result, last eviction */
+    ULONG why[IWM_ABR_N];
+    ULONG tid_req[8];
+    ULONG tid_ok[8];
+    ULONG clamped;
+    struct iwm_addba_rec log[IWM_ADDBA_LOG];
+    unsigned log_n;
+    unsigned cur;              /* record of the pending request + 1, 0 none */
+    char line[200];            /* addba_log() output line */
+};
+
 struct iwm_fwbig {
     struct iwm_scan_cache scan;
     struct iwm_tx_transport tx;
@@ -444,8 +479,12 @@ struct iwm_fwbig {
 #if IWM_BADIAG
     struct iwm_badiag bad;
 #endif
+    uint8_t eapolq[IWM_EAPOLQ_N][IWM_EAPOLQ_LEN];   /* d139 */
+    uint16_t eapolq_len[IWM_EAPOLQ_N];
+    struct iwm_addba_diag abd;                       /* d139 */
 };
 static struct iwm_fwbig *g_big;
+static void silicon_log(void);          /* d132; d139: before first use (W131) */
 #define g_scan (g_big->scan)
 #define g_tx   (g_big->tx)
 #define g_init (g_big->init)
@@ -778,6 +817,41 @@ static uint8_t g_addba_frame[48];
 static uint16_t g_addba_len;
 static struct iwm_addba g_addba;
 static int g_addba_pending;
+/* d138: why each receive ADDBA request ended as it did (check.log: 27
+ * requests, 2 accepted, 25 declined, and no record of which TID, window or
+ * check).  Driver-lifetime totals, like the counters above; the first
+ * IWM_ADDBA_LOG requests are kept and printed with the data summary (the
+ * requests arrive in RX drains, where nothing is printed). */
+#define IWM_ABR_OK       0U   /* accepted by firmware, response sent */
+#define IWM_ABR_POLICY   1U   /* delayed block ack requested */
+#define IWM_ABR_TID      2U   /* TID 8-15 */
+#define IWM_ABR_WIN0     3U   /* buffer size 0 (IWM_ADDBA_CLAMP=0) */
+#define IWM_ABR_WINBIG   4U   /* buffer size > 64 (IWM_ADDBA_CLAMP=0) */
+#define IWM_ABR_BUSY     5U   /* another request waiting for firmware */
+#define IWM_ABR_SLOTS    6U   /* all sessions active, none idle (d140) */
+#define IWM_ABR_DATA     7U   /* reorder storage missing / other */
+#define IWM_ABR_STA      8U   /* ADD_STA could not be queued */
+#define IWM_ABR_FW       9U   /* firmware refused the ADD_STA */
+#define IWM_ABR_TX       10U  /* accepted, response not sent */
+#define IWM_ABR_WAIT     11U  /* still waiting for firmware */
+static const char *const g_abr_name[IWM_ABR_N] = {
+    "ok", "policy", "tid", "win0", "winbig", "busy", "slots", "data",
+    "sta", "fw", "tx", "wait"
+};
+/* d138: a request for buffer size 0 or above 64 is answered with 64, as
+ * the recipient may choose its own buffer size (Linux mac80211 does the
+ * same); d87-d137 declined it.  0 = d137 behaviour. */
+#ifndef IWM_ADDBA_CLAMP
+#define IWM_ADDBA_CLAMP  1
+#endif
+/* d139: the counters and records are in the allocated block (g_big->abd),
+ * see struct iwm_addba_diag. */
+#define g_addba_why     (g_big->abd.why)
+#define g_addba_tid_req (g_big->abd.tid_req)
+#define g_addba_tid_ok  (g_big->abd.tid_ok)
+#define g_addba_clamped (g_big->abd.clamped)
+#define g_addba_log     (g_big->abd.log)
+#define g_addba_log_n   (g_big->abd.log_n)
 /* d88 transmit block ack: request TID 0 after initial traffic, then enable the
  * already-aggregate queue only after the AP accepts the agreement. */
 #define IWM_TX_BA_TRIGGER_FRAMES 8UL
@@ -1176,10 +1250,10 @@ static void log_rxdiag(const char *why)
  * an Ethernet frame.  w30: all four answered NOT_SUPPORTED, so the 4-way
  * handshake could never run.  While 802.1X is on, received EAPOL frames are
  * queued here and not indicated to NDIS. */
-#define IWM_EAPOLQ_N    4U
-#define IWM_EAPOLQ_LEN  512U
-static uint8_t g_eapolq[IWM_EAPOLQ_N][IWM_EAPOLQ_LEN];
-static uint16_t g_eapolq_len[IWM_EAPOLQ_N];
+/* d139: the queue (2 KB) is in the allocated block, see struct iwm_fwbig.
+ * Frames are queued only from the RX path, which runs after attach. */
+#define g_eapolq     (g_big->eapolq)
+#define g_eapolq_len (g_big->eapolq_len)
 static unsigned g_eapolq_head, g_eapolq_count;
 static uint8_t g_eapol_on;
 #define IWM_DQ_TXLOG 24U
@@ -1839,6 +1913,7 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
         uint8_t tid = 0;
         uint32_t status = 0;
         int brc = iwm_sta_rx_ba_result(&g_sta, &tid, &status);
+        unsigned why;
         if (brc != IWM_OK) {
             iwm_data_ba_stop(&g_data, g_addba.tid);
             g_addba_frame[27] = (uint8_t)IWM_80211_STATUS_REQUEST_DECLINED;
@@ -1850,6 +1925,17 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
             ++g_addba_ok;
         else if (brc == IWM_OK && g_addba_rc != IWM_OK)
             iwm_data_ba_stop(&g_data, tid);
+        /* d138 */
+        why = brc != IWM_OK ? IWM_ABR_FW :
+              g_addba_rc != IWM_OK ? IWM_ABR_TX : IWM_ABR_OK;
+        ++g_addba_why[why];
+        if (why == IWM_ABR_OK && g_addba.tid < 8U)
+            ++g_addba_tid_ok[g_addba.tid];
+        if (g_big->abd.cur && g_big->abd.cur <= g_addba_log_n) {
+            g_addba_log[g_big->abd.cur - 1U].why = (uint8_t)why;
+            g_addba_log[g_big->abd.cur - 1U].fw = (ULONG)status;
+        }
+        g_big->abd.cur = 0;
         if (!g_in_isr)
             dprintf(0,
                 "iwm: addba fw tid %u ssn %u win %u status %08lx rc %d tx %d\n",
@@ -2096,6 +2182,45 @@ int iwm_d32_data_tx(const void *eth, unsigned short len)
 static ULONG g_lq_live_next = 32UL;
 static ULONG g_lq_live_seen;
 
+/* d137: what the data actually used on the air, per association.  "tx":
+ * data-queue MPDUs (acked/sent per modulation, the other counters acked
+ * ones); "rx": unicast data MPDUs from the AP.  "lq table" says what was
+ * offered; these lines say whether VHT, 80/160 MHz, two streams, short GI
+ * and LDPC were used, and how much went out at legacy rates (never
+ * aggregated), which IWM_LQ_LEGACY_HEAD=1 allows. */
+static void rate_hist_log(const char *dir, const char *why,
+                          const struct iwm_rate_hist *h)
+{
+    dprintf(0,
+        "iwm: rates %s %s legacy %lu/%lu ht %lu/%lu vht %lu/%lu norate %lu | bw20 %lu bw40 %lu bw80 %lu bw160 %lu | ss1 %lu ss2 %lu sgi %lu ldpc %lu stbc %lu\n",
+        dir, why, (ULONG)h->ok[IWM_RH_LEGACY], (ULONG)h->att[IWM_RH_LEGACY],
+        (ULONG)h->ok[IWM_RH_HT], (ULONG)h->att[IWM_RH_HT],
+        (ULONG)h->ok[IWM_RH_VHT], (ULONG)h->att[IWM_RH_VHT],
+        (ULONG)h->norate, (ULONG)h->bw[0], (ULONG)h->bw[1], (ULONG)h->bw[2],
+        (ULONG)h->bw[3], (ULONG)h->nss[0], (ULONG)h->nss[1],
+        (ULONG)h->sgi, (ULONG)h->ldpc, (ULONG)h->stbc);
+    dprintf(0,
+        "iwm: rates %s %s mcs %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu | last %08lx %lu kbps\n",
+        dir, why, (ULONG)h->mcs[0], (ULONG)h->mcs[1], (ULONG)h->mcs[2],
+        (ULONG)h->mcs[3], (ULONG)h->mcs[4], (ULONG)h->mcs[5],
+        (ULONG)h->mcs[6], (ULONG)h->mcs[7], (ULONG)h->mcs[8],
+        (ULONG)h->mcs[9], (ULONG)h->last, (ULONG)iwm_rate_kbps(h->last));
+}
+
+/* d138: probes of the entry above the head and their outcome; age is how
+ * many decisions the entry above has gone without a new window. */
+static void lq_probe_log(const char *why)
+{
+    unsigned s = g_sta.lq_start;
+    dprintf(0,
+        "iwm: lq probe %s ok %lu fail %lu up-stale %u (base %u max %u) | head %u above sr %d age %u\n",
+        why, (ULONG)g_sta.lq_probe_ok, (ULONG)g_sta.lq_probe_fail,
+        (unsigned)(g_sta.lq_up_stale ? g_sta.lq_up_stale : IWM_LQ_STALE_UP),
+        (unsigned)IWM_LQ_STALE_UP, (unsigned)IWM_LQ_STALE, s,
+        s ? (int)g_sta.lq_sr[s - 1U] : -1,
+        s ? (unsigned)g_sta.lq_age[s - 1U] : 0U);
+}
+
 static void lq_live_log(void)
 {
     dprintf(0,
@@ -2122,6 +2247,9 @@ static void lq_live_log(void)
         (ULONG)g_sta.ba_mpdus, (ULONG)g_sta.ba_acked,
         (ULONG)g_sta.ba_all_lost, (ULONG)g_sta.ba_partial, g_dq_resp,
         g_dq_ok, (ULONG)g_data.tx_ok);
+    lq_probe_log("live");                               /* d138 */
+    rate_hist_log("tx", "live", &g_sta.tx_rates);       /* d137 */
+    rate_hist_log("rx", "live", &g_data.rx_rates);
 }
 
 static void rate_adapt_service(void)
@@ -2173,8 +2301,7 @@ static void isr_drain_n(ULONG max_passes)
      * foreign code run inside our critical section; NDIS 2 protocols may
      * enable interrupts during an indication, and an MSI then taken on the
      * same processor spins on g_lock forever (SMP only; the UNI kernel does
-     * not spin).  MultiMac r8169 does the same job under a try-mutex, never
-     * a spinlock.  Take ownership under g_lock, drain without it, and let
+     * not spin).  Take ownership under g_lock, drain without it, and let
      * a caller that finds the drain busy leave the work to the owner. */
     iwm_d32_lock();
     if (g_task_time || g_rx_owner) {
@@ -2191,6 +2318,7 @@ static void isr_drain_n(ULONG max_passes)
         g_in_isr = 1;
         ++g_isr_drains;
         (void)iwm_rx_drain(&g_rxq);
+        iwm_d32_ndis_rx_service();      /* d140: refused frames, again */
         /* d109: BA notifications may have freed the TX window; kick below,
          * after g_rx_owner is released (see there). */
         if (iwm_d32_ndis_tx_pending())
@@ -2229,7 +2357,8 @@ static void isr_drain_n(ULONG max_passes)
     /* d117a: buffers left behind (pass bound, IWM_RX_DRAIN_CAP, or frames
      * that closed after the last pass) are taken by the next interrupt.  An
      * IOCTL in progress drains them itself and is not counted on here. */
-    if (!g_task_time && iwm_rx_pending(&g_rxq)) {
+    if (!g_task_time && (iwm_rx_pending(&g_rxq) ||
+                         iwm_d32_ndis_rx_held())) {   /* d140 */
         ++g_rx_periodic_arms;
         iwm_d32_rx_periodic_arm();
     }
@@ -2276,6 +2405,67 @@ static void log_txdump(const char *why)
     g_tx.dump_n = 0;
 }
 
+/* d138: receive ADDBA outcomes by reason and TID, and the first requests */
+static char *put_dec(char *o, long v);
+static void addba_log(const char *why)
+{
+    char *line = g_big->abd.line;   /* 11 x (8 + 10) max; not on the stack:
+                                     * see W112 note */
+    char *o = line;
+    unsigned i;
+    for (i = 0; i < IWM_ABR_N - 1U; ++i) {
+        const char *n = g_abr_name[i];
+        *o++ = ' ';
+        while (*n)
+            *o++ = *n++;
+        *o++ = ' ';
+        o = put_dec(o, (long)g_addba_why[i]);
+    }
+    *o = 0;
+    dprintf(0, "iwm: addba why%s | clamp %d clamped %lu\n", line,
+            (int)IWM_ADDBA_CLAMP, g_addba_clamped);
+    {   /* d140 */
+        unsigned k;
+        o = line;
+        for (k = 0; k < g_data.reorder_n && k < IWM_DATA_BA_SESSIONS; ++k) {
+            const struct iwm_reorder_session *s = &g_data.reorder[k];
+            *o++ = ' ';
+            if (!s->active) {
+                *o++ = '-';
+                continue;
+            }
+            o = put_dec(o, (long)s->tid);
+            *o++ = ':';
+            o = put_dec(o, (long)s->frames);
+        }
+        *o = 0;
+        dprintf(0,
+            "iwm: addba sessions %u of %u tid:frames%s | evicted %lu none-idle %lu delba rc %d idle-us %lu\n",
+            g_data.reorder_n, (unsigned)IWM_DATA_BA_SESSIONS, line,
+            g_big->abd.evicted, g_big->abd.evict_busy, g_big->abd.evict_rc,
+            (ULONG)IWM_DATA_BA_IDLE_US);
+    }
+    dprintf(0,
+        "iwm: addba tid req/ok 0:%lu/%lu 1:%lu/%lu 2:%lu/%lu 3:%lu/%lu 4:%lu/%lu 5:%lu/%lu 6:%lu/%lu 7:%lu/%lu\n",
+        g_addba_tid_req[0], g_addba_tid_ok[0], g_addba_tid_req[1],
+        g_addba_tid_ok[1], g_addba_tid_req[2], g_addba_tid_ok[2],
+        g_addba_tid_req[3], g_addba_tid_ok[3], g_addba_tid_req[4],
+        g_addba_tid_ok[4], g_addba_tid_req[5], g_addba_tid_ok[5],
+        g_addba_tid_req[6], g_addba_tid_ok[6], g_addba_tid_req[7],
+        g_addba_tid_ok[7]);
+    (void)why;
+    for (i = 0; i < g_addba_log_n; ++i) {
+        const struct iwm_addba_rec *r = &g_addba_log[i];
+        dprintf(0,
+            "iwm: addba rec %u tid %u dialog %u win %u use %u timeout %u ssn %u amsdu %u why %s fw %08lx evict %d\n",
+            i, (unsigned)r->tid, (unsigned)r->dialog, (unsigned)r->win,
+            (unsigned)r->use, (unsigned)r->timeout, (unsigned)r->ssn,
+            (unsigned)r->amsdu,
+            r->why < IWM_ABR_N ? g_abr_name[r->why] : "-", r->fw,
+            (int)r->evict - 1);
+    }
+}
+
 static void log_data(const char *why)
 {
 #if IWM_DIAG
@@ -2303,6 +2493,7 @@ static void log_data(const char *why)
         (ULONG)g_data.reorder_queued, (ULONG)g_data.reorder_released,
         (ULONG)g_data.reorder_duplicate, (ULONG)g_data.reorder_old,
         (ULONG)g_data.reorder_timeout, (ULONG)g_data.reorder_jump);
+    addba_log(why);                      /* d138 */
     pmf_log(why);                        /* d120 */
     /* d97: old drops with Retry set are AP retransmissions; without it they
      * are first transmissions the head had passed (lost here). */
@@ -2556,6 +2747,26 @@ static void log_rt_cmds(unsigned first)
                 i, (unsigned)g_rt.cmd_log[i].id, (unsigned)g_rt.cmd_log[i].len,
                 (int)g_rt.cmd_log[i].rc, (unsigned)g_rt.cmd_log[i].resp_len,
                 (ULONG)g_rt.cmd_log[i].resp0, (ULONG)g_rt.cmd_log[i].resp1);
+}
+
+/* d145: the regulatory state the firmware reported for each MCC_UPDATE: the
+ * country it now holds (mcc, source), and the flags of the NVM channel entries
+ * 14-17, channels 36, 40, 44 and 48 in this family's order (bit meanings:
+ * NVM_CHANNEL_* in Linux iwl-nvm-parse.c).  In every earlier log the replay
+ * left the firmware in the world domain "00" (mcc 3030). */
+static void log_rt_mcc(void)
+{
+    unsigned i;
+    for (i = 0; i < g_rt.mcc_n; ++i) {
+        const struct iwm_rt_mcc_rec *m = &g_rt.mcc[i];
+        dprintf(0,
+            "iwm: mcc %u sent %04x src %u rc %d | resp len %u status %lu mcc %04x cap %02x src %u channels %lu | flags n %u %04x %04x %04x %04x\n",
+            i, (unsigned)m->sent_mcc, (unsigned)m->sent_source, (int)m->rc,
+            (unsigned)m->resp_len, (ULONG)m->status, (unsigned)m->mcc,
+            (unsigned)m->cap, (unsigned)m->source, (ULONG)m->n_channels,
+            (unsigned)m->flags_n, (unsigned)m->flags[0], (unsigned)m->flags[1],
+            (unsigned)m->flags[2], (unsigned)m->flags[3]);
+    }
 }
 
 /* Milestone D, first step: the remaining Linux runtime commands and one UMAC
@@ -4019,6 +4230,55 @@ static void iwpa_flush_txq(void)
 #endif
 }
 
+/* d137: the AP's HT/VHT capabilities and VHT operation as the association
+ * response gave them, and what this association chose, in the default
+ * (IWM_DIAG=0) build too.  ie_log() decodes HT only and only with
+ * IWM_DIAG=1; the rate table alone does not show why a width, a stream
+ * count or short GI was left out. */
+static void link_caps_log(const uint8_t *p, unsigned n)
+{
+    unsigned pos = 0, htcap = 0, ampdu = 0, ht = 0, cap = 0, op = 0;
+    ULONG vcap = 0;
+    unsigned rxmcs = 0, txmcs = 0, vw = 0, c0 = 0, c1 = 0;
+    while (pos + 2U <= n) {
+        unsigned id = p[pos], l = p[pos + 1U];
+        const uint8_t *v = p + pos + 2U;
+        if (pos + 2U + l > n)
+            break;
+        if (id == 45U && l >= 3U) {
+            ht = 1;
+            htcap = iwm_get_le16(v);
+            ampdu = v[2];
+        } else if (id == 191U && l >= 12U) {
+            cap = 1;
+            vcap = (ULONG)iwm_get_le32(v);
+            rxmcs = iwm_get_le16(v + 4);
+            txmcs = iwm_get_le16(v + 8);
+        } else if (id == 192U && l >= 3U) {
+            op = 1;
+            vw = v[0];
+            c0 = v[1];
+            c1 = v[2];
+        }
+        pos += 2U + l;
+    }
+    dprintf(0,
+        "iwm: link ap ht %u cap %04x sgi20 %u sgi40 %u ampdu %02x | vhtcap %u %08lx widths %lu sgi80 %lu sgi160 %lu rxldpc %lu txstbc %lu ampdu-exp %lu rxmcs %04x txmcs %04x | vhtop %u width %u ccfs0 %u ccfs1 %u\n",
+        ht, htcap, (htcap >> 5) & 1U, (htcap >> 6) & 1U, ampdu, cap, vcap,
+        (vcap >> 2) & 3UL, (vcap >> 5) & 1UL, (vcap >> 6) & 1UL,
+        (vcap >> 4) & 1UL, (vcap >> 7) & 1UL, (vcap >> 23) & 7UL,
+        rxmcs, txmcs, op, vw, c0, c1);
+    dprintf(0,
+        "iwm: link use chan %u band5 %u width %u ctrlpos %u card width-max %u nss-max %u | lq ht %u vht %u mimo %u legacy-head %d max-width %d vht-sgi %d ht-sgi %d agg %u ampdu-exp %d\n",
+        (unsigned)g_sta.channel, (unsigned)g_sta.band5,
+        (unsigned)g_sta.channel_width, (unsigned)g_sta.ctrl_pos,
+        (unsigned)g_sta.width_max, (unsigned)g_sta.nss_max,
+        (unsigned)g_sta.lq_ht, (unsigned)g_sta.lq_vht,
+        (unsigned)g_sta.lq_mimo, (int)IWM_LQ_LEGACY_HEAD,
+        (int)IWM_LQ_MAX_WIDTH, (int)IWM_VHT_SGI, (int)IWM_HT_SGI,
+        (unsigned)IWM_DATA_AGG, (int)g_sta.vht_ampdu);
+}
+
 static void as_up(void *c, uint16_t aid)
 {
     unsigned first = g_sta.log_n;
@@ -4039,6 +4299,7 @@ static void as_up(void *c, uint16_t aid)
     g_txba_ok = 0;
     g_txba_reject = 0;
     iwm_data_link(&g_data, g_ad.mac, g_as_bss.bssid);
+    iwm_data_set_band(&g_data, g_sta.band5);   /* d141: TX flags by band */
     g_txba_next = g_data.tx_ok + IWM_TX_BA_TRIGGER_FRAMES;
     iwm_data_set_secure(&g_data, g_as.sec_len != 0U);
     iwpa_link_up();                      /* d111: before message 1 can arrive */
@@ -4074,6 +4335,7 @@ static void as_up(void *c, uint16_t aid)
             (ULONG)g_sta.lq[8], (ULONG)g_sta.lq[9], (ULONG)g_sta.lq[10],
             (ULONG)g_sta.lq[11], (ULONG)g_sta.lq[12], (ULONG)g_sta.lq[13],
             (ULONG)g_sta.lq[14], (ULONG)g_sta.lq[15]);
+        link_caps_log(g_as_resp + 30, g_as_resp_len - 30U);   /* d137 */
     }
     rc = iwm_sta_up(&g_sta, aid);
     log_sta_cmds(first);
@@ -4170,6 +4432,9 @@ static void as_down(void *c)
         (int)g_sta.lq_sr[8], (int)g_sta.lq_sr[9], (int)g_sta.lq_sr[10],
         (int)g_sta.lq_sr[11], (int)g_sta.lq_sr[12], (int)g_sta.lq_sr[13],
         (int)g_sta.lq_sr[14], (int)g_sta.lq_sr[15]);
+    lq_probe_log("down");                               /* d138 */
+    rate_hist_log("tx", "down", &g_sta.tx_rates);       /* d137 */
+    rate_hist_log("rx", "down", &g_data.rx_rates);
     g_txba_wait = 0;
     g_txba_fw_pending = 0;
     g_phase = PH_TEARDOWN;
@@ -4369,27 +4634,94 @@ static void as_mgmt_rx(void *c, const uint8_t *f, uint32_t n)
                          IWM_80211_STATUS_SUCCESS, addba, sizeof(addba), &ba);
         if (l) {
             int brc;
+            unsigned why;
+            uint8_t evict;
+            uint16_t win = ba.window;
             ++g_addba_req;
-            brc = (!ba.immediate || ba.tid >= 8U || !ba.window ||
-                   ba.window > IWM_DATA_BA_WINDOW_MAX || g_addba_pending) ?
-                  IWM_ENOTSUP :
-                  iwm_data_ba_start(&g_data, ba.tid, ba.ssn, ba.window);
+            if (ba.tid < 8U)
+                ++g_addba_tid_req[ba.tid];
+#if IWM_ADDBA_CLAMP
+            /* d138: answer with the buffer size used (bits 6-15 of the
+             * parameter set copied from the request, bytes 29-30) */
+            if (ba.immediate && ba.tid < 8U &&
+                (!win || win > IWM_DATA_BA_WINDOW_MAX)) {
+                uint16_t ps = (uint16_t)(iwm_get_le16(addba + 29) & 0x003fU);
+                win = IWM_DATA_BA_WINDOW_MAX;
+                ps = (uint16_t)(ps | (uint16_t)(win << 6));
+                addba[29] = (uint8_t)ps;
+                addba[30] = (uint8_t)(ps >> 8);
+                ++g_addba_clamped;
+            }
+#endif
+            why = !ba.immediate ? IWM_ABR_POLICY :
+                  ba.tid >= 8U ? IWM_ABR_TID :
+                  !win ? IWM_ABR_WIN0 :
+                  win > IWM_DATA_BA_WINDOW_MAX ? IWM_ABR_WINBIG :
+                  g_addba_pending ? IWM_ABR_BUSY : IWM_ABR_WAIT;
+            brc = why != IWM_ABR_WAIT ? IWM_ENOTSUP :
+                  iwm_data_ba_start(&g_data, ba.tid, ba.ssn, win);
+            evict = 0;
+            if (why == IWM_ABR_WAIT && brc == IWM_EBUSY) {
+                /* d140: every session in use.  Give up the one idle
+                 * longest (at least IWM_DATA_BA_IDLE_US): host state, the
+                 * firmware's agreement, and a DELBA so the AP stops using
+                 * it, then take its slot. */
+                uint8_t old = 0;
+                if (iwm_data_ba_idlest(&g_data, IWM_DATA_BA_IDLE_US, &old) ==
+                    IWM_OK) {
+                    static uint8_t delba[32];   /* static: see W112 note */
+                    uint16_t dl;
+                    iwm_data_ba_stop(&g_data, old);
+                    (void)iwm_sta_rx_ba_remove(&g_sta, old);
+                    dl = iwm_assoc_build_delba(&g_as, old, 0,
+                             IWM_80211_REASON_QSTA_TIMEOUT, delba,
+                             sizeof(delba));
+                    g_big->abd.evict_rc = dl ? pmf_mgmt_send(delba, dl) :
+                                               IWM_EINVAL;
+                    ++g_big->abd.evicted;
+                    evict = (uint8_t)(old + 1U);
+                    brc = iwm_data_ba_start(&g_data, ba.tid, ba.ssn, win);
+                } else {
+                    ++g_big->abd.evict_busy;
+                }
+            }
+            if (why == IWM_ABR_WAIT && brc != IWM_OK)
+                why = brc == IWM_EBUSY ? IWM_ABR_SLOTS : IWM_ABR_DATA;
             if (brc == IWM_OK) {
                 memcpy(g_addba_frame, addba, l);
                 g_addba_len = l;
                 g_addba = ba;
-                brc = iwm_sta_rx_ba_start(&g_sta, ba.tid, ba.ssn, ba.window);
+                g_addba.window = win;
+                brc = iwm_sta_rx_ba_start(&g_sta, ba.tid, ba.ssn, win);
                 if (brc == IWM_OK) {
                     g_addba_pending = 1;
                 } else {
                     iwm_data_ba_stop(&g_data, ba.tid);
+                    why = IWM_ABR_STA;
                 }
+            }
+            if (g_addba_log_n < IWM_ADDBA_LOG) {     /* d138 */
+                struct iwm_addba_rec *r = &g_addba_log[g_addba_log_n];
+                r->tid = ba.tid;
+                r->dialog = ba.dialog;
+                r->why = (uint8_t)why;
+                r->amsdu = ba.amsdu;
+                r->win = ba.window;
+                r->use = win;
+                r->timeout = ba.timeout;
+                r->ssn = ba.ssn;
+                r->fw = 0;
+                r->evict = evict;
+                if (brc == IWM_OK)
+                    g_big->abd.cur = g_addba_log_n + 1U;
+                ++g_addba_log_n;
             }
             if (brc != IWM_OK) {
                 addba[27] = (uint8_t)IWM_80211_STATUS_REQUEST_DECLINED;
                 addba[28] = 0;
                 g_addba_rc = pmf_mgmt_send(addba, l);       /* d120 */
                 ++g_addba_declined;
+                ++g_addba_why[why];
             }
         }
     }
@@ -4759,6 +5091,7 @@ static int run_scan_probe(void)
     (void)iwm_d32_msi_rearm("probe");
     rc = iwm_rt_fw_scan_probe(&g_rt);
     log_rt_cmds(first);
+    log_rt_mcc();                                     /* d145 */
     dprintf(0,
         "iwm: scanprobe rc %d stage %u failcmd %02x seq %04x done %u wait %lu us complete len %u %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x hist %u lost %lu mpdu %u\n",
         rc, (unsigned)g_rt.stage, (unsigned)g_rt.fail_cmd,
@@ -4811,9 +5144,18 @@ static void start_runtime_firmware(void)
 #endif
     iwm_data_init(&g_data, &g_tx);
     if (!g_reorder_pool.vaddr) {
-        rc = d_dma_alloc(0, IWM_DATA_REORDER_BYTES, 4U, &g_reorder_pool);
+        /* d140: four sessions (389 KB); if that block is not available,
+         * two (the d139 size), so receive aggregation still works */
+        uint32_t want = IWM_DATA_REORDER_BYTES;
+        rc = d_dma_alloc(0, want, 4U, &g_reorder_pool);
+        if (rc != IWM_OK && IWM_DATA_BA_SESSIONS > 2U) {
+            dprintf(0, "iwm: reorder pool rc %d bytes %lu, trying 2 sessions\n",
+                    rc, (ULONG)want);
+            want = IWM_DATA_REORDER_BYTES_N(2U);
+            rc = d_dma_alloc(0, want, 4U, &g_reorder_pool);
+        }
         dprintf(0, "iwm: reorder pool rc %d bytes %lu at %08lx\n", rc,
-                (ULONG)IWM_DATA_REORDER_BYTES,
+                (ULONG)want,
                 (ULONG)(rc == IWM_OK ? g_reorder_pool.vaddr : 0));
     }
     if (g_reorder_pool.vaddr)

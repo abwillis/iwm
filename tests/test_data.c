@@ -181,6 +181,21 @@ int main(void)
     len = mk_rx(p, 0x08, 0x02, BC, AP, GW, 0, 0, body, 36);
     assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
     assert(memcmp(out, BC, 6) == 0 && n == 42U);
+    /* d137: unicast data counted by descriptor rate (the first frame had
+     * rate 0); broadcast not counted.  VHT NSS2 MCS 9, 160 MHz, SGI, LDPC. */
+    assert(d.rx_rates.norate == 1U && d.rx_rates.ok[IWM_RH_VHT] == 0U);
+    len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 0, body, 36);
+    p[IWM_RX_MPDU_RATE_OFF] = 0x19;
+    p[IWM_RX_MPDU_RATE_OFF + 1U] = 0x38;
+    p[IWM_RX_MPDU_RATE_OFF + 3U] = 0x0c;
+    assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_OK);
+    assert(d.rx_rates.ok[IWM_RH_VHT] == 1U && d.rx_rates.att[IWM_RH_VHT] == 1U &&
+           d.rx_rates.bw[3] == 1U && d.rx_rates.nss[1] == 1U &&
+           d.rx_rates.sgi == 1U && d.rx_rates.ldpc == 1U &&
+           d.rx_rates.stbc == 0U && d.rx_rates.mcs[9] == 1U &&
+           d.rx_rates.last == 0x0c003819UL && d.rx_rates.norate == 1U);
+    d.rx_ok -= 1U;                       /* keep the counts below unchanged */
+    d.rx_ucast -= 1U;
     /* drops */
     len = mk_rx(p, 0x88, 0x42, OWN, AP, GW, 1, 0, body, 36);      /* protected */
     assert(iwm_data_rx(&d, p, len, out, sizeof(out), &n) == IWM_ENOTSUP &&
@@ -357,6 +372,59 @@ int main(void)
                    d.reorder_old_seq[k + 1] == 4001 &&
                    !(d.reorder_old_flag[k + 1] & 1U));
     }
+    /* d140: four sessions; with all in use, the idlest one (start or last
+     * frame longest before rx_now) may be given up.  check1.log: TID 5 and
+     * 0 held both d139 slots while TID 1 carried the download. */
+#if IWM_DATA_BA_SESSIONS >= 4
+    {
+        uint8_t t = 0xff;
+        assert(d.reorder_n == IWM_DATA_BA_SESSIONS);
+        iwm_data_ba_stop(&d, 0);
+        iwm_data_ba_stop(&d, 5);
+        assert(iwm_data_ba_idlest(&d, 0, &t) == IWM_ENODEV);
+        /* TID 5 and 0 start at device time 10000, TID 2 and 3 at 20000 */
+        len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 6, body, 36);
+        rx_seq_time(p, 1, 6, 10000);
+        (void)iwm_data_rx(&d, p, len, out, sizeof(out), &n);
+        assert(d.rx_now == 10000UL);
+        assert(iwm_data_ba_start(&d, 5, 100, 64) == IWM_OK &&
+               iwm_data_ba_start(&d, 0, 100, 64) == IWM_OK);
+        rx_seq_time(p, 2, 6, 20000);
+        (void)iwm_data_rx(&d, p, len, out, sizeof(out), &n);
+        assert(iwm_data_ba_start(&d, 2, 100, 64) == IWM_OK &&
+               iwm_data_ba_start(&d, 3, 100, 64) == IWM_OK);
+        assert(iwm_data_ba_start(&d, 1, 100, 64) == IWM_EBUSY);
+        /* TID 5 gets a frame at 30000: TID 0 (since 10000) is idlest */
+        len = mk_rx(p, 0x88, 0x02, OWN, AP, GW, 1, 5, body, 36);
+        rx_seq_time(p, 100, 5, 30000);
+        (void)iwm_data_rx(&d, p, len, out, sizeof(out), &n);
+        while (iwm_data_reorder_next(&d, out, sizeof(out), &n) == IWM_OK)
+            ;
+        assert(iwm_data_ba_idlest(&d, 20001UL, &t) == IWM_EBUSY);
+        assert(iwm_data_ba_idlest(&d, 20000UL, &t) == IWM_OK && t == 0);
+        iwm_data_ba_stop(&d, t);
+        assert(iwm_data_ba_start(&d, 1, 100, 64) == IWM_OK);
+        assert(d.reorder[0].frames == 1U && d.reorder[0].tid == 5);
+        iwm_data_ba_stop(&d, 1);
+        iwm_data_ba_stop(&d, 2);
+        iwm_data_ba_stop(&d, 3);
+        iwm_data_ba_stop(&d, 5);
+        /* storage for two sessions binds as two (d140 fallback) */
+        assert(iwm_data_reorder_bind(&d, reorder,
+                   IWM_DATA_REORDER_BYTES_N(2U)) == IWM_OK &&
+               d.reorder_n == 2U);
+        assert(iwm_data_ba_start(&d, 0, 1, 64) == IWM_OK &&
+               iwm_data_ba_start(&d, 5, 1, 64) == IWM_OK &&
+               iwm_data_ba_start(&d, 1, 1, 64) == IWM_EBUSY);
+        iwm_data_ba_stop(&d, 0);
+        iwm_data_ba_stop(&d, 5);
+        assert(iwm_data_reorder_bind(&d, reorder,
+                   IWM_DATA_REORDER_BYTES_N(1U) - 1U) == IWM_EINVAL);
+        assert(iwm_data_reorder_bind(&d, reorder, sizeof(reorder)) == IWM_OK);
+        /* the head the next test expects */
+        assert(iwm_data_ba_start(&d, 0, 1, 4) == IWM_OK);
+    }
+#endif
     /* d98: hardware-split A-MSDU subframes share one SN (O1b: 17615 "old"
      * drops at head-1 with the A-MSDU bit).  Subframes 1.. follow subframe
      * 0; a resent SN and a repeated index are still dropped. */

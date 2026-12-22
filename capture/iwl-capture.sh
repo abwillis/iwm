@@ -2141,6 +2141,14 @@ capture()
         if [ -n "$DBG" ]; then
             OFFS=$(offsets_from_pahole -F dwarf "$DBG")
         fi
+        # Module BTF (the kernel's own type info; no debuginfo package needed).
+        if [ -z "$OFFS" ] && [ -r /sys/kernel/btf/iwlwifi ]; then
+            OFFS=$(offsets_from_pahole --btf_base /sys/kernel/btf/vmlinux \
+                /sys/kernel/btf/iwlwifi)
+            if [ -n "$OFFS" ]; then
+                echo "cmd offsets from module BTF" | tee -a "$INFO"
+            fi
+        fi
         if [ -z "$OFFS" ]; then
             KO=$(modinfo -n iwlwifi)
             case "$KO" in

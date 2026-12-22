@@ -49,7 +49,28 @@
 #define IWM_ASSOC_AUTH_TIMEOUT_MS    300UL
 #define IWM_ASSOC_ASSOC_TIMEOUT_MS   500UL
 #define IWM_ASSOC_MAX_TRIES          3U
+/* Experiment switch, 0 = off (the request this driver has always sent).  Sets
+ * the association request towards what Linux 7.3.8 sent on the same 9560 to
+ * the same AP (fradypondfarms, 5 GHz, WPA2-PSK, 262 bytes against 137), one
+ * bit per group of differences, so each can be tested alone:
+ *   1  capability bits Spectrum Management (0x0100) and Radio Measurement
+ *      (0x1000) when the AP's own capability field has them, with their
+ *      elements: Power Capability, Supported Channels (5 GHz), RM Enabled
+ *      Capabilities, Supported Operating Classes
+ *   2  VHT capabilities without any beamforming bit (bits 11-20: the 9560's
+ *      Linux driver of today sends 0x038001f6, this driver 0x039071f6)
+ *   4  Extended Capabilities as Linux sends them (10 bytes, was 8)
+ *   8  the Wi-Fi Alliance vendor element (OUI 50:6f:9a type 0x23) at the end
+ * Only 5 GHz requests change.  Build: wmake -f makefile.wat driver
+ * IWM_DEFS=-dIWM_ASSOC_LINUX_REQ=15 (all groups). */
+#ifndef IWM_ASSOC_LINUX_REQ
+#define IWM_ASSOC_LINUX_REQ          0
+#endif
+#if IWM_ASSOC_LINUX_REQ
+#define IWM_ASSOC_FRAME_MAX          320U   /* Linux sent 262; largest possible: 306 */
+#else
 #define IWM_ASSOC_FRAME_MAX          192U   /* was 160; 5 GHz + RSN + HT: 155 */
+#endif
 #define IWM_ASSOC_SEC_MAX            48U
 #define IWM_ASSOC_COMEBACK_MAX       3U     /* d115: status 30 retries */
 #define IWM_ASSOC_COMEBACK_MIN_MS    200UL
@@ -283,6 +304,13 @@ uint16_t iwm_assoc_build_addba_request(struct iwm_assoc *as, uint8_t tid,
                                        uint8_t dialog, uint16_t ssn,
                                        uint16_t window, int amsdu,
                                        uint8_t *out, uint16_t cap);
+/* d140: DELBA for tid to the AP; initiator 0 = this station is the
+ * recipient of the agreement.  Reason e.g. IWM_80211_REASON_QSTA_TIMEOUT.
+ * Returns 30 (the frame length) or 0. */
+#define IWM_80211_REASON_QSTA_TIMEOUT 39U
+uint16_t iwm_assoc_build_delba(struct iwm_assoc *as, uint8_t tid,
+                               int initiator, uint16_t reason, uint8_t *out,
+                               uint16_t cap);
 uint16_t iwm_assoc_build_sa_query(struct iwm_assoc *as, uint8_t action,
                                   const uint8_t trans[2], uint8_t *out,
                                   uint16_t cap);

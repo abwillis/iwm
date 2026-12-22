@@ -5,12 +5,9 @@
   `COPILOT_OS2_START_HERE`; miniddk takes precedence over ddk.
 - Intel hardware behavior: current Linux iwlwifi and BSD iwm sources routed
   by `COPILOT_OS2_IWM_LINUX_BSD_INDEX`.
-- MultiMac and MultiMac1: historical OS/2 pattern references only. They are
-  not includes, link inputs or build prerequisites. `MMROOT` is not used and
-  `os2/iwm_multimac_glue.c` is removed.
 
 ## Layers
-- `core/` (portable, host-tested, no OS/2/Linux/BSD/MultiMac headers):
+- `core/` (portable, host-tested, no OS/2/Linux/BSD headers):
   device table, firmware stream, firmware store + TLV catalog
   (`iwm_fw_image`), CSR helpers, interrupt-cause decode, 32-bit DMA and ring
   arithmetic (`iwm_transport`), GenMAC OIDs, NDIS-neutral hooks.

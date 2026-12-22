@@ -53,7 +53,7 @@ IWM_VER_MAJOR = 1
 IWM_VER_MINOR = 0
 !endif
 !ifndef IWM_VER_BUILD
-IWM_VER_BUILD = 136
+IWM_VER_BUILD = 146
 !endif
 IWM_VERSION = $(IWM_VER_MAJOR).$(IWM_VER_MINOR).$(IWM_VER_BUILD)
 IWM_VER_DEFS = -dIWM_VER_MAJOR=$(IWM_VER_MAJOR) -dIWM_VER_MINOR=$(IWM_VER_MINOR) -dIWM_VER_BUILD=$(IWM_VER_BUILD)
@@ -69,7 +69,7 @@ BLDLEVEL_CMD = tools\bldlevel.cmd
 # major.minor here must match SSIDCON_SRC_MAJOR/MINOR in tools\ssidconnect.c;
 # the compiler stops with an error when they differ.
 SSIDCON_VER_MAJOR = 0
-SSIDCON_VER_MINOR = 17
+SSIDCON_VER_MINOR = 19
 SSIDCON_VERSION = $(SSIDCON_VER_MAJOR).$(SSIDCON_VER_MINOR).$(IWM_VER_BUILD)
 SSIDCON_VER_DEFS = -dSSIDCON_VER_MAJOR=$(SSIDCON_VER_MAJOR) -dSSIDCON_VER_MINOR=$(SSIDCON_VER_MINOR)
 IWMFWLD_BLD_DESC = IWMFWLD firmware loader for IWM32
@@ -259,7 +259,6 @@ $(SSIDCON_LNK): makefile.wat $(BLDLEVEL_CMD) $(SC_OBJS)
 $(DRIVER): $(R0_OBJS) $(LNKFILE)
     $(LINK) @$(LNKFILE)
 
-# Same step as multimac tools\Makefile.mif: mkmsgf $(TARGET).acs $(TARGET).msg
 $(MSGFILE): $(MSGSRC)
     $(MKMSGF) $(MSGSRC) $@
 

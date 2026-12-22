@@ -487,6 +487,17 @@ int main(void)
                (get16(rsp + 27) & 3U) == 3U &&
                ((get16(rsp + 27) >> 6) & 0x3ffU) == 64U &&
                get16(rsp + 31) == 0x3210U);
+        /* d140: DELBA as recipient (initiator 0), TID 5, reason 39 */
+        l = iwm_assoc_build_delba(&as, 5, 0, IWM_80211_REASON_QSTA_TIMEOUT,
+                                  rsp, sizeof(rsp));
+        assert(l == 30 && rsp[0] == IWM_FC0_ACTION &&
+               memcmp(rsp + 4, AP1, 6) == 0 && memcmp(rsp + 16, AP1, 6) == 0 &&
+               rsp[24] == 3 && rsp[25] == IWM_80211_BA_DELBA &&
+               get16(rsp + 26) == 0x5000U && get16(rsp + 28) == 39U);
+        assert(iwm_assoc_build_delba(&as, 1, 1, 1, rsp, sizeof(rsp)) == 30 &&
+               get16(rsp + 26) == 0x1800U);
+        assert(iwm_assoc_build_delba(&as, 16, 0, 1, rsp, sizeof(rsp)) == 0 &&
+               iwm_assoc_build_delba(&as, 1, 0, 1, rsp, 29) == 0);
         memset(req, 0, sizeof(req));
         req[0] = IWM_FC0_ACTION;
         memcpy(req + 4, OWN, 6);

@@ -87,13 +87,28 @@
 /* d87 receive A-MPDU reorder storage.  The AP in d86 requests two 64-frame
  * agreements (TID 5 and TID 0); two concurrent sessions cover them.  Frame
  * bytes live in a separately allocated block so the OS/2 64 KB DGROUP does
- * not grow by 194 KB. */
-#define IWM_DATA_BA_SESSIONS       2U
+ * not grow by 194 KB.
+ * d140: four sessions.  check1.log: TID 5 and TID 0 took both slots at
+ * association and carried 37 frames; the AP's 52 requests for TID 1, which
+ * carried the -R download, were all declined ("slots"), so every frame of
+ * it arrived without a block-ack agreement.  -dIWM_DATA_BA_SESSIONS=2 for
+ * the d139 storage (195 KB; four take 389 KB).  The usable count follows
+ * the size of the storage bound (iwm_data_reorder_bind()), so the OS layer
+ * can fall back to a smaller block. */
+#ifndef IWM_DATA_BA_SESSIONS
+#define IWM_DATA_BA_SESSIONS       4U
+#endif
 #define IWM_DATA_BA_WINDOW_MAX     64U
 #define IWM_DATA_REORDER_TIMEOUT_US 100000UL
-#define IWM_DATA_REORDER_BYTES     ((IWM_DATA_BA_SESSIONS * \
-                                     IWM_DATA_BA_WINDOW_MAX + 1U) * \
-                                    IWM_DATA_ETH_MAX)
+/* storage for n sessions: n windows plus the one spare frame */
+#define IWM_DATA_REORDER_BYTES_N(n) (((n) * IWM_DATA_BA_WINDOW_MAX + 1U) * \
+                                     IWM_DATA_ETH_MAX)
+#define IWM_DATA_REORDER_BYTES     IWM_DATA_REORDER_BYTES_N(IWM_DATA_BA_SESSIONS)
+/* d140: a session that has had no frame for this long may be given to a
+ * new agreement when all are in use (iwm_data_ba_idlest()). */
+#ifndef IWM_DATA_BA_IDLE_US
+#define IWM_DATA_BA_IDLE_US        500000UL
+#endif
 #define IWM_REORDER_EMPTY          0U
 #define IWM_REORDER_BUFFERED       1U
 #define IWM_REORDER_READY          2U
@@ -118,6 +133,8 @@ struct iwm_reorder_session {
     uint8_t amsdu_open;
     uint8_t amsdu_idx;
     uint16_t amsdu_sn;
+    uint32_t last;            /* d140: device time of its last frame / start */
+    uint32_t frames;          /* d140: frames of its TID since start */
     struct iwm_reorder_slot slot[IWM_DATA_BA_WINDOW_MAX];
 };
 
@@ -168,6 +185,8 @@ struct iwm_data {
     uint32_t eapol_rate;
     uint8_t *reorder_mem;
     uint32_t reorder_size;
+    unsigned reorder_n;       /* d140: sessions the bound storage holds */
+    uint32_t rx_now;          /* d140: device time of the last data frame */
     struct iwm_reorder_session reorder[IWM_DATA_BA_SESSIONS];
     uint32_t reorder_ready_order;
     uint32_t reorder_queued;
@@ -196,6 +215,13 @@ struct iwm_data {
     uint16_t reorder_old_head[8];
     uint8_t reorder_old_flag[8];   /* bit 0 Retry, bit 1 A-MSDU present */
     uint32_t rx_amsdu_sub;    /* d98: subframes 2..n delivered with their SN */
+    /* d137: unicast data received from the AP by rate (descriptor
+     * rate_n_flags), one count per MPDU (A-MSDU subframe 0 only).  Cleared
+     * by iwm_data_link(). */
+    struct iwm_rate_hist rx_rates;
+    /* d141: 1 while associated on 5 GHz (iwm_data_set_band()).  Selects
+     * the data TX flags: no Bluetooth priority bits on 5 GHz. */
+    uint8_t band5;
 };
 
 /* Class of an Ethernet frame for the EAPOL counters: 0 not EAPOL (ethertype
@@ -233,6 +259,17 @@ uint8_t iwm_data_eapol_class(const uint8_t *eth, uint16_t len,
 #define IWM_DATA_TXCMD_FLAGS_OFF 4U
 #define IWM_DATA_TXCMD_RATE_OFF  12U
 #define IWM_DATA_TX_FLG_ACK      0x00000008UL
+/* d141: TX_CMD_FLG_BT_PRIO (tx_flags bits 11-12).  The data template's 0x818
+ * is a 2.4 GHz Linux capture, priority 1 in bits 11-12.  The Linux capture on
+ * the 5 GHz 160 MHz BSS (iperf3 upload 959 Mbit/s) sent every data frame with
+ * 0x18 (0x19 with PROT_REQUIRE above the RTS threshold): no BT priority on
+ * 5 GHz.  This driver sent 0x818 on every band, and on that BSS its VHT
+ * aggregates were almost never acknowledged.  1 = old behaviour (keep the
+ * BT priority bits on 5 GHz). */
+#define IWM_DATA_TX_FLG_BT_PRIO  0x00001800UL
+#ifndef IWM_DATA_5G_BT_PRIO
+#define IWM_DATA_5G_BT_PRIO      0
+#endif
 #define IWM_DATA_EAPOL_RATE_DEF  0x0000800dUL   /* OFDM 6M, antenna B */
 
 void iwm_data_init(struct iwm_data *d, struct iwm_tx_transport *tx);
@@ -243,6 +280,9 @@ void iwm_data_unlink(struct iwm_data *d);
 /* The association announced a security element (WPA / WPA2).  Call after
  * iwm_data_link(); until a pairwise key follows only EAPOL is transmitted. */
 void iwm_data_set_secure(struct iwm_data *d, int secure);
+/* d141: band of the associated BSS (1 = 5 GHz).  Call after iwm_data_link();
+ * kept until the next call. */
+void iwm_data_set_band(struct iwm_data *d, int band5);
 /* Pairwise CCMP key accepted by the firmware (iwm_sta_set_key()); the packet
  * number restarts.  Returns IWM_EINVAL for a key id above 3. */
 int iwm_data_set_ptk(struct iwm_data *d, const uint8_t key[16], uint8_t keyid);
@@ -261,6 +301,13 @@ int iwm_data_reorder_bind(struct iwm_data *d, void *memory, uint32_t size);
 int iwm_data_ba_start(struct iwm_data *d, uint8_t tid, uint16_t ssn,
                       uint16_t window);
 void iwm_data_ba_stop(struct iwm_data *d, uint8_t tid);
+/* d140: with every usable session active, the TID of the one whose last
+ * frame (or start) is longest ago, if that is at least min_idle_us before
+ * the last data frame received (rx_now).  IWM_OK and *tid when found,
+ * IWM_EBUSY when every session is busier, IWM_ENODEV when a session is
+ * free (nothing to evict). */
+int iwm_data_ba_idlest(const struct iwm_data *d, uint32_t min_idle_us,
+                       uint8_t *tid);
 /* Copy the oldest frame released by any reorder session. */
 int iwm_data_reorder_next(struct iwm_data *d, uint8_t *eth, uint16_t cap,
                           uint16_t *eth_len);

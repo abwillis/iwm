@@ -8,7 +8,7 @@ struct iwm_adapter;
 
 /*
  * Target bridge. Every callback is implemented on OS/2 from verified miniddk
- * declarations (miniddk before ddk). No OS/2, MultiMac or DDK header is
+ * declarations (miniddk before ddk). No OS/2 or DDK header is
  * included here, so the attach/rollback ordering is host-testable.
  *
  *   pci_attach     find the PCI function, enable memory + bus master

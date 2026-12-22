@@ -1,5 +1,22 @@
 # Changes
 
+## 0.19
+
+- `/STATUS` now also shows the adapter's MAC address, the security of the current association, the supplicant that handles it, and the key and handshake state:
+  - **Security**: open, WPA-Personal, WPA2-Personal (PSK), WPA2-Enterprise (802.1X), or WPA3-Personal (SAE), read from the security element the association request announced (`OID_802_11_ASSOCIATION_INFORMATION`). **Ciphers** (pairwise and group) and **PMF** (required, capable, not used) come from the same element.
+  - **Supplicant**: `driver (internal supplicant)` when the driver's own supplicant (`/IWPA`) runs the association; `WPA_SUPPLICANT.EXE (inferred; ...)` when the link is secured and the driver's supplicant is off or idle; `none needed (open network)`. The driver has no GET for the 802.1X state WPA_SUPPLICANT.EXE sets, so the external supplicant is inferred and the process itself is not checked.
+  - **Keys**: whether the pairwise key is installed (`OID_802_11_ENCRYPTION_STATUS`). **Handshake**, **Last error** and **SAE error** show the driver supplicant's state, counters and last failure while it runs the association.
+  - **Last AP drop** and **AP drops**: the AP's last deauthentication or disassociation with its reason, and how many the driver has seen since it loaded (driver d112 or later), shown with the link up or down. With the link down and the driver's supplicant configured, **Supplicant** says which one is set for the next connection.
+- Started with no arguments, SSIDCONNECT prints the help text on stdout and exits 0, like `/?`, `/H` and `/HELP` (it printed it on stderr as a usage error before). Real usage errors still go to stderr.
+- Simulator: `SSIDCONNECT_SIM_SEC=open|wpa|wpa2|wpa3|wpa2ent|wpa2sha256|none`, `SSIDCONNECT_SIM_SUPP=internal`, `SSIDCONNECT_SIM_NOKEY=1`, `SSIDCONNECT_SIM_NOASSOC=1`, `SSIDCONNECT_SIM_DROP=1`, `SSIDCONNECT_SIM_IDLE=1`.
+
+## 0.18
+
+- `/STATUS` shows the current connection and changes nothing: whether the radio is on, whether the link is up and, while it is, the SSID, BSSID, band and channel, the current transmit rate in Mbit/s, and the signal level in dBm. It then shows the DHCP client SSIDCONNECT recorded for the interface (`%ETC%\SCD_lanN.DHC`) and the IPv4 address and netmask that `netstat -a` lists for it. `/INT lanN` names the interface; without it the driver's own LAN number is used.
+- `/STATUS` runs before the radio check, so a radio that is switched off is reported and not refused. It can be combined only with `/INT`, `/DEV`, `/QUIET`, `/TIMEOUT`, and `/POLL`.
+- The speed is the rate the driver's rate table currently starts at (OID `OID_GEN_LINK_SPEED`); it is not a measured throughput and it follows rate adaptation. The channel width and the 802.11n/ac/ax mode are not available through any OID the driver answers.
+- Simulator: `SSIDCONNECT_SIM_NETSTAT` (replacement `netstat -a` text), `SSIDCONNECT_SIM_NONETSTAT=1`, `SSIDCONNECT_SIM_NETSTAT_FAIL=1`.
+
 ## 0.17
 
 - `/V` or `/VERSION` prints the version and exits 0, as `/HELP` does. The version is now major.minor.build, where build is the IWM driver build (`IWM_VER_BUILD`) the program was built with, for example `0.17.133`; the help header shows the same string.

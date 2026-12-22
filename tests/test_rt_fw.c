@@ -147,6 +147,23 @@ static void fw_cmd(struct mock_hw *m, uint16_t idx)
         m->scan_cfg_rx = get32(pl + 8);
     } else if (group == 0 && cmd == 0x28) {
         memcpy(m->mac_ctx_mac, pl + 16, 6);
+    } else if (group == 0 && cmd == 0xc8) {
+        /* d145: MCC_UPDATE answer as the 9560 gives it: 16 bytes of header,
+         * then 51 channel entries (220 bytes).  The country and source of the
+         * request are echoed; entry i holds the flags 0x1000 + i. */
+        static uint8_t mr[220];
+        uint32_t k;
+        memset(mr, 0, sizeof(mr));
+        put32(mr, 1);                       /* same channel profile */
+        mr[4] = pl[0];
+        mr[5] = pl[1];
+        mr[6] = 0x3f;
+        mr[7] = pl[2];
+        put32(mr + 12, 51);
+        for (k = 0; k < 51U; ++k)
+            put32(mr + 16U + 4U * k, 0x1000U + k);
+        push(m, cmd, group, seq, mr, sizeof(mr));
+        return;
     } else if (group == 1 && cmd == 0x0d) {
         static uint8_t f[512];
         static const uint8_t ap[6] = { 0xf0, 0x1d, 0x2d, 0x92, 0x32, 0xe5 };
@@ -433,6 +450,48 @@ int main(void)
         assert(hw.groups[11U + i] == (uint8_t)(iwm_rt_post_cmds[i].id >> 8));
     }
     assert(rt.cmd_count == 3U + IWM_RT_POST_CMDS);
+    /* d145: the MCC_UPDATE answers.  The replay asks for "ZZ" (source 0x10)
+     * and sets "00" (source 7); with IWM_MCC_COUNTRY a third update, the
+     * country Linux ended on, follows the scan.  The entries of channels 36,
+     * 40, 44 and 48 (14-17) are kept. */
+    assert(rt.mcc_n == (IWM_MCC_COUNTRY ? 3U : 2U));
+    assert(rt.mcc[0].sent_mcc == 0x5a5aU && rt.mcc[0].sent_source == 0x10U);
+    assert(rt.mcc[1].sent_mcc == 0x3030U && rt.mcc[1].sent_source == 7U);
+    assert(rt.mcc[0].rc == IWM_OK && rt.mcc[0].resp_len == 220U &&
+           rt.mcc[0].status == 1U && rt.mcc[0].mcc == 0x5a5aU &&
+           rt.mcc[0].cap == 0x3fU && rt.mcc[0].source == 0x10U &&
+           rt.mcc[0].n_channels == 51U && rt.mcc[0].flags_n == 4U);
+    assert(rt.mcc[1].mcc == 0x3030U && rt.mcc[1].source == 7U);
+    assert(rt.mcc[0].flags[0] == 0x100eU && rt.mcc[0].flags[1] == 0x100fU &&
+           rt.mcc[0].flags[2] == 0x1010U && rt.mcc[0].flags[3] == 0x1011U);
+    assert(rt.cmd_log[IWM_RT_PRE_CMDS + 9U].id == 0x0c8U &&
+           rt.cmd_log[IWM_RT_PRE_CMDS + 9U].resp_len == 220U &&
+           rt.cmd_log[IWM_RT_PRE_CMDS + 9U].resp0 == 1U &&
+           (rt.cmd_log[IWM_RT_PRE_CMDS + 9U].resp1 & 0xffffU) == 0x5a5aU);
+#if IWM_MCC_COUNTRY
+    assert(rt.mcc[2].sent_mcc == IWM_MCC_COUNTRY &&
+           rt.mcc[2].sent_source == IWM_MCC_SOURCE &&
+           rt.mcc[2].mcc == IWM_MCC_COUNTRY &&
+           rt.mcc[2].flags_n == 4U && rt.mcc[2].flags[3] == 0x1011U);
+    /* it is the last command, after the scan */
+    assert(iwm_rt_post_cmds[IWM_RT_POST_CMDS - 1U].id == 0x0c8U);
+    assert(iwm_rt_post_cmds[IWM_RT_SCAN_IDX].id == 0x10dU &&
+           (iwm_rt_post_cmds[IWM_RT_SCAN_IDX].flags & IWM_RT_SEQ_SCAN));
+    assert(hw.order[11U + IWM_RT_POST_CMDS - 1U] == 0xc8);
+#if IWM_MCC_COUNTRY == 0x5553 && IWM_MCC_SOURCE == 5
+    {
+        /* the 28 bytes Linux sent (capture out-assoc, t=5933.902104) */
+        static const uint8_t linux_us[28] = { 0x53, 0x55, 0x05 };
+        const struct iwm_rt_seq_cmd *u = &iwm_rt_post_cmds[IWM_RT_POST_CMDS - 1U];
+        uint8_t full[28];
+        memset(full, 0, sizeof(full));
+        memcpy(full, u->data, 3);
+        assert(u->len == 28U && memcmp(full, linux_us, 28) == 0);
+    }
+#endif
+#else
+    assert(iwm_rt_post_cmds[IWM_RT_POST_CMDS - 1U].id == 0x10dU);
+#endif
     /* Aux queue pointer goes out immediately before SCD_QUEUE_CFG (#43). */
     assert(hw.order[11U + 4U] == 0x1d && hw.aux_ptr_at == 11U + 4U);
     /* Adapter MAC patched into scan config, MAC context and probe SA. */

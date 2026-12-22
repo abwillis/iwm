@@ -1,0 +1,11 @@
+wmake -f makefile.wat driver IWM_DEFS="-dIWM_LQ_SISO_ANT=1 -dIWM_LQ_MIMO_MAX=0"
+wmake -f makefile.wat driver IWM_DEFS="-dIWM_LQ_SISO_ANT=2 -dIWM_LQ_MIMO_MAX=0"
+wmake -f makefile.wat driver IWM_DEFS=-dIWM_LQ_LDPC=0
+
+
+wmake -f makefile.wat driver IWM_DEFS=-dIWM_CHANNEL_WIDTH_MAX=80
+
+wmake -f makefile.wat driver IWM_VER_BUILD=145 IWM_DEFS=-dIWM_ASSOC_LINUX_REQ=15
+
+wmake -f makefile.wat driver IWM_VER_BUILD=147 IWM_DEFS=-dIWM_MCC_COUNTRY=0x5553
+

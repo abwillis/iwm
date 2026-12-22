@@ -524,10 +524,11 @@ static int send_one(struct iwm_sta *sta, const struct iwm_sta_seq_cmd *c)
  * iwl_mvm_sync_rx_queues_internal) as command 45 of 59; it and all 14 commands
  * after it timed out (15 x 500 ms = the 7501 ms IOCTL) and the firmware never
  * answered anything again.  The command only synchronises several host RX
- * queues and block-ack reorder buffers; this driver has one queue and no
- * block-ack sessions, so it is not sent (IWM_SS_SKIP).  A timeout also ends
- * the set at once, whatever the entry's flags: the command queue is stalled
- * and every further command would just wait out its own 500 ms. */
+ * queues and block-ack reorder buffers; this driver has one RX queue and
+ * keeps its receive reorder buffers on the host (iwm_data), so there is
+ * nothing to synchronise and it is not sent (IWM_SS_SKIP).  A timeout also
+ * ends the set at once, whatever the entry's flags: the command queue is
+ * stalled and every further command would just wait out its own 500 ms. */
 static int run_set(struct iwm_sta *sta, const struct iwm_sta_seq_cmd *t,
                    unsigned n)
 {
@@ -636,13 +637,19 @@ static void lq_eval(struct iwm_sta *sta)
     int has_high = cur > 0U;
     uint32_t cur_tpt = (uint32_t)sr * iwm_rate_kbps(sta->lq[cur]);
     uint32_t low_tpt = 0, high_tpt = 0;
-    int low_ok = 0, high_ok = 0, forced = 0;
+    int low_ok = 0, high_ok = 0, forced = 0, probe;
+    unsigned up_stale = sta->lq_up_stale ? sta->lq_up_stale :
+                        (unsigned)IWM_LQ_STALE_UP;
     ++sta->lq_decisions;
     for (k = 0; k < IWM_STA_LQ_RATES; ++k)
-        if (k != cur && sta->lq_sr[k] >= 0 && ++sta->lq_age[k] > IWM_LQ_STALE)
+        if (k != cur && sta->lq_sr[k] >= 0 &&
+            ++sta->lq_age[k] > (k < cur ? up_stale : (unsigned)IWM_LQ_STALE))
             sta->lq_sr[k] = -1;
     if (!IWM_LQ_ADAPT || sta->lq_pending)
         return;
+    /* d138: first decision on an entry reached by a probe */
+    probe = sta->lq_probe && sta->lq_probe == cur + 1U;
+    sta->lq_probe = 0;
     if (has_low && sta->lq_sr[cur + 1U] >= 0) {
         low_ok = 1;
         low_tpt = (uint32_t)sta->lq_sr[cur + 1U] *
@@ -689,6 +696,20 @@ static void lq_eval(struct iwm_sta *sta)
         }
         action = (int)(best - cur);
     }
+    if (probe) {
+        if (action > 0) {
+            ++sta->lq_probe_fail;
+            up_stale *= 2U;
+            if (up_stale > (unsigned)IWM_LQ_STALE)
+                up_stale = IWM_LQ_STALE;
+        } else {
+            ++sta->lq_probe_ok;
+            up_stale = IWM_LQ_STALE_UP;
+        }
+        sta->lq_up_stale = (uint16_t)up_stale;
+    }
+    if (action < 0 && !high_ok)
+        sta->lq_probe = (uint8_t)cur;           /* entry cur - 1, plus one */
     if (action)
         sta->lq_pending = (int8_t)action;
     else
@@ -805,8 +826,10 @@ static void ba_notif(struct iwm_sta *sta, const uint8_t *payload,
      * kernel source).  d99 counted all txed MPDUs of such a BA as lost.
      * The rate is the one the A-MPDU's TX response reported (Linux:
      * tid_data->rate_n_flags). */
-    if (txed)
+    if (txed) {
         lq_account(sta, sta->lq_agg_rate, done ? txed : 1U, done);
+        iwm_rate_hist_add(&sta->tx_rates, sta->lq_agg_rate, txed, done);
+    }
 }
 
 void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
@@ -923,6 +946,8 @@ void iwm_sta_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
     sta->lq_last_rate = iwm_get_le32(payload + 4);
     lq_single(sta, sta->lq_last_rate, payload[3],
               (iwm_get_le16(payload + 36) & 0xffU) == 1U);
+    iwm_rate_hist_add(&sta->tx_rates, sta->lq_last_rate, 1U,    /* d137 */
+                      (iwm_get_le16(payload + 36) & 0xffU) == 1U ? 1U : 0U);
 }
 
 int iwm_sta_rx_ba_start(struct iwm_sta *sta, uint8_t tid, uint16_t ssn,
@@ -957,6 +982,24 @@ int iwm_sta_rx_ba_start(struct iwm_sta *sta, uint8_t tid, uint16_t ssn,
     sta->ba_rc = IWM_EBUSY;
     sta->ba_pending = 1;
     return IWM_OK;
+}
+
+int iwm_sta_rx_ba_remove(struct iwm_sta *sta, uint8_t tid)
+{
+    static uint8_t cmd[48];
+    uint16_t seq = 0;
+    if (!sta || !sta->tx)
+        return IWM_EINVAL;
+    if (sta->phase != IWM_STP_UP)
+        return IWM_ESTATE;
+    if (tid >= 16U)
+        return IWM_ERANGE;
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = 1;                         /* STA_MODE_MODIFY */
+    cmd[16] = 0;                        /* AP station id */
+    cmd[17] = 0x10;                     /* STA_MODIFY_REMOVE_BA_TID */
+    cmd[29] = tid;                      /* remove_immediate_ba_tid */
+    return iwm_tx_send_cmd(sta->tx, 0x18U, 0, cmd, sizeof(cmd), &seq);
 }
 
 int iwm_sta_rx_ba_result(struct iwm_sta *sta, uint8_t *tid,
@@ -1071,6 +1114,8 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     memset(sta->lq_succ, 0, sizeof(sta->lq_succ));
     memset(sta->lq_sr, 0xff, sizeof(sta->lq_sr));
     memset(sta->lq_age, 0, sizeof(sta->lq_age));
+    sta->lq_up_stale = 0;                        /* d138 */
+    sta->lq_probe = 0;
     sta->lq_agg_rate = 0;
     sta->lq_decisions = 0;
     sta->lq_hold = 0;
@@ -1082,6 +1127,8 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     sta->lq_sf_retries = 0;
     sta->lq_jump = 0;
     sta->lq_floor = 0;                           /* d123 */
+    sta->lq_probe_ok = 0;                        /* d138 */
+    sta->lq_probe_fail = 0;
     sta->ba_notifs = 0;
     sta->ba_mpdus = 0;
     sta->ba_acked = 0;
@@ -1089,6 +1136,7 @@ int iwm_sta_prepare(struct iwm_sta *sta, const struct iwm_scan_result *bss,
     memset(sta->ba_reclaim_hist, 0, sizeof(sta->ba_reclaim_hist));
     sta->ba_all_lost = 0;
     sta->ba_partial = 0;
+    memset(&sta->tx_rates, 0, sizeof(sta->tx_rates));   /* d137 */
     sta->lq_updates = 0;
     sta->lq_down = 0;
     sta->lq_up = 0;
@@ -1402,6 +1450,8 @@ int iwm_sta_rates_from_assoc(struct iwm_sta *sta, const uint8_t *ies,
     memset(sta->lq_succ, 0, sizeof(sta->lq_succ));
     memset(sta->lq_sr, 0xff, sizeof(sta->lq_sr));
     memset(sta->lq_age, 0, sizeof(sta->lq_age));
+    sta->lq_up_stale = 0;                        /* d138 */
+    sta->lq_probe = 0;
     sta->lq_agg_rate = 0;
     if (have_vht && ht_allowed && vht_streams &&
         sta->channel_width >= IWM_STA_PHY_WIDTH_40) {

@@ -226,4 +226,31 @@ void iwm_tx_cmd_done(struct iwm_tx_transport *tx, uint16_t seq);
 void iwm_tx_debug_snapshot(struct iwm_tx_transport *tx,
                            struct iwm_tx_debug *debug);
 
+/* d137: data frames by rate_n_flags class (Linux fw/api/rs.h v1 format, the
+ * bits named in iwm_sta.h): transmitted data MPDUs (iwm_sta) and received
+ * unicast data frames (iwm_data), one association each.  att[] and ok[]
+ * per modulation (legacy CCK/OFDM, HT, VHT): frames sent and acknowledged
+ * (TX), or received in both (RX).  The width, stream, GI, coding and MCS
+ * counters count ok frames of HT/VHT rates only; HT MCS 8-15 count as MCS
+ * 0-7 with two streams.  norate: results that carried no rate (0). */
+#define IWM_RH_LEGACY           0U
+#define IWM_RH_HT               1U
+#define IWM_RH_VHT              2U
+struct iwm_rate_hist {
+    uint32_t att[3];
+    uint32_t ok[3];
+    uint32_t norate;
+    uint32_t bw[4];           /* 20, 40, 80, 160 MHz */
+    uint32_t nss[2];          /* one, two spatial streams */
+    uint32_t sgi;
+    uint32_t ldpc;
+    uint32_t stbc;
+    uint32_t mcs[10];
+    uint32_t last;            /* rate_n_flags of the last frame counted */
+};
+void iwm_rate_hist_add(struct iwm_rate_hist *h, uint32_t rate_n_flags,
+                       uint32_t att, uint32_t ok);
+
 #endif
+
+

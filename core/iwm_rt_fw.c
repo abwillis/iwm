@@ -349,6 +349,38 @@ static uint32_t rt_rx_chains(const struct iwm_rt_fw *rt)
     return rt->adapter->rx_chains ? (fw & rt->adapter->rx_chains) : fw;
 }
 
+/* d145: remember what the firmware said to one MCC_UPDATE: the header and the
+ * flags of the entries IWM_RT_MCC_FLAG_FIRST.. that the response held (the
+ * response length is the real one; the copy in mcc_buf is cut at its size). */
+static void mcc_record(struct iwm_rt_fw *rt, int rc)
+{
+    struct iwm_rt_mcc_rec *m = &rt->mcc[rt->mcc_n++];
+    const uint8_t *b = rt->mcc_buf;
+    uint32_t have, i;
+    memset(m, 0, sizeof(*m));
+    m->sent_mcc = (uint16_t)(g_rt_cmd[0] | (g_rt_cmd[1] << 8));
+    m->sent_source = g_rt_cmd[2];
+    m->rc = (int32_t)rc;
+    if (rc != IWM_OK)
+        return;
+    m->resp_len = rt->rxq->resp_len;
+    have = IWM_MIN((uint32_t)m->resp_len, (uint32_t)IWM_RT_MCC_BUF);
+    if (have < 16U)
+        return;
+    m->status = iwm_get_le32(b);
+    m->mcc = iwm_get_le16(b + 4);
+    m->cap = b[6];
+    m->source = b[7];
+    m->n_channels = iwm_get_le32(b + 12);
+    for (i = 0; i < IWM_RT_MCC_FLAGS; ++i) {
+        uint32_t off = 16U + 4U * (IWM_RT_MCC_FLAG_FIRST + i);
+        if (off + 4U > have || IWM_RT_MCC_FLAG_FIRST + i >= m->n_channels)
+            break;
+        m->flags[i] = iwm_get_le16(b + off);
+        ++m->flags_n;
+    }
+}
+
 /* Send one replayed command: payload from the table (zero-filled past the
  * stored bytes), adapter MAC patched in, result appended to cmd_log.
  * x001: SOC_CONFIGURATION is built from the probed device config instead
@@ -356,6 +388,8 @@ static uint32_t rt_rx_chains(const struct iwm_rt_fw *rt)
 static int send_seq(struct iwm_rt_fw *rt, const struct iwm_rt_seq_cmd *c)
 {
     struct iwm_rt_cmd_rec *r = NULL;
+    uint8_t *rb = rt->scratch;
+    uint16_t rcap = (uint16_t)sizeof(rt->scratch);
     int rc;
     if (c->len > IWM_TX_CMD_MAX_PAYLOAD)
         return IWM_EOVERFLOW;
@@ -401,15 +435,23 @@ static int send_seq(struct iwm_rt_fw *rt, const struct iwm_rt_seq_cmd *c)
     }
     ++rt->cmd_count;
     memset(rt->scratch, 0, 8);
-    rc = cmd_wait(rt, (uint8_t)c->id, (uint8_t)(c->id >> 8), g_rt_cmd, c->len);
+    if (c->id == IWM_RT_CMD_MCC_UPDATE) {       /* d145: keep the whole answer */
+        rb = rt->mcc_buf;
+        rcap = (uint16_t)sizeof(rt->mcc_buf);
+        memset(rb, 0, rcap);
+    }
+    rc = cmd_wait_buf(rt, (uint8_t)c->id, (uint8_t)(c->id >> 8), g_rt_cmd,
+                      c->len, rb, rcap);
     if (r) {
         r->rc = (int32_t)rc;
         if (rc == IWM_OK) {
             r->resp_len = rt->rxq->resp_len;
-            r->resp0 = iwm_get_le32(rt->scratch);
-            r->resp1 = iwm_get_le32(rt->scratch + 4);
+            r->resp0 = iwm_get_le32(rb);
+            r->resp1 = iwm_get_le32(rb + 4);
         }
     }
+    if (c->id == IWM_RT_CMD_MCC_UPDATE && rt->mcc_n < IWM_RT_MCC_REC)
+        mcc_record(rt, rc);
     return rc;
 }
 
@@ -543,6 +585,7 @@ int iwm_rt_fw_run(struct iwm_rt_fw *rt)
     rt->phydb_skipped = 0;
     rt->phydb_bytes = 0;
     rt->cmd_count = 0;
+    rt->mcc_n = 0;                                    /* d145 */
     rt->hist_n = 0;
     rt->hist_lost = 0;
     rt->rxq->notif_cb = on_notif;
@@ -662,7 +705,7 @@ int iwm_rt_fw_scan(struct iwm_rt_fw *rt)
     if ((rt->stage != IWM_RT_SCAN_DONE && rt->stage != IWM_RT_SCAN_WAIT) ||
         !rt->adapter->mac_valid)
         return IWM_ESTATE;
-    c = &iwm_rt_post_cmds[IWM_RT_POST_CMDS - 1U];
+    c = &iwm_rt_post_cmds[IWM_RT_SCAN_IDX];     /* d145: not always the last */
     if (!(c->flags & IWM_RT_SEQ_SCAN))
         return IWM_EINVAL;
     scan_reset(rt);

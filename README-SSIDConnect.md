@@ -258,6 +258,39 @@ driver refuses while `/RADIO off` is in force. Stop a running
 `WPA_SUPPLICANT.EXE` before `/RADIO off`; otherwise its association attempts
 are refused and logged until it is stopped or the radio is switched on.
 
++## Status mode (`/STATUS`, 0.18; security details 0.19)
+
+Show the current connection without changing anything:
+
+```text
+ssidconnect.exe /STATUS [/INT lanN]
+```
+
+Example output:
+
+```text
+SSIDCONNECT: current connection status.
+Radio:        on
+Link:         connected
+SSID:         LWGuest
+BSSID:        02:11:22:33:44:55
+Channel:      5 GHz, channel 36 (5180 MHz)
+Speed:        866.7 Mbit/s (current transmit rate)
+Signal:       -52 dBm
+DHCP:         DHCLIENT.EXE (started by SSIDCONNECT on lan1)
+IP address:   192.168.4.42  netmask 255.255.252.0  (lan1)
+```
+
+- **Radio** is the state of the driver's radio switch (`/RADIO`). `/STATUS` runs before the radio check, so a radio that is off is reported.
+- **Link, SSID, BSSID, Channel, Speed, Signal** come from the driver. While the link is down only Radio, Link, DHCP, and IP address are shown.
+- **Channel** is read from the driver's scan cache entry for the associated BSS; no scan is started. If the BSS is not in the cache, only the band is shown.
+- **Speed** is the rate the driver's rate table currently starts at. It follows rate adaptation and is not a measured throughput or the receive rate.
+- **Signal** is the driver's averaged received signal level of the AP in dBm.
+- **DHCP** shows the client SSIDCONNECT recorded in `%ETC%\SCD_lanN.DHC` when it started DHCP and that `/SD` has not cleared. It does not prove the client is still running, and it says nothing about a client started by hand or an address set by hand.
+- **IP address** comes from `netstat -a` (`NETSTAT.EXE` must be on `PATH`), which lists one `addr ... Interface N mask ...` line per address. The line whose Interface number is the interface's LAN number is shown; the loopback is ignored. The interface is `/INT`, else the LAN number the driver reports. If no line matches but the output holds exactly one other address, that address is shown with its Interface number, so a different numbering is visible and not hidden.
+
+`/STATUS` cannot be combined with `/SSID`, `/SCAN`, `/DISC`, `/RADIO`, `/SD`, `/DHCP`, `/NOSCAN`, `/BSSID`, or WPA options. `/INT`, `/DEV`, and `/QUIET` remain available; `/QUIET` only removes the heading line. The exit code is 0 whenever the status could be read, including when the link is down.
+
 ## Scan mode
 
 Request a driver scan and display the resulting SSIDs:
@@ -372,10 +405,12 @@ ssidconnect.exe /SSID "name" /INT lanN /WPACONF file
 ssidconnect.exe /SSID "name" /DISC [options]
 ssidconnect.exe /SSID "name" /DISC /INT lanN /SD [options]
 ssidconnect.exe /SCAN [/NOSCAN] [options]
+ssidconnect.exe /STATUS [/INT lanN] [options]
 ssidconnect.exe /RADIO off [/INT lanN /SD] [options]
 ssidconnect.exe /RADIO on [connect options]
 
 /SCAN                   List SSIDs; not with /SSID, /INT, /DISC, or /SD
+/STATUS                 Show radio, link, SSID, channel, speed, signal, DHCP client, IP
 /DISC                   Disassociate; /INT is allowed only together with /SD
 /RADIO on|off           Radio switch (IWM d127+); off: /INT only with /SD
 /DEV device             Default: \DEV\WRND32$
@@ -413,9 +448,9 @@ The driver-reported LAN number is queried. A mismatch with `/INT` produces a war
 
 | Code | Meaning |
 |---:|---|
-| 0 | Scan displayed, association/DHCP completed, disassociation confirmed, radio switched, or `/DHCP none` |
+| 0 | Scan or status displayed, association/DHCP completed, disassociation confirmed, radio switched, or `/DHCP none` |
 | 1 | Invalid command line |
-| 2 | Driver open/type failure; `/RADIO` with a driver that has no radio switch |
+| 2 | Driver open/type failure; `/STATUS` when the link status cannot be read; `/RADIO` with a driver that has no radio switch |
 | 3 | Scan/link request, WPA configuration, or supplicant launch failed; SSID mismatch; radio switch not confirmed; radio disabled without `/RADIO on` |
 | 4 | Association, disassociation, or `/RADIO off` link-down acknowledgement timed out |
 | 5 | Link operation succeeded, but DHCP cleanup prerequisites or client launch failed |

@@ -71,6 +71,16 @@ static const uint8_t post_49[28] = {
     0x30, 0x30, 0x07,
 };
 
+#if IWM_MCC_COUNTRY
+/* d145: the last MCC_UPDATE of the Linux start-up (capture out-assoc, after
+ * the first scan): country "US" = 53 55, source 5, zeros.  The country and
+ * source come from IWM_MCC_COUNTRY and IWM_MCC_SOURCE. */
+static const uint8_t post_mcc[28] = {
+    (uint8_t)(IWM_MCC_COUNTRY & 0xff), (uint8_t)((IWM_MCC_COUNTRY >> 8) & 0xff),
+    (uint8_t)IWM_MCC_SOURCE,
+};
+#endif
+
 /* #50 0x10c SCAN_CFG_CMD (UMAC) */
 static const uint8_t post_50[88] = {
     0x09, 0xef, 0x02, 0xcc, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
@@ -221,4 +231,8 @@ const struct iwm_rt_seq_cmd iwm_rt_post_cmds[IWM_RT_POST_CMDS] = {
     { 0x003U, 0U, NULL, IWM_RT_SEQ_NO_MAC, 0U },
     { 0x003U, 0U, NULL, IWM_RT_SEQ_NO_MAC, 0U },
     { 0x10dU, 1688U, post_59, 506U, IWM_RT_SEQ_SCAN },
+#if IWM_MCC_COUNTRY
+    { 0x0c8U, 28U, post_mcc, IWM_RT_SEQ_NO_MAC, IWM_RT_SEQ_NONFATAL },
+#endif
 };
+

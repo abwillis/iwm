@@ -529,9 +529,10 @@ int main(void)
     teardown_all();
     setup();
     /* d96: the fradypondfarms AP (channel 36, HT secondary above, VHT
-     * width 1, CCFS0 42, CCFS1 50).  Default build: 80 MHz, position 1 (the
-     * O1 log's width 2).  -dIWM_CHANNEL_WIDTH_MAX=160: width 3, position 3,
-     * the Linux 160 MHz capture's PHY context. */
+     * width 1, CCFS0 42, CCFS1 50).  Default build (IWM_CHANNEL_WIDTH_MAX
+     * 160): width 3, position 3, the Linux 160 MHz capture's PHY context.
+     * -dIWM_CHANNEL_WIDTH_MAX=80: 80 MHz, position 1 (the O1 log's width
+     * 2). */
     bss = bss_at(5180000UL);
     memset(bss.ies, 0, 12);
     bss.ies[12] = 61; bss.ies[13] = 22; bss.ies[14] = 36; bss.ies[15] = 5;
@@ -753,6 +754,15 @@ int main(void)
         assert(iwm_sta_rx_ba_result(&sta, &tid, &status) == IWM_OK &&
                tid == 5 && status == 1 && !sta.ba_done);
         assert(iwm_sta_rx_ba_start(&sta, 8, 0, 65) == IWM_ERANGE);
+        /* d140: remove the firmware agreement for TID 5, fire and forget */
+        before = hw.cmds;
+        assert(iwm_sta_rx_ba_remove(&sta, 5) == IWM_OK &&
+               hw.cmds == before + 1U && hw.ids[before] == 0x18 &&
+               hw.last_sta[0] == 1 && hw.last_sta[16] == 0 &&
+               hw.last_sta[17] == 0x10 && hw.last_sta[28] == 0 &&
+               hw.last_sta[29] == 5 && !sta.ba_pending && !sta.ba_done);
+        assert(iwm_rx_drain(&q) == IWM_OK && !sta.ba_done);
+        assert(iwm_sta_rx_ba_remove(&sta, 16) == IWM_ERANGE);
     }
 
     /* d88 transmit BA: Linux's ADD_STA modify clears TID 0 from the disable
@@ -873,13 +883,30 @@ int main(void)
         ba[24] = 64;
         ba[25] = 0;
         before = sta.lq_hold;
-        iwm_sta_notif(&sta, IWM_STA_CMD_BA_NOTIF, 0, 0, ba, sizeof(ba));
+        {
+            /* d137: the rate histogram counts every MPDU of the BA at the
+             * aggregate's rate: 64 sent, none acked, then 64 of 64. */
+            uint32_t att = sta.tx_rates.att[IWM_RH_VHT];
+            uint32_t ok = sta.tx_rates.ok[IWM_RH_VHT];
+            assert(sta.lq[0] & IWM_RATE_VHT);
+            iwm_sta_notif(&sta, IWM_STA_CMD_BA_NOTIF, 0, 0, ba, sizeof(ba));
+            assert(sta.tx_rates.att[IWM_RH_VHT] == att + 64U &&
+                   sta.tx_rates.ok[IWM_RH_VHT] == ok &&
+                   sta.tx_rates.last == sta.lq[0]);
+        }
         assert(sta.lq_att[0] == 1 && sta.lq_succ[0] == 0);
         ba[25] = 64;
-        iwm_sta_notif(&sta, IWM_STA_CMD_BA_NOTIF, 0, 0, ba, sizeof(ba));
+        {
+            uint32_t ok = sta.tx_rates.ok[IWM_RH_VHT];
+            iwm_sta_notif(&sta, IWM_STA_CMD_BA_NOTIF, 0, 0, ba, sizeof(ba));
+            assert(sta.tx_rates.ok[IWM_RH_VHT] == ok + 64U);
+        }
         iwm_sta_notif(&sta, IWM_STA_CMD_BA_NOTIF, 0, 0, ba, sizeof(ba));
         assert(sta.lq_sr[0] == 99 && sta.lq_pending == 0 &&
                sta.lq_hold == before + 1U);
+        /* d138: that was the first decision after the probe up: it held */
+        assert(sta.lq_probe_ok == 1U && sta.lq_probe_fail == 0U &&
+               sta.lq_up_stale == IWM_LQ_STALE_UP && sta.lq_probe == 0);
         /* an aggregate sent at a fallback entry counts there */
         put32(tr + 4, sta.lq[2]);
         iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(2), tr, sizeof(tr));
@@ -924,6 +951,65 @@ int main(void)
         ba[25] = 70;                      /* done > txed is clamped */
         iwm_sta_notif(&sta, IWM_STA_CMD_BA_NOTIF, 0, 0, ba, 25);  /* short */
         assert(sta.lq_att[5] == 0);
+#if IWM_LQ_STALE_UP < IWM_LQ_STALE
+        /* d138: check.log.  Head 1 (NSS2 MCS 8) after one window of 66 % at
+         * entry 0; entry 2 measured at 99 %.  Clean windows at entry 1 hold
+         * while entry 0's 66 % is current; after IWM_LQ_STALE_UP decisions
+         * it is forgotten and entry 0 is probed (d137: after 256). */
+        {
+            unsigned d;
+            uint32_t pf = sta.lq_probe_fail;
+            sta.lq_start = 1;
+            sta.lq_pending = 0;
+            sta.lq_up_stale = 0;
+            sta.lq_probe = 0;
+            memset(sta.lq_att, 0, sizeof(sta.lq_att));
+            memset(sta.lq_succ, 0, sizeof(sta.lq_succ));
+            memset(sta.lq_sr, 0xff, sizeof(sta.lq_sr));
+            memset(sta.lq_age, 0, sizeof(sta.lq_age));
+            sta.lq_sr[0] = 66;
+            sta.lq_sr[2] = 99;
+            memset(tr, 0, sizeof(tr));
+            tr[0] = 1;
+            put32(tr + 4, sta.lq[1]);
+            put16(tr + 36, 0x0201);
+            for (d = 0; d < IWM_LQ_STALE_UP; ++d) {
+                for (k = 0; k < IWM_LQ_WINDOW; ++k)
+                    iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(k & 0x3fU), tr,
+                                  sizeof(tr));
+                assert(sta.lq_pending == 0 && sta.lq_sr[0] == 66);
+                sta.lq_age[2] = 0;           /* keep entry 2 current */
+            }
+            for (k = 0; k < IWM_LQ_WINDOW; ++k)
+                iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(k & 0x3fU), tr,
+                              sizeof(tr));
+            assert(sta.lq_sr[0] == -1 && sta.lq_pending == -1 &&
+                   sta.lq_probe == 1);
+            assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+                   sta.lq_start == 0);
+            lq_ack(&sta);
+            /* the probe fails (66 % again): straight back down, and the
+             * next probe waits twice as long */
+            put32(tr + 4, sta.lq[0]);
+            for (k = 0; k < IWM_LQ_WINDOW; ++k) {
+                tr[3] = (k % 3U) == 0U ? 1U : 0U;
+                if (tr[3])
+                    put32(tr + 4, sta.lq[1]);
+                else
+                    put32(tr + 4, sta.lq[0]);
+                iwm_sta_notif(&sta, IWM_TX_CMD_TX, 0, DQS(k & 0x3fU), tr,
+                              sizeof(tr));
+            }
+            assert(sta.lq_pending > 0 && sta.lq_probe_fail == pf + 1U &&
+                   sta.lq_up_stale == 2U * IWM_LQ_STALE_UP);
+            assert(iwm_sta_rate_adapt_poll(&sta) == IWM_OK &&
+                   sta.lq_start >= 1);
+            lq_ack(&sta);
+            tr[3] = 0;
+            sta.lq_up_stale = 0;
+            sta.lq_probe = 0;
+        }
+#endif
         sta.lq_start = 0;
         sta.lq_pending = 0;
         memset(sta.lq_att, 0, sizeof(sta.lq_att));
@@ -1156,6 +1242,13 @@ int main(void)
         assert(get32(db + 8) == (0x818UL | IWM_TX_FLG_MH_PAD) &&
                get32(db + 16) == 0 &&
                get16(db + 4 + 52) == 0);
+        /* d141: 5 GHz data without the BT priority bits, as Linux sends it */
+        iwm_data_set_band(&d, 1);
+        assert(iwm_data_tx(&d, eth, 60) == IWM_OK);
+        db += IWM_TX_FRAME_BUF_SIZE;
+        assert(get32(db + 8) == ((IWM_DATA_5G_BT_PRIO ? 0x818UL : 0x18UL) |
+                                 IWM_TX_FLG_MH_PAD));
+        iwm_data_set_band(&d, 0);
         /* d73: encrypted data: MH size counts the CCMP header (Linux 0x3100),
          * the pad stays after the 26-byte header, the CCMP header follows */
         {

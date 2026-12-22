@@ -13,7 +13,7 @@ The project also includes IDs/configuration aliases for the 3160, 3165, 3168, 72
 ## Architecture
 
 - `core/` — portable device selection, firmware stream validation, CSR bring-up subset, DMA ring planning, GenMAC OIDs and NDIS-neutral packet hooks.
-- `os2/` — OS/2-only boundary for DevHelp, PCI, selectors, interrupt registration, request packets and MultiMac NDIS glue.
+- `os2/` — OS/2-only boundary for DevHelp, PCI, selectors, interrupt registration, request packets and NDIS glue.
 - `tools/iwmfwld.c` — ring-3 firmware loader. It computes CRC32 and transfers the selected Intel `.ucode` file with BEGIN/DATA/COMMIT IOCTLs instead of embedding a large image in a 16-bit data segment.
 - `tools/ssidconnect.c` — open-network test CLI and SSID scanner. It accepts OS/2 `/OPTION` or `-OPTION` forms, can refresh/list the GenMAC scan cache, or set an SSID, wait for the driver link acknowledgement, optionally reset stale classic DHCP state, and start DHCP on the requested `lanN` interface.
 - `install/` — CONFIG.SYS, PROTOCOL.INI, NIF and STARTUP.CMD templates.
@@ -50,7 +50,7 @@ This does not build an OS/2 driver. It verifies the portable core before target 
 1. Install Open Watcom 2.0 and NASM.
 2. Use `Microsoft Copilot Chat Files/OS2Stuff`, starting with `COPILOT_OS2_START_HERE`, as the OS/2 reference; miniddk takes precedence over ddk. `MMROOT` is not used.
 3. Run `build-ring3.cmd` to build `IWMFWLD.EXE`.
-4. Implement the callbacks in `include/iwm_os2_adapter.h` from verified miniddk declarations. MultiMac and MultiMac1 are historical OS/2 pattern references only, not includes, link inputs or build prerequisites. See `docs/REFACTOR.md`.
+4. Implement the callbacks in `include/iwm_os2_adapter.h` from verified miniddk declarations. 
 5. Build the mixed 16/32-bit Drv32 driver with `wmake -f makefile.wat driver`; the supplied link file keeps the 16-bit strategy header and 32-bit core segments separate.
 
 ## First useful hardware milestone

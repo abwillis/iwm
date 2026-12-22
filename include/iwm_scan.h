@@ -11,6 +11,7 @@
 #define IWM_RX_MPDU_DESC_SIZE        48U
 #define IWM_RX_MPDU_LEN_OFF          0U
 #define IWM_RX_MPDU_STATUS_OFF       12U
+#define IWM_RX_MPDU_RATE_OFF         28U   /* d137: rate_n_flags, le32 */
 #define IWM_RX_MPDU_ENERGY_A_OFF     32U
 #define IWM_RX_MPDU_ENERGY_B_OFF     33U
 #define IWM_RX_MPDU_CHANNEL_OFF      34U
