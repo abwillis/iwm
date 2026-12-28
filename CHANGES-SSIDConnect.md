@@ -1,5 +1,18 @@
 # Changes
 
+## 0.21
+
+- `/GATEWAY a.b.c.d` (`/GW`) with `/IP`: after `ifconfig`, `route delete default` (failure ignored) and `route add default a.b.c.d -hopcount 1`. The gateway must be another host address in the `/IP` subnet.
+- `/NAMESERVER a.b.c.d` (`/DNS`, up to three) with `/IP`: replaces the `nameserver` lines of `%ETC%\RESOLV2` and keeps all other lines; written as `RESOLV2.SCN`, moved into place, previous file kept as `RESOLV2.SCB`.
+- Either failure exits with code 5 after the address has been set.
+- Simulator: `SSIDCONNECT_SIM_ROUTE_FAIL=1`.
+
+## 0.20
+
+- `/IP a.b.c.d /NETMASK a.b.c.d` (`/MASK` accepted) sets a static IPv4 address instead of starting DHCP. After the association is confirmed the `/SD` cleanup runs (recorded DHCP client stopped, `ifconfig lanN down`, `ifconfig lanN delete`), then `ifconfig lanN a.b.c.d netmask m.m.m.m up`. No default route or name server is set. A failing `ifconfig` exits with code 5.
+- Both options are required together; the netmask must be contiguous and the address a unicast host address inside it. They cannot be combined with `/DHCP auto|dhclient|dhcpstrt`, `/SCAN`, `/STATUS`, `/DISC`, or `/RADIO off`.
+- Simulator: `SSIDCONNECT_SIM_IFCONFIG_FAIL=1`.
+
 ## 0.19
 
 - `/STATUS` now also shows the adapter's MAC address, the security of the current association, the supplicant that handles it, and the key and handshake state:

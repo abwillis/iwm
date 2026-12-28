@@ -343,6 +343,45 @@ The selected client is launched as an independent background session after assoc
 
 `/DHCP none` is useful for testing only the driver association acknowledgement.
 
+### Static address
+
+`/IP a.b.c.d /NETMASK a.b.c.d` (`/MASK` is accepted for `/NETMASK`) sets a
+static IPv4 address instead of starting a DHCP client:
+
+```text
+ssidconnect.exe /SSID "Office" /INT lan1 /IWPA /PSK secret123 /IP 192.168.1.50 /NETMASK 255.255.255.0
+```
+
+After the association is confirmed, SSIDCONNECT runs the `/SD` cleanup (stops
+the DHCP client recorded for the interface, `ifconfig lanN down`,
+`ifconfig lanN delete`) so no DHCP client replaces the address later, then
+`ifconfig lanN a.b.c.d netmask m.m.m.m up`. `/SD` is implied. No default
+route and no name server are set.
+
+`/IP` and `/NETMASK` must be given together. The netmask must be contiguous
+and the address must be a unicast host address inside it (not the network or
+broadcast address). They cannot be combined with `/DHCP auto`, `dhclient`, or
+`dhcpstrt` (`/DHCP none` is accepted), nor with `/SCAN`, `/STATUS`, `/DISC`,
+or `/RADIO off`. A failing `ifconfig` gives exit code 5, as a DHCP launch
+failure does.
+
+With a static address, `/GATEWAY a.b.c.d` (`/GW`) sets the default route and
+`/NAMESERVER a.b.c.d` (`/DNS`, up to three times) sets the name servers:
+
+```text
+ssidconnect.exe /SSID "Office" /INT lan1 /IWPA /PSK secret123 /IP 192.168.1.50 /NETMASK 255.255.255.0 /GATEWAY 192.168.1.1 /NAMESERVER 192.168.1.1 /NAMESERVER 1.1.1.1
+```
+
+- The gateway must be another host address in the `/IP` subnet. After
+  `ifconfig`, SSIDCONNECT runs `route delete default` (its failure is ignored:
+  there may be no default route) and `route add default a.b.c.d -hopcount 1`.
+- The name servers replace every `nameserver` line of `%ETC%\RESOLV2`
+  (normally `\MPTN\ETC\RESOLV2`); `domain`, `search`, and all other lines are
+  kept. The new file is written as `RESOLV2.SCN` and moved into place; the
+  previous file is kept as `RESOLV2.SCB`.
+- Both require `/IP` and `/NETMASK`. A failing `route` command or a
+  `RESOLV2` that cannot be written gives exit code 5; the address stays set.
+
 ### Optional classic-DHCP reset
 
 Use `/SD` when a previous `DHCPSTRT` session may prevent another one from
@@ -417,6 +456,10 @@ ssidconnect.exe /RADIO on [connect options]
 /TIMEOUT seconds        1..600; default 30
 /POLL milliseconds      50..5000; default 250
 /DHCP mode              auto, dhclient, dhcpstrt, or none
+/IP a.b.c.d             Static IPv4 address instead of DHCP (with /NETMASK)
+/NETMASK a.b.c.d        Netmask for /IP (/MASK is accepted)
+/GATEWAY a.b.c.d        Default route for /IP (/GW is accepted)
+/NAMESERVER a.b.c.d     Name server for /IP, up to 3 (/DNS is accepted)
 /WPA mode               auto, wpa, wpa2, wpa3, or transition
 /PSK key                8-63 printable characters or 64 hex digits
 /SAE password           Explicit 1-63 character SAE password

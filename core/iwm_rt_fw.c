@@ -417,6 +417,18 @@ static int send_seq(struct iwm_rt_fw *rt, const struct iwm_rt_seq_cmd *c)
         put_le32(g_rt_cmd + 4, rt_tx_chains(rt));
         put_le32(g_rt_cmd + 8, rt_rx_chains(rt));
     }
+    /* d148: the scan request; time limits while associated */
+    if ((c->flags & IWM_RT_SEQ_SCAN) &&
+        c->len >= IWM_RT_SCAN_OFF_SUSPEND + 4U) {
+        if (rt->scan_assoc) {
+            put_le32(g_rt_cmd + IWM_RT_SCAN_OFF_MAX_OUT,
+                     IWM_RT_SCAN_ASSOC_MAX_OUT_TU);
+            put_le32(g_rt_cmd + IWM_RT_SCAN_OFF_SUSPEND,
+                     IWM_RT_SCAN_ASSOC_SUSPEND_TU);
+        }
+        rt->scan_max_out_tu = iwm_get_le32(g_rt_cmd + IWM_RT_SCAN_OFF_MAX_OUT);
+        rt->scan_suspend_tu = iwm_get_le32(g_rt_cmd + IWM_RT_SCAN_OFF_SUSPEND);
+    }
     if (c->mac_off != IWM_RT_SEQ_NO_MAC) {
         if ((uint32_t)c->mac_off + 6U > c->len || !rt->adapter->mac_valid)
             return IWM_ESTATE;
@@ -668,6 +680,7 @@ static void scan_reset(struct iwm_rt_fw *rt)
     rt->scan_skipped = 0;
     rt->scan_bad = 0;
     rt->scan_lost = 0;
+    rt->scan_seq = iwm_genmac_scan_begin(rt->adapter);     /* d148 */
     rt->rxq->notif_cb = on_notif;
     rt->rxq->notif_ctx = rt;
 }
@@ -675,11 +688,13 @@ static void scan_reset(struct iwm_rt_fw *rt)
 /* Drain RX until SCAN_COMPLETE_UMAC; RX MPDUs are parsed by on_notif. */
 static int scan_wait(struct iwm_rt_fw *rt)
 {
-    uint32_t elapsed;
+    uint32_t elapsed, limit;
     int rc;
+    limit = rt->scan_assoc ? IWM_RT_SCAN_ASSOC_TIMEOUT_US :
+                             IWM_RT_SCAN_TIMEOUT_US;        /* d148 */
     rt->stage = IWM_RT_SCAN_WAIT;
     for (elapsed = 0; !rt->scan_done; elapsed += 100U) {
-        if (elapsed >= IWM_RT_SCAN_TIMEOUT_US) {
+        if (elapsed >= limit) {
             rt->scan_wait_us = elapsed;
             return IWM_ETIMEDOUT;
         }

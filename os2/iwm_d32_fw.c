@@ -15,6 +15,7 @@
 #include "iwm_pmf.h"
 #include "iwm_supp.h"
 #include "iwm_sae.h"
+#include "iwm_roam.h"
 #include "iwm_iwpa_oid.h"
 #include "iwm_ndis.h"
 #include "iwm_os2.h"
@@ -32,6 +33,36 @@
  * responses).  -dIWM_PMF_TXBA=0 restores the d115-d121 behaviour. */
 #ifndef IWM_PMF_TXBA
 #define IWM_PMF_TXBA 1          /* 1: also request transmit BA under MFP */
+#endif
+
+/* d148: link supervision and roaming (include/iwm_roam.h).
+ *   IWM_BCN_LOSS  1: the firmware's missed-beacon notifications take a dead
+ *                 link down (move.log: 984 of them were ignored).
+ *   IWM_ROAM      1: a weak or beaconless link scans for a stronger BSS of
+ *                 the same SSID and security and moves to it (internal WPA,
+ *                 WPA3 or open; not with WPA_SUPPLICANT.EXE, not with a
+ *                 BSSID set through OID_802_11_BSSID).
+ *   IWM_ASSOC_SCAN 1: an XWLAN scan request while associated runs a real
+ *                 scan (off-channel time limited, iwm_rt_fw.h) when the
+ *                 last one is IWM_ASSOC_SCAN_MIN_MS old; 0 = d147 (cache).
+ *   IWM_PMKSA     1: SAE PMKSA caching (an association to a BSS with a
+ *                 cached PMK skips SAE).
+ * The roam service runs at the end of each GenMAC IOCTL (XWLAN polls the
+ * driver every few seconds); without IOCTLs nothing roams. */
+#ifndef IWM_BCN_LOSS
+#define IWM_BCN_LOSS 1
+#endif
+#ifndef IWM_ROAM
+#define IWM_ROAM 1
+#endif
+#ifndef IWM_ASSOC_SCAN
+#define IWM_ASSOC_SCAN 1
+#endif
+#ifndef IWM_ASSOC_SCAN_MIN_MS
+#define IWM_ASSOC_SCAN_MIN_MS 30000UL
+#endif
+#ifndef IWM_PMKSA
+#define IWM_PMKSA 1
 #endif
 
 /* Linux cfg/9000.c mac_addr_from_csr. */
@@ -482,6 +513,25 @@ struct iwm_fwbig {
     uint8_t eapolq[IWM_EAPOLQ_N][IWM_EAPOLQ_LEN];   /* d139 */
     uint16_t eapolq_len[IWM_EAPOLQ_N];
     struct iwm_addba_diag abd;                       /* d139 */
+    /* d148: roaming and the SAE PMKSA cache (not in DGROUP) */
+    struct iwm_roam roam;
+    struct iwm_roam_cfg roam_cfg;
+    struct iwm_pmksa pmksa;
+    struct iwm_scan_result roam_cand;
+    uint8_t pmksa_pmk[32];      /* PMK of the cached entry this link uses */
+    uint8_t pmksa_on;           /* this association skipped SAE */
+    uint8_t mb_logged;          /* first missed-beacon notification shown */
+    ULONG pmksa_ptk0;           /* g_supp.ptk_installs at association */
+    ULONG assoc_scan_ms;        /* last scan while associated (0 none) */
+    ULONG assoc_scans, assoc_scan_fail;
+    /* d148a: d148 linked DGROUP at 0x100ec (65,772 bytes, 236 over 64 KB)
+     * and did not load.  The BSS being associated (about 396 bytes), the
+     * association response copy (320) and the scan log's SSID buffer moved
+     * here; every user runs after iwm_d32_fw_attach() (IOCTLs need
+     * g_attached, set after g_big). */
+    struct iwm_scan_result as_bss;
+    uint8_t as_resp[320];       /* w3 log: the AP's response is 227 bytes */
+    char scan_ssid[33];
 };
 static struct iwm_fwbig *g_big;
 static void silicon_log(void);          /* d132; d139: before first use (W131) */
@@ -493,6 +543,11 @@ static void silicon_log(void);          /* d132; d139: before first use (W131) *
 #define g_sta  (g_big->sta)
 #define g_data (g_big->data)
 #define g_bdg  (g_big->bad)
+#define g_roam     (g_big->roam)
+#define g_roam_cfg (g_big->roam_cfg)
+#define g_pmksa    (g_big->pmksa)
+#define g_as_bss   (g_big->as_bss)       /* d148a: was static (DGROUP) */
+#define g_as_resp  (g_big->as_resp)      /* d148a: was static (DGROUP) */
 static int g_attached;
 /* d129: set when iwm_d32_fw_autoload() committed an image at init time; the
  * first IOCTL then boots it (see ioctl_body()). */
@@ -545,6 +600,7 @@ int iwm_d32_fw_attach(void)
             return IWM_ENOMEM;
         }
         memset(g_big, 0, sizeof(struct iwm_fwbig));
+        iwm_roam_cfg_default(&g_roam_cfg);           /* d148 */
         /* d124: this file's build time and the rate-table switches, so a
          * log shows which build ran (bup.log: the d123 floor and "lq live"
          * lines were absent; the only build stamp was iwm_d32_ndis.c's) */
@@ -764,6 +820,9 @@ static ULONG g_data_lock_waits;     /* d116: data_locked() yields */
 static ULONG g_rx_pass_limit;       /* drains stopped by the pass bound */
 static ULONG g_rx_periodic_arms;
 static volatile int g_deauth_pending;
+/* A firmware scan is running (XWLAN, association, d148 roam); was defined
+ * with run_xwlan_scan(), os2_notif() needs it now. */
+static int g_scan_busy;
 static uint16_t g_deauth_reason;
 static uint8_t g_deauth_fc;
 /* d112: AP-side disconnects.  a.log (d111, LWEmp): a disassociation with
@@ -1908,6 +1967,11 @@ static void os2_notif(void *ctx, uint8_t cmd, uint8_t group, uint16_t seq,
 #if IWM_DIAG
     rxraw_note(cmd, group, seq, payload, len);
 #endif
+#if IWM_BCN_LOSS || IWM_ROAM
+    /* d148: our own off-channel scan misses beacons by design */
+    if (group <= 1U && cmd == IWM_CMD_MISSED_BEACONS && !g_scan_busy)
+        (void)iwm_roam_missed_beacons(&g_roam, &g_roam_cfg, payload, len);
+#endif
     iwm_sta_notif(ctx, cmd, group, seq, payload, len);
     if (g_addba_pending && g_sta.ba_done) {
         uint8_t tid = 0;
@@ -2799,10 +2863,61 @@ static void log_scan_cache(const char *why, int rc)
     }
 }
 
+/* d148: one firmware scan for the roam service or an XWLAN request while
+ * associated (assoc != 0: off-channel time limited, see iwm_rt_fw.h).  The
+ * results carry g_rt.scan_seq; after a scan while associated, entries no
+ * scan of the last two saw are dropped, so XWLAN's list is current.
+ * Logged: the summary and the BSSs of the current SSID only (a roam scan
+ * repeats; the full list stays with the XWLAN and association scans). */
+#if IWM_ASSOC_SCAN || IWM_ROAM || IWM_BCN_LOSS
+static int assoc_scan(const char *why, int assoc)
+{
+    char *ssid = g_big->scan_ssid;   /* d148a: not DGROUP, not the stack */
+    unsigned i, k, pruned = 0;
+    int rc;
+    if (g_scan_busy)
+        return IWM_EBUSY;
+    (void)iwm_d32_msi_rearm(why);        /* as run_xwlan_scan() */
+    g_scan_busy = 1;
+    g_rt.scan_assoc = (uint8_t)(assoc != 0);
+    rc = iwm_rt_fw_scan(&g_rt);
+    g_rt.scan_assoc = 0;
+    g_scan_busy = 0;
+    if (assoc) {
+        ++g_big->assoc_scans;
+        if (rc != IWM_OK)
+            ++g_big->assoc_scan_fail;
+        g_big->assoc_scan_ms = iwm_d32_ms();
+        if (rc == IWM_OK)
+            pruned = iwm_genmac_scan_prune(&g_ad, 2U);
+    }
+    for (k = 0; k < g_ad.ssid_length && k < 32U; ++k)
+        ssid[k] = (g_ad.ssid[k] < 0x20 || g_ad.ssid[k] > 0x7e) ?
+                  '?' : (char)g_ad.ssid[k];
+    ssid[k] = 0;
+    dprintf(0,
+        "iwm: scan %s assoc %d rc %d seq %u frames %lu parsed %lu lost %lu wait %lu us cache %u pruned %u link %ld ssid '%s'\n",
+        why, assoc, rc, (unsigned)g_rt.scan_seq, (ULONG)g_rt.scan_frames,
+        (ULONG)g_rt.scan_parsed, (ULONG)g_rt.scan_lost,
+        (ULONG)g_rt.scan_wait_us, (unsigned)g_scan.count, pruned,
+        (long)g_ad.rssi_dbm, ssid);
+    for (i = 0; i < g_scan.count; ++i) {
+        const struct iwm_scan_result *b = &g_scan.result[i];
+        if (b->ssid_length != g_ad.ssid_length ||
+            memcmp(b->ssid, g_ad.ssid, g_ad.ssid_length) != 0)
+            continue;
+        dprintf(0, "iwm: roam bss %02x:%02x:%02x:%02x:%02x:%02x khz %lu rssi %ld seen %u priv %u\n",
+                b->bssid[0], b->bssid[1], b->bssid[2], b->bssid[3],
+                b->bssid[4], b->bssid[5], (ULONG)b->ds_config_khz,
+                (long)b->rssi_dbm, (unsigned)b->seen, (unsigned)b->privacy);
+    }
+    return rc;
+}
+#endif
+
 /* XWLAN OID_802_11_BSSID_LIST_SCAN: GenMAC has emptied the cache and set
  * SCANNING; run one firmware scan synchronously, then complete it so the
  * following OID_802_11_BSSID_LIST query returns the results. */
-static int g_scan_busy;
 
 static void run_xwlan_scan(void)
 {
@@ -2818,6 +2933,19 @@ static void run_xwlan_scan(void)
         return;
     }
     if (g_ad.connected) {
+#if IWM_ASSOC_SCAN
+        /* d148: move.log - while associated XWLAN only ever saw the list
+         * from before the connect, so it could not show (or pick) a closer
+         * AP.  A real scan, off-channel time limited, unless the last one
+         * is under IWM_ASSOC_SCAN_MIN_MS old. */
+        if (sta_is_up() && (!g_big->assoc_scan_ms ||
+                            iwm_d32_ms() - g_big->assoc_scan_ms >=
+                                IWM_ASSOC_SCAN_MIN_MS)) {
+            (void)assoc_scan("xwlan", 1);
+            iwm_genmac_scan_complete(&g_ad, IWM_OK);   /* keeps ASSOCIATED */
+            return;
+        }
+#endif
         /* Associated: answer from the cache; GenMAC kept it and the
          * ASSOCIATED state.  No off-channel firmware scan. */
         iwm_genmac_scan_complete(&g_ad, IWM_OK);
@@ -2920,12 +3048,12 @@ static void caps_apply_sta(void);       /* d132 */
 #ifndef IWM_RXPROMISC
 #define IWM_RXPROMISC 0
 #endif
-static struct iwm_scan_result g_as_bss;
+/* d148a: g_as_bss is in g_big (struct iwm_fwbig). */
 static ULONG g_as_ms;
 /* d20: association succeeded but the AP never answered a data frame.  What the
  * AP agreed to (WMM parameter element, HT, rates) is in its association
  * response, which was never logged. */
-static uint8_t g_as_resp[320];   /* w3 log: the AP's response is 227 bytes */
+/* d148a: g_as_resp is in g_big (struct iwm_fwbig). */
 static unsigned g_as_resp_len;
 
 static void log_frame(const char *tag, const uint8_t *f, unsigned n)
@@ -3686,11 +3814,23 @@ static void iwpa_link_up(void)
         return;
     }
     if (g_supp.akm_sae) {                /* d115: the PMK is the SAE result */
+#if IWM_PMKSA
+        if (g_big->pmksa_on) {           /* d148: cached PMKSA, no SAE */
+            iwm_supp_set_pmk(&g_supp, g_big->pmksa_pmk);
+            g_big->pmksa_ptk0 = g_supp.ptk_installs;
+        } else
+#endif
         if (g_as.sae != &g_sae || g_sae.state != IWM_SAE_ACCEPTED) {
             dprintf(0, "iwm: iwpa idle: SAE did not complete\n");
             return;
+        } else {
+            iwm_supp_set_pmk(&g_supp, g_sae.pmk);
+#if IWM_PMKSA
+            (void)iwm_pmksa_add(&g_pmksa, g_as_bss.bssid, g_ad.ssid,
+                                g_ad.ssid_length, g_sae.pmk, g_sae.pmkid,
+                                iwm_d32_ms());
+#endif
         }
-        iwm_supp_set_pmk(&g_supp, g_sae.pmk);
     }
     if (!g_as.sec_len) {
         dprintf(0, "iwm: iwpa idle: association carries no security element\n");
@@ -3744,6 +3884,17 @@ static void iwpa_link_down(void)
     int rc;
 
     pmf_reset();                         /* d120 */
+#if IWM_PMKSA
+    if (g_big->pmksa_on) {
+        /* d148: the cached PMK gave no PTK (the AP took the association but
+         * the 4-way handshake did not finish): do not offer it again */
+        if (g_supp.ptk_installs == g_big->pmksa_ptk0 &&
+            iwm_pmksa_remove(&g_pmksa, g_as_bss.bssid))
+            dprintf(0, "iwm: pmksa dropped: no PTK from the cached PMK\n");
+        g_big->pmksa_on = 0;
+        iwm_crypto_wipe(g_big->pmksa_pmk, sizeof(g_big->pmksa_pmk));
+    }
+#endif
     if (!g_iwpa_on) {
         if (g_supp.akm_sae) {            /* d115: no PMK outlives its link */
             iwm_supp_set_pmk(&g_supp, NULL);
@@ -4154,6 +4305,15 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
         if (iwm_get_le32(d + 4) & IWM_IWPA_F_ENABLE) {
             n = iwm_get_le32(d + 8);
             pl = iwm_get_le32(d + 44);
+#if IWM_PMKSA
+            /* d148: XWLAN sends the configuration with every connect; the
+             * cached PMKs stay unless the SSID or password changes */
+            if (!g_sae.enabled || g_sae.ssid_len != n || g_sae.pwd_len != pl ||
+                n > 32UL || pl > IWM_SAE_PWD_MAX ||
+                memcmp(g_sae.ssid, d + 12, (unsigned)n) != 0 ||
+                memcmp(g_sae.pwd, d + 48, (unsigned)pl) != 0)
+                iwm_pmksa_flush(&g_pmksa);
+#endif
             if (n < 1UL || n > 32UL || pl < 1UL || pl > IWM_SAE_PWD_MAX ||
                 iwm_sae_configure(&g_sae, d + 12, (unsigned)n, d + 48,
                                   (unsigned)pl) != IWM_OK ||
@@ -4173,6 +4333,7 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
         } else {
             (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);
             (void)iwm_supp_configure(&g_supp, 0, 0, 0);
+            iwm_pmksa_flush(&g_pmksa);   /* d148 */
             dprintf(0, "iwm: iwpa config off\n");
         }
         r->parameters[2] = IWM_IWPA_CFG2_LEN;
@@ -4196,6 +4357,7 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
             return 1;
         }
         (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);   /* d115: not both */
+        iwm_pmksa_flush(&g_pmksa);       /* d148 */
         g_ap_lost_now = 0;                /* d112: a new connect */
         if (g_eapol_on) {                 /* WPA_SUPPLICANT.EXE path off */
             g_eapol_on = 0;
@@ -4205,6 +4367,7 @@ static int iwpa_oid(struct iwm_os2_ioctl *r, int *rc)
     } else {
         (void)iwm_supp_configure(&g_supp, 0, 0, 0);
         (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);
+        iwm_pmksa_flush(&g_pmksa);       /* d148 */
         dprintf(0, "iwm: iwpa config off\n");
     }
     r->parameters[2] = IWM_IWPA_CFG_LEN;
@@ -4277,6 +4440,21 @@ static void link_caps_log(const uint8_t *p, unsigned n)
         (unsigned)g_sta.lq_mimo, (int)IWM_LQ_LEGACY_HEAD,
         (int)IWM_LQ_MAX_WIDTH, (int)IWM_VHT_SGI, (int)IWM_HT_SGI,
         (unsigned)IWM_DATA_AGG, (int)g_sta.vht_ampdu);
+}
+
+/* d148: link supervision of the association that ends, and totals. */
+static void roam_log(const char *why)
+{
+    dprintf(0,
+        "iwm: roam %s mb %lu max %lu/%lu last %lu/%lu exp %lu rcv %lu short %lu | scans weak %lu bcn %lu roams %lu fail %lu nocand %lu lost %lu | ascan %lu fail %lu | pmksa add %lu hit %lu miss %lu rm %lu\n",
+        why, (ULONG)g_roam.mb_notifs, (ULONG)g_roam.mb_max_rx,
+        (ULONG)g_roam.mb_max, (ULONG)g_roam.mb_last_rx, (ULONG)g_roam.mb_last,
+        (ULONG)g_roam.mb_expected, (ULONG)g_roam.mb_received,
+        (ULONG)g_roam.mb_short, (ULONG)g_roam.scans_weak,
+        (ULONG)g_roam.scans_bcn, (ULONG)g_roam.roams,
+        (ULONG)g_roam.roam_fail, (ULONG)g_roam.no_cand, (ULONG)g_roam.lost,
+        g_big->assoc_scans, g_big->assoc_scan_fail, (ULONG)g_pmksa.adds,
+        (ULONG)g_pmksa.hits, (ULONG)g_pmksa.misses, (ULONG)g_pmksa.removed);
 }
 
 static void as_up(void *c, uint16_t aid)
@@ -4364,6 +4542,8 @@ static void as_up(void *c, uint16_t aid)
                                   g_as_resp_len >= 26U ?
                                       iwm_get_le16(g_as_resp + 24) : 0U,
                                   0U, (uint16_t)(aid | 0xc000U));
+        g_big->mb_logged = 0;                        /* d148 */
+        iwm_roam_link_up(&g_roam, &g_roam_cfg, iwm_d32_ms());
     } else {
         (void)data_locked(data_unlink_fn, 0);   /* d116: before the waits */
         iwpa_link_down();                /* d111 */
@@ -4376,6 +4556,8 @@ static void as_down(void *c)
     (void)c;
     g_phase = PH_DEAUTH_SENT;
     crash_probe("down", 1);              /* deauth queued, nothing torn down */
+    iwm_roam_link_down(&g_roam);         /* d148 */
+    roam_log("down");
     if (g_data.secure)
         log_wpa("down");
     /* d116: stop the data path first.  iwpa_link_down() sends synchronous
@@ -4828,6 +5010,8 @@ static void handle_deauth(void)
             g_deauth_frames, g_tx_after_lost);
     g_deauth_frames = 0;
     g_tx_after_lost = 0;
+    iwm_roam_link_down(&g_roam);         /* d148 */
+    roam_log("lost");
     if (g_data.secure)
         log_wpa("lost");
     /* d116: g_deauth_pending is clear again, so the data path must be down
@@ -4942,11 +5126,12 @@ static int assoc_busy_refusal(void)
 static uint16_t g_as_seq_keep;
 
 /* OID_802_11_SSID SET (or DISASSOCIATE) recorded an association request. */
+static int assoc_attempts(void);
+
 static void run_associate(void)
 {
     static char name[33];   /* static: see W112 note */
-    ULONG us, pause_ms;
-    unsigned k, attempt, timeouts = 0, busy = 0;
+    unsigned k;
     int rc;
     if (g_ad.assoc_request == 2) {
         g_ad.assoc_request = 0;
@@ -5004,12 +5189,49 @@ static void run_associate(void)
 #if IWM_DIAG
     bssie_log();
 #endif
-    for (attempt = 0; ; ++attempt) {
+    (void)assoc_attempts();
+}
+
+#if IWM_PMKSA
+/* d148: an SAE association to a BSS with a cached PMKSA authenticates with
+ * Open System and names the PMKID in the RSN element (IEEE 802.11-2020
+ * 12.6.10.3, wpa_supplicant does the same); the 4-way handshake then uses the
+ * cached PMK.  Call after wpa_prepare(). */
+static void pmksa_prepare(void)
+{
+    const struct iwm_pmksa_entry *e;
+    g_big->pmksa_on = 0;
+    if (!g_as.sae)
+        return;
+    e = iwm_pmksa_find(&g_pmksa, g_as_bss.bssid, g_ad.ssid, g_ad.ssid_length,
+                       iwm_d32_ms());
+    if (!e || iwm_assoc_set_pmkid(&g_as, e->pmkid) != IWM_OK)
+        return;
+    memcpy(g_big->pmksa_pmk, e->pmk, sizeof(g_big->pmksa_pmk));
+    g_big->pmksa_on = 1;
+    g_as.sae = 0;                        /* Open System authentication */
+    dprintf(0, "iwm: pmksa use: open auth, pmkid %02x%02x%02x%02x...\n",
+            e->pmkid[0], e->pmkid[1], e->pmkid[2], e->pmkid[3]);
+}
+#endif
+
+/* The attempts of one association to g_as_bss (run_associate(), d148 roam).
+ * Returns 1 when the association is up. */
+static int assoc_attempts(void)
+{
+    ULONG us, pause_ms;
+    unsigned attempt, timeouts = 0, busy = 0;
+    int rc;
+    /* bounded: busy, timeout and PMKSA retries end it well before */
+    for (attempt = 0; attempt < 16U; ++attempt) {
         iwm_assoc_init(&g_as, &g_ad, &g_as_ops, 0);
         g_as.seq = g_as_seq_keep;
         g_as.ht = IWM_HT;
         g_as.caps = IWM_CAPS ? &g_caps : 0;
         wpa_prepare();
+#if IWM_PMKSA
+        pmksa_prepare();
+#endif
         g_sta.filter_or = IWM_RXPROMISC ? (IWM_MAC_FILTER_IN_PROMISC |
                                            IWM_MAC_FILTER_IN_CONTROL_AND_MGMT) : 0UL;
         g_as_ms = 0;
@@ -5040,7 +5262,7 @@ static void run_associate(void)
         g_as_seq_keep = g_as.seq;
         if (g_as.state == IWM_AS_UP) {
             cmdx_epoch_end();
-            break;
+            return 1;
         }
         {
             unsigned first = g_sta.log_n;
@@ -5052,12 +5274,24 @@ static void run_associate(void)
         }
         cmdx_epoch_end();
         assoc_fail_report();
+#if IWM_PMKSA
+        if (g_big->pmksa_on) {
+            /* d148: the AP no longer holds the PMKSA (status 53 INVALID_PMKID
+             * or any other refusal): forget it, run SAE at once */
+            g_big->pmksa_on = 0;
+            iwm_crypto_wipe(g_big->pmksa_pmk, sizeof(g_big->pmksa_pmk));
+            (void)iwm_pmksa_remove(&g_pmksa, g_as_bss.bssid);
+            dprintf(0, "iwm: pmksa refused (fail %u status %u): full SAE\n",
+                    (unsigned)g_as.fail, (unsigned)g_as.status);
+            continue;
+        }
+#endif
         if (assoc_busy_refusal()) {
             /* d135: AP busy with the old association (status 30) */
             if (busy >= IWM_ASSOC_BUSY_RETRIES) {
                 dprintf(0, "iwm: assoc refused temporarily (status 30) %u times, giving up\n",
                         busy + 1U);
-                return;
+                return 0;
             }
             ++busy;
             pause_ms = IWM_ASSOC_BUSY_PAUSE_MS;
@@ -5067,11 +5301,11 @@ static void run_associate(void)
         } else if (g_as.fail == IWM_AF_AUTH_TIMEOUT ||
                    g_as.fail == IWM_AF_ASSOC_TIMEOUT) {
             if (timeouts >= IWM_ASSOC_RETRIES)
-                return;
+                return 0;
             ++timeouts;
             pause_ms = IWM_ASSOC_PAUSE_MS;
         } else {
-            return;
+            return 0;
         }
         for (us = 0; us < pause_ms * 1000UL; us += 100UL) {
             (void)iwm_rx_drain(&g_rxq);
@@ -5081,7 +5315,161 @@ static void run_associate(void)
                 attempt + 1U, timeouts, (unsigned)IWM_ASSOC_RETRIES, busy,
                 (unsigned)IWM_ASSOC_BUSY_RETRIES, (unsigned)g_as.fail);
     }
+    return 0;
 }
+
+#if IWM_BCN_LOSS || IWM_ROAM
+/* ---- d148: link supervision and roaming ----
+ *
+ * Runs at the end of every GenMAC IOCTL (ioctl_body()), in the IOCTL thread
+ * that owns the RX drain, like run_associate().  Missed-beacon notifications
+ * are counted at notification time (os2_notif()); everything that sends
+ * commands or waits happens here.
+ *
+ * A roam is break-before-make, through the paths an XWLAN connect uses: the
+ * old association ends with a deauthentication (iwm_assoc_stop(), as_down()),
+ * then assoc_attempts() runs for the chosen BSS (SAE, or the cached PMKSA,
+ * then the 4-way handshake of the internal supplicant).  No 802.11r. */
+
+/* The security a roam keeps, or 0 when this link may not roam: a BSSID set
+ * by XWLAN, WPA_SUPPLICANT.EXE (it runs its own association state), WEP. */
+static int roam_sec(unsigned *sec)
+{
+    if (g_ad.radio_off || g_ad.req_bssid_valid || g_eapol_on)
+        return 0;
+    if (!g_as.sec_len && !g_as_bss.privacy) {
+        *sec = IWM_ROAM_SEC_OPEN;
+        return 1;
+    }
+    if (!g_as.sec_len)
+        return 0;
+    if (iwm_sae_wants(&g_sae, g_ad.ssid, g_ad.ssid_length)) {
+        *sec = IWM_ROAM_SEC_SAE;
+        return 1;
+    }
+    if (iwm_supp_wants(&g_supp, g_ad.ssid, g_ad.ssid_length)) {
+        *sec = IWM_ROAM_SEC_RSN;
+        return 1;
+    }
+    return 0;
+}
+
+static int roam_pick(unsigned sec, const uint8_t *exclude, int32_t min_dbm)
+{
+    int k = iwm_roam_pick(&g_scan, g_ad.ssid, g_ad.ssid_length, sec,
+                          g_ad.authentication_mode, g_ad.encryption_status,
+                          g_rt.scan_seq, exclude, IWM_AS_MIN_KHZ,
+                          IWM_AS_MAX_KHZ, min_dbm);
+    if (k >= 0)
+        memcpy(&g_big->roam_cand, &g_scan.result[k], sizeof(g_big->roam_cand));
+    return k;
+}
+
+/* Leave the current BSS (if still up) and associate to g_big->roam_cand. */
+static int roam_switch(const char *why, int32_t from_dbm)
+{
+    const struct iwm_scan_result *c = &g_big->roam_cand;
+    int up;
+    dprintf(0, "iwm: roam %s to %02x:%02x:%02x:%02x:%02x:%02x khz %lu rssi %ld from %02x:%02x:%02x:%02x:%02x:%02x rssi %ld\n",
+            why, c->bssid[0], c->bssid[1], c->bssid[2], c->bssid[3],
+            c->bssid[4], c->bssid[5], (ULONG)c->ds_config_khz,
+            (long)c->rssi_dbm, g_as_bss.bssid[0], g_as_bss.bssid[1],
+            g_as_bss.bssid[2], g_as_bss.bssid[3], g_as_bss.bssid[4],
+            g_as_bss.bssid[5], (long)from_dbm);
+    g_phase = PH_ASSOC_START;
+    if (g_as.state == IWM_AS_UP)
+        iwm_assoc_stop(&g_as);           /* deauthentication, as_down() */
+    iwm_sta_teardown(&g_sta);
+    memcpy(&g_as_bss, c, sizeof(g_as_bss));
+    up = assoc_attempts();
+    if (up)
+        ++g_roam.roams;
+    else
+        ++g_roam.roam_fail;
+    dprintf(0, "iwm: roam %s %s\n", why, up ? "up" : "failed");
+    return up;
+}
+
+#if IWM_BCN_LOSS
+/* Missed-beacon link loss: take the association down as a deauthentication
+ * would (status OID: LINK_LOST, fc 0, reason 4 = inactivity), then, when
+ * this link may roam, scan and associate to the best BSS of the SSID (the
+ * same one included). */
+static void roam_lost(void)
+{
+    unsigned sec = 0;
+    int may = IWM_ROAM && roam_sec(&sec);
+    int32_t from = g_ad.rssi_dbm;
+    ++g_ap_lost_count;
+    g_ap_lost_info = ((ULONG)(g_iwpa_on ? (g_supp.state & 0x0fU) : 0U) << 24) |
+                     4UL;
+    dprintf(0, "iwm: assoc lost: %lu beacons missed, %lu since the last frame (link %ld dBm)\n",
+            (ULONG)g_roam.mb_last, (ULONG)g_roam.mb_last_rx, (long)from);
+    g_phase = PH_DISC;
+    iwm_assoc_stop(&g_as);               /* deauthentication, as_down() */
+    iwm_sta_teardown(&g_sta);
+    iwm_genmac_link_down(&g_ad);
+    g_ap_lost_now = 1;                   /* after as_down(): iwpa resets it */
+    if (!may)
+        return;
+    if (assoc_scan("lost", 0) != IWM_OK || roam_pick(sec, 0, -127L) < 0) {
+        dprintf(0, "iwm: roam lost: no BSS of the SSID found\n");
+        return;
+    }
+    (void)roam_switch("lost", from);
+}
+#endif
+
+static void roam_service(void)
+{
+    unsigned act, sec = 0;
+    int32_t cur;
+    if (g_as.state != IWM_AS_UP || !sta_is_up() || g_scan_busy ||
+        g_deauth_pending)
+        return;
+    if (g_roam.mb_notifs && !g_big->mb_logged) {
+        g_big->mb_logged = 1;            /* d148: check the layout once */
+        dprintf(0, "iwm: missed beacons first: since-rx %lu consec %lu expected %lu received %lu\n",
+                (ULONG)g_roam.mb_last_rx, (ULONG)g_roam.mb_last,
+                (ULONG)g_roam.mb_expected, (ULONG)g_roam.mb_received);
+    }
+    cur = g_ad.rssi_dbm;
+    act = iwm_roam_check(&g_roam, &g_roam_cfg, cur, iwm_d32_ms());
+#if IWM_BCN_LOSS
+    if (act == IWM_ROAM_LOST) {
+        roam_lost();
+        return;
+    }
+#endif
+#if IWM_ROAM
+    if (act != IWM_ROAM_SCAN)
+        return;
+    if (!roam_sec(&sec) ||
+        (g_iwpa_on && g_supp.state != IWM_SUPP_DONE)) {
+        iwm_roam_scan_done(&g_roam, &g_roam_cfg, 0);
+        return;
+    }
+    if (assoc_scan("roam", 1) != IWM_OK ||
+        g_as.state != IWM_AS_UP ||
+        roam_pick(sec, g_as_bss.bssid, cur + g_roam_cfg.delta_db) < 0) {
+        dprintf(0, "iwm: roam scan: no BSS %ld dB above the link (%ld dBm), next in %lu ms\n",
+                (long)g_roam_cfg.delta_db, (long)cur,
+                (ULONG)(g_roam.interval_ms < g_roam_cfg.interval_max_ms / 2U ?
+                        2U * g_roam.interval_ms : g_roam_cfg.interval_max_ms));
+        iwm_roam_scan_done(&g_roam, &g_roam_cfg, 0);
+        return;
+    }
+    iwm_roam_scan_done(&g_roam, &g_roam_cfg, 1);
+    if (!roam_switch("weak", cur)) {
+        /* back to the best BSS this scan saw, the old one included */
+        if (roam_pick(sec, g_big->roam_cand.bssid, -127L) >= 0)
+            (void)roam_switch("retry", cur);
+    }
+#else
+    (void)sec;
+#endif
+}
+#endif
 
 static int run_scan_probe(void)
 {
@@ -5904,6 +6292,7 @@ static int wrapper_oid(struct iwm_os2_ioctl *r, int *rc)
              * after the current association and forgets its PMK. */
             (void)iwm_supp_configure(&g_supp, 0, 0, 0);
             (void)iwm_sae_configure(&g_sae, 0, 0, 0, 0);
+            iwm_pmksa_flush(&g_pmksa);   /* d148 */
             dprintf(0, "iwm: iwpa config off (WPA_SUPPLICANT.EXE started 802.1X)\n");
         }
         dprintf(0, "iwm: 8021x state %u\n", (unsigned)g_eapol_on);
@@ -6295,6 +6684,10 @@ static void ioctl_body(REQPACKET *prp)
     }
 
     handle_deauth();
+#if IWM_BCN_LOSS || IWM_ROAM
+    if (cat == GENMAC_CATEGORY)
+        roam_service();                  /* d148 */
+#endif
     iwm_d32_lock();
     g_task_time = 0;
     iwm_d32_unlock();

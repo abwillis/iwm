@@ -79,7 +79,24 @@ Pass criteria:
 - Every requested BSSID change tears down the old station and creates a new association.
 - QoS sequence, PTK/PN, RX reorder sessions, TX BA state, and rate-adaptation position reset for the new BSSID.
 - WPA2 completes and traffic resumes after each explicit reconnect.
-- AP-initiated deauthentication is reported and tears down cleanly. Automatic background roaming is not implemented; reconnection is initiated by `ssidconnect`/the supplicant.
+- AP-initiated deauthentication is reported and tears down cleanly. A deauthentication from the AP is not followed by an automatic reconnect; that stays with `ssidconnect`/the supplicant.
+
+### 5a. Automatic roaming and PMKSA caching (d148)
+
+Two or more APs with the same SSID and security, internal supplicant (XWLAN or `ssidconnect`, no `WPA_SUPPLICANT.EXE`), no BSSID pinned.  XWLAN (or another program) must keep polling the driver: roaming runs at the end of GenMAC IOCTLs.
+
+1. Connect near AP A, start a continuous ping, walk towards AP B until the link to A is at or below -70 dBm.
+2. Expect `iwm: scan roam assoc 1 ...`, `iwm: roam bss ...` lines, then `iwm: roam weak to <B> ...` and `iwm: roam weak up`.
+3. Walk back to A; expect the reverse.  With WPA3 the second visit to a BSS logs `iwm: pmksa use: open auth` and no SAE exchange.
+4. Power AP A off while associated to it; expect `iwm: assoc lost: N beacons missed` and a roam to B (`roam lost to`).
+5. Check the first `iwm: missed beacons first:` line: expected >= received, and since-rx <= consec.
+
+Pass criteria:
+
+- No roam within 5 s of an association; no roam to a BSS that is not at least 8 dB stronger.
+- With no better BSS, `roam scan: no BSS` repeats at 15, 30, 60, 120, 120 ... s.
+- Traffic resumes after every roam; the `roam down` summary counts match the log.
+- A refused PMKSA (`pmksa refused`) is followed by a full SAE that succeeds.
 
 ## 6. Diagnostic-volume check
 

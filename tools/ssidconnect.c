@@ -56,8 +56,8 @@ void iwm_crypto_wipe(void *p, unsigned n);
  * build is stopped if they differ.  The third field is the driver build
  * (IWM_VER_BUILD from makefile.wat; 0 from build-ring3.cmd or the host
  * simulator), so PROGRAM_VERSION is for example "0.17.133". */
-#define SSIDCON_SRC_MAJOR 0
-#define SSIDCON_SRC_MINOR 19
+#define SSIDCON_SRC_MAJOR 1
+#define SSIDCON_SRC_MINOR 0
 #if defined(SSIDCON_VER_MAJOR) || defined(SSIDCON_VER_MINOR)
 #if !defined(SSIDCON_VER_MAJOR) || !defined(SSIDCON_VER_MINOR)
 #error makefile.wat must pass both SSIDCON_VER_MAJOR and SSIDCON_VER_MINOR
@@ -129,7 +129,8 @@ enum dhcp_mode {
     DHCP_AUTO = 0,
     DHCP_DHCLIENT,
     DHCP_DHCPSTRT,
-    DHCP_NONE
+    DHCP_NONE,
+    DHCP_STATIC                 /* 0.20: /IP and /NETMASK, no DHCP client */
 };
 
 enum wpa_mode {
@@ -190,6 +191,11 @@ struct options {
     int keep_conf;            /* /KEEPCONF: do not delete the generated config */
     int iwpa;                 /* 0.12 /IWPA: the driver's WPA2-PSK supplicant */
     enum radio_mode radio;    /* 0.16 /RADIO on|off */
+    char ip[16];              /* 0.20 /IP a.b.c.d (normalised) */
+    char netmask[16];         /* 0.20 /NETMASK a.b.c.d (normalised) */
+    char gateway[16];         /* 0.21 /GATEWAY a.b.c.d (normalised) */
+    char dns[3][16];          /* 0.21 /NAMESERVER a.b.c.d, up to 3 */
+    unsigned ndns;
     int radio_only;           /* 0.16: /RADIO on with nothing to connect */
 };
 
@@ -243,6 +249,8 @@ static void usage(FILE *stream)
         "  ssidconnect.exe /SSID \"name\" /INT lanN [options]\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /WPA mode /PSK key\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /WPACONF file\n"
+        "  ssidconnect.exe /SSID \"name\" /INT lanN [WPA options]\n"
+        "                  /IP a.b.c.d /NETMASK a.b.c.d\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /IWPA /PSK key\n"
         "  ssidconnect.exe /SSID \"name\" /INT lanN /IWPA /SAE password\n"
         "  ssidconnect.exe /SSID \"name\" /DISC [options]\n"
@@ -278,6 +286,13 @@ static void usage(FILE *stream)
         "  /POLL milliseconds      Poll interval, 50 through 5000 (default: 250)\n"
         "  /DHCP auto|dhclient|dhcpstrt|none\n"
         "                           DHCP launcher (default: auto)\n"
+        "  /IP a.b.c.d /NETMASK a.b.c.d\n"
+        "                           Static IPv4 address instead of DHCP: stops\n"
+        "                           the recorded DHCP client, deletes lanN's old\n"
+        "                           address, then \"ifconfig lanN ip netmask m up\"\n"
+        "  /GATEWAY a.b.c.d        With /IP: default route (route add default)\n"
+        "  /NAMESERVER a.b.c.d     With /IP: name server, up to 3 (also /DNS);\n"
+        "                           replaces the nameserver lines of %%ETC%%\\RESOLV2\n"
         "  /WPA auto|wpa|wpa2|wpa3|transition\n"
         "                           Generate a temporary supplicant config\n"
         "  /PSK key                WPA/WPA2 PSK; also default SAE password\n"
@@ -321,6 +336,111 @@ static int parse_unsigned(const char *text, unsigned long minimum,
     if (*end != 0 || parsed < minimum || parsed > maximum)
         return 0;
     *value = parsed;
+    return 1;
+}
+
+/* 0.20: dotted-quad IPv4 address, four decimal octets 0..255 with no
+ * leading/trailing junk; out receives the address as a host-order value
+ * and text the normalised form (no leading zeros). */
+static int parse_ipv4(const char *s, unsigned long *out, char text[16])
+{
+    unsigned long v = 0, octet;
+    unsigned      i, digits;
+
+    if (!s || !*s)
+        return 0;
+    for (i = 0; i < 4U; ++i) {
+        octet = 0;
+        digits = 0;
+        while (*s >= '0' && *s <= '9') {
+            octet = octet * 10UL + (unsigned long)(*s - '0');
+            if (++digits > 3U || octet > 255UL)
+                return 0;
+            ++s;
+        }
+        if (!digits)
+            return 0;
+        v = (v << 8) | octet;
+        if (i < 3U) {
+            if (*s != '.')
+                return 0;
+            ++s;
+        }
+    }
+    if (*s)
+        return 0;
+    *out = v;
+    sprintf(text, "%lu.%lu.%lu.%lu", (v >> 24) & 255UL, (v >> 16) & 255UL,
+            (v >> 8) & 255UL, v & 255UL);
+    return 1;
+}
+
+/* 0.21: replace the "nameserver" lines of %ETC%\RESOLV2 (normally
+ * \MPTN\ETC\RESOLV2) with opt->dns; every other line (domain, search,
+ * comments) is kept.  The new file is written next to it as RESOLV2.SCN
+ * and then moved over it; the old file is kept as RESOLV2.SCB. */
+static int write_resolv2(const char dns[][16], unsigned ndns, int quiet,
+                         const char **problem)
+{
+    const char *etc = getenv("ETC");
+    char  path[300], tmp[300], bak[300], line[512];
+    FILE *in, *out;
+    unsigned i;
+
+    if (!etc || !*etc || strlen(etc) > 280U) {
+        *problem = "ETC is not set";
+        return 0;
+    }
+    sprintf(path, "%s\\RESOLV2", etc);
+    sprintf(tmp, "%s\\RESOLV2.SCN", etc);
+    sprintf(bak, "%s\\RESOLV2.SCB", etc);
+    out = fopen(tmp, "w");
+    if (!out) {
+        *problem = "RESOLV2.SCN could not be created";
+        return 0;
+    }
+    in = fopen(path, "r");
+    if (in) {
+        while (fgets(line, sizeof(line), in)) {
+            const char *p = line;
+            while (*p == ' ' || *p == '\t')
+                ++p;
+            if (strncmp(p, "nameserver", 10) == 0 &&
+                (p[10] == ' ' || p[10] == '\t'))
+                continue;
+            fputs(line, out);
+            if (!strchr(line, '\n'))
+                fputc('\n', out);
+        }
+        fclose(in);
+    }
+    for (i = 0; i < ndns; ++i)
+        fprintf(out, "nameserver %s\n", dns[i]);
+    if (fclose(out) != 0) {
+        remove(tmp);
+        *problem = "RESOLV2.SCN could not be written";
+        return 0;
+    }
+    remove(bak);
+    if (in && rename(path, bak) != 0) {
+        remove(tmp);
+        *problem = "RESOLV2 could not be renamed to RESOLV2.SCB";
+        return 0;
+    }
+    if (rename(tmp, path) != 0) {
+        if (in)
+            rename(bak, path);
+        remove(tmp);
+        *problem = "RESOLV2.SCN could not be renamed to RESOLV2";
+        return 0;
+    }
+    if (!quiet) {
+        printf("SSIDCONNECT: %s: ", path);
+        for (i = 0; i < ndns; ++i)
+            printf("%snameserver %s", i ? ", " : "", dns[i]);
+        printf("%s.\n", in ? " (previous file kept as RESOLV2.SCB)" : "");
+    }
+    *problem = NULL;
     return 1;
 }
 
@@ -448,6 +568,8 @@ static int parse_options(int argc, char **argv, struct options *opt)
     int have_ssid = 0;
     int have_iface = 0;
     const char *value;
+    int dhcp_given;
+    unsigned long ip_value = 0, mask_value = 0, gw_value = 0;
 
     memset(opt, 0, sizeof(*opt));
     strcpy(opt->device, DEFAULT_DEVICE);
@@ -600,6 +722,44 @@ static int parse_options(int argc, char **argv, struct options *opt)
                       stderr);
                 return -1;
             }
+        } else if (option_equal(argv[i], "-IP")) {
+            if (!require_value(argc, argv, &i, &value) ||
+                !parse_ipv4(value, &ip_value, opt->ip)) {
+                fputs("SSIDCONNECT: /IP requires an IPv4 address a.b.c.d.\n",
+                      stderr);
+                return -1;
+            }
+        } else if (option_equal(argv[i], "-NETMASK") ||
+                   option_equal(argv[i], "-MASK")) {
+            if (!require_value(argc, argv, &i, &value) ||
+                !parse_ipv4(value, &mask_value, opt->netmask)) {
+                fputs("SSIDCONNECT: /NETMASK requires an IPv4 netmask a.b.c.d.\n",
+                      stderr);
+                return -1;
+            }
+        } else if (option_equal(argv[i], "-GATEWAY") ||
+                   option_equal(argv[i], "-GW")) {
+            if (!require_value(argc, argv, &i, &value) ||
+                !parse_ipv4(value, &gw_value, opt->gateway)) {
+                fputs("SSIDCONNECT: /GATEWAY requires an IPv4 address a.b.c.d.\n",
+                      stderr);
+                return -1;
+            }
+        } else if (option_equal(argv[i], "-NAMESERVER") ||
+                   option_equal(argv[i], "-DNS")) {
+            unsigned long dns_value;
+            if (opt->ndns >= 3U) {
+                fputs("SSIDCONNECT: at most 3 /NAMESERVER options.\n", stderr);
+                return -1;
+            }
+            if (!require_value(argc, argv, &i, &value) ||
+                !parse_ipv4(value, &dns_value, opt->dns[opt->ndns]) ||
+                dns_value == 0UL || (dns_value >> 24) >= 224UL) {
+                fputs("SSIDCONNECT: /NAMESERVER requires a unicast IPv4 address a.b.c.d.\n",
+                      stderr);
+                return -1;
+            }
+            ++opt->ndns;
         } else if (option_equal(argv[i], "-HIDDEN")) {
             opt->hidden_ssid = 1;
         } else if (option_equal(argv[i], "-WPACONF")) {
@@ -625,6 +785,56 @@ static int parse_options(int argc, char **argv, struct options *opt)
             fprintf(stderr, "SSIDCONNECT: unknown option: %s\n", argv[i]);
             return -1;
         }
+    }
+
+    /* 0.20: /IP and /NETMASK select a static address.  They count as a
+     * /DHCP choice for the mode checks below (so /SCAN, /STATUS, /DISC and
+     * /RADIO off refuse them) and cannot be combined with a real /DHCP
+     * launcher. */
+    dhcp_given = opt->dhcp_explicit;
+    /* 0.21: gateway and name servers belong to the static address */
+    if ((opt->gateway[0] || opt->ndns) && !opt->ip[0]) {
+        fputs("SSIDCONNECT: /GATEWAY and /NAMESERVER require /IP and /NETMASK.\n",
+              stderr);
+        return -1;
+    }
+    if (opt->ip[0] || opt->netmask[0]) {
+        unsigned long inv = ~mask_value & 0xFFFFFFFFUL;
+        unsigned long host = ip_value & inv;
+        if (!opt->ip[0] || !opt->netmask[0]) {
+            fputs("SSIDCONNECT: /IP and /NETMASK must be given together.\n",
+                  stderr);
+            return -1;
+        }
+        if (dhcp_given && opt->dhcp != DHCP_NONE) {
+            fputs("SSIDCONNECT: /IP cannot be combined with /DHCP auto, dhclient, or dhcpstrt.\n",
+                  stderr);
+            return -1;
+        }
+        /* contiguous mask, not 0.0.0.0, not 255.255.255.255 */
+        if (mask_value == 0UL || mask_value == 0xFFFFFFFFUL ||
+            ((inv + 1UL) & inv) != 0UL) {
+            fputs("SSIDCONNECT: /NETMASK must be a contiguous netmask such as 255.255.255.0.\n",
+                  stderr);
+            return -1;
+        }
+        if (ip_value == 0UL || (ip_value >> 24) == 127UL ||
+            (ip_value >> 24) >= 224UL || host == 0UL || host == inv) {
+            fputs("SSIDCONNECT: /IP must be a unicast host address (not the network or broadcast address of /NETMASK).\n",
+                  stderr);
+            return -1;
+        }
+        if (opt->gateway[0]) {
+            unsigned long gh = gw_value & inv;
+            if ((gw_value & mask_value) != (ip_value & mask_value) ||
+                gh == 0UL || gh == inv || gw_value == ip_value) {
+                fputs("SSIDCONNECT: /GATEWAY must be another host address in the /IP subnet.\n",
+                      stderr);
+                return -1;
+            }
+        }
+        opt->dhcp = DHCP_STATIC;
+        opt->dhcp_explicit = 1;
     }
 
     /* 0.18: /STATUS only reads; /INT, /DEV and /QUIET are the only options
@@ -689,8 +899,9 @@ static int parse_options(int argc, char **argv, struct options *opt)
             opt->wpa_conf_existing || opt->psk[0] || opt->sae[0] ||
             opt->cipher_ccmp || opt->cipher_tkip ||
             opt->pmf != PMF_DEFAULT || opt->hidden_ssid ||
-            opt->have_bssid || opt->keep_conf || opt->iwpa) {
-            fputs("SSIDCONNECT: /SCAN cannot be combined with connection, disconnect, or WPA options.\n",
+            opt->have_bssid || opt->keep_conf || opt->iwpa ||
+            opt->dhcp == DHCP_STATIC) {
+            fputs("SSIDCONNECT: /SCAN cannot be combined with connection, disconnect, /IP, or WPA options.\n",
                   stderr);
             return -1;
         }
@@ -858,6 +1069,11 @@ static int parse_options(int argc, char **argv, struct options *opt)
         fputs("SSIDCONNECT: /KEEPCONF applies to a generated configuration; use it with /WPA. A /WPACONF file is never deleted.\n",
               stderr);
         return -1;
+    }
+    if (opt->dhcp == DHCP_STATIC) {
+        /* 0.20: the static path always runs the /SD cleanup first */
+        opt->stop_delete = 1;
+        return 0;
     }
     if (opt->stop_delete &&
         (opt->dhcp == DHCP_DHCLIENT || opt->dhcp == DHCP_NONE)) {
@@ -1553,6 +1769,56 @@ static int platform_netstat_text(const char *iface, char *text, size_t size,
     return 1;
 }
 
+/* 0.20: static address.  The /SD cleanup (stop the recorded DHCP client,
+ * ifconfig down, ifconfig delete) runs first so no DHCP client replaces
+ * the address afterwards; then "ifconfig lanN ip netmask mask up". */
+static int platform_set_static(const char *iface, const char *ip,
+                               const char *netmask, int quiet,
+                               const char **failed_at,
+                               unsigned long *os2_rc)
+{
+    char command[128];
+    int  rc;
+
+    if (!platform_stop_delete(iface, quiet, failed_at, os2_rc))
+        return 0;
+    sprintf(command, "ifconfig %s %s netmask %s up", iface, ip, netmask);
+    if (!quiet)
+        printf("SSIDCONNECT: running: %s\n", command);
+    fflush(stdout);
+    rc = system(command);
+    if (rc != 0) {
+        *failed_at = "IFCONFIG.EXE";
+        *os2_rc = (unsigned long)rc;
+        return 0;
+    }
+    *failed_at = NULL;
+    *os2_rc = 0;
+    return 1;
+}
+
+/* 0.21: default route.  An old default route (for example from DHCP) is
+ * removed first; that command fails harmlessly when there is none. */
+static int platform_set_gateway(const char *gateway, int quiet,
+                                unsigned long *os2_rc)
+{
+    char command[96];
+    int  rc;
+
+    strcpy(command, "route delete default");
+    if (!quiet)
+        printf("SSIDCONNECT: running: %s\n", command);
+    fflush(stdout);
+    (void)system(command);
+    sprintf(command, "route add default %s -hopcount 1", gateway);
+    if (!quiet)
+        printf("SSIDCONNECT: running: %s\n", command);
+    fflush(stdout);
+    rc = system(command);
+    *os2_rc = (unsigned long)rc;
+    return rc == 0;
+}
+
 static int platform_start_dhcp(enum dhcp_mode mode, const char *iface,
                                int stop_delete, int quiet,
                                const char **selected, unsigned long *session_id,
@@ -2098,6 +2364,38 @@ static int platform_launch_wpa(const struct options *opt, const char *config,
     *session_id = 77;
     *os2_rc = 0;
     return 1;
+}
+
+static int platform_set_static(const char *iface, const char *ip,
+                               const char *netmask, int quiet,
+                               const char **failed_at,
+                               unsigned long *os2_rc)
+{
+    if (!platform_stop_delete(iface, quiet, failed_at, os2_rc))
+        return 0;
+    if (!quiet)
+        printf("SSIDCONNECT: running: ifconfig %s %s netmask %s up\n",
+               iface, ip, netmask);
+    if (getenv("SSIDCONNECT_SIM_IFCONFIG_FAIL")) {
+        *failed_at = "IFCONFIG.EXE";
+        *os2_rc = 1;
+        return 0;
+    }
+    *failed_at = NULL;
+    *os2_rc = 0;
+    return 1;
+}
+
+static int platform_set_gateway(const char *gateway, int quiet,
+                                unsigned long *os2_rc)
+{
+    if (!quiet) {
+        printf("SSIDCONNECT: running: route delete default\n");
+        printf("SSIDCONNECT: running: route add default %s -hopcount 1\n",
+               gateway);
+    }
+    *os2_rc = getenv("SSIDCONNECT_SIM_ROUTE_FAIL") ? 1UL : 0UL;
+    return *os2_rc == 0;
 }
 
 static int platform_start_dhcp(enum dhcp_mode mode, const char *iface,
@@ -3884,6 +4182,37 @@ int main(int argc, char **argv)
     }
 
     platform_close_driver(driver);
+
+    if (opt.dhcp == DHCP_STATIC) {               /* 0.20 */
+        const char *failed_at = NULL;
+        if (!platform_set_static(opt.iface, opt.ip, opt.netmask, opt.quiet,
+                                 &failed_at, &os2_rc)) {
+            fprintf(stderr,
+                "SSIDCONNECT: association succeeded, but setting the static address failed at %s for %s (rc %lu).\n",
+                failed_at ? failed_at : "IFCONFIG.EXE", opt.iface, os2_rc);
+            return EXIT_DHCP;
+        }
+        if (!opt.quiet)
+            printf("SSIDCONNECT: static address %s netmask %s set on %s.\n",
+                   opt.ip, opt.netmask, opt.iface);
+        if (opt.gateway[0] &&
+            !platform_set_gateway(opt.gateway, opt.quiet, &os2_rc)) {   /* 0.21 */
+            fprintf(stderr,
+                "SSIDCONNECT: the static address is set, but adding the default route via %s failed (rc %lu).\n",
+                opt.gateway, os2_rc);
+            return EXIT_DHCP;
+        }
+        if (opt.ndns) {                                                 /* 0.21 */
+            const char *problem = NULL;
+            if (!write_resolv2(opt.dns, opt.ndns, opt.quiet, &problem)) {
+                fprintf(stderr,
+                    "SSIDCONNECT: the static address is set, but the name servers were not written: %s.\n",
+                    problem);
+                return EXIT_DHCP;
+            }
+        }
+        return 0;
+    }
 
     if (!platform_start_dhcp(opt.dhcp, opt.iface, opt.stop_delete, opt.quiet,
                              &dhcp_program, &session_id, &os2_rc)) {

@@ -88,6 +88,18 @@ extern const struct iwm_rt_seq_cmd iwm_rt_post_cmds[IWM_RT_POST_CMDS];
 #define IWM_RT_MPDU_SAMPLES           2U
 #define IWM_RT_MPDU_SAMPLE_LEN        64U
 #define IWM_RT_SCAN_TIMEOUT_US        10000000UL
+/* d148: a scan while associated (scan_assoc set).  The firmware leaves the
+ * channel of the association for at most MAX_OUT TU at a time and stays
+ * SUSPEND TU on it between (Linux iwl_mvm_scan_umac_dwell(), the timing of
+ * scan type MILD: 120/120).  struct iwl_scan_req_umac (v8 general part):
+ * max_out_time[0] at 24, suspend_time[0] at 32; the replayed request has 0
+ * (no limit, the unassociated values).  Not checked against the firmware's
+ * API version on hardware.  More time on channel: a longer timeout. */
+#define IWM_RT_SCAN_ASSOC_MAX_OUT_TU  120UL
+#define IWM_RT_SCAN_ASSOC_SUSPEND_TU  120UL
+#define IWM_RT_SCAN_OFF_MAX_OUT       24U
+#define IWM_RT_SCAN_OFF_SUSPEND       32U
+#define IWM_RT_SCAN_ASSOC_TIMEOUT_US  20000000UL
 /* Linux SCAN_COMPLETE_UMAC (legacy ID 0x0f) and REPLY_RX_MPDU_CMD (0xc1). */
 #define IWM_CMD_SCAN_COMPLETE_UMAC    0x0fU
 #define IWM_CMD_RX_MPDU               0xc1U
@@ -213,6 +225,12 @@ struct iwm_rt_fw {
     uint32_t scan_bad;
     uint32_t scan_lost;
     uint32_t scans;            /* completed scans since runtime ALIVE */
+    /* d148 */
+    uint8_t scan_assoc;        /* set by the caller: the next scan runs while
+                                  associated (time limits, longer timeout) */
+    uint16_t scan_seq;         /* iwm_genmac_scan_begin() of the last scan */
+    uint32_t scan_max_out_tu;  /* timing the last scan request carried */
+    uint32_t scan_suspend_tu;
     struct iwm_scan_result scan_tmp; /* static scratch, not ring-0 stack */
 };
 

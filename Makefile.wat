@@ -50,10 +50,10 @@ KEELIB    = $(MINIDDK)\base32\lib\kee.lib
 IWM_VER_MAJOR = 1
 !endif
 !ifndef IWM_VER_MINOR
-IWM_VER_MINOR = 0
+IWM_VER_MINOR = 1
 !endif
 !ifndef IWM_VER_BUILD
-IWM_VER_BUILD = 146
+IWM_VER_BUILD = 0
 !endif
 IWM_VERSION = $(IWM_VER_MAJOR).$(IWM_VER_MINOR).$(IWM_VER_BUILD)
 IWM_VER_DEFS = -dIWM_VER_MAJOR=$(IWM_VER_MAJOR) -dIWM_VER_MINOR=$(IWM_VER_MINOR) -dIWM_VER_BUILD=$(IWM_VER_BUILD)
@@ -68,12 +68,18 @@ BLDLEVEL_CMD = tools\bldlevel.cmd
 # "bldlevel build\SSIDCONNECT.EXE" shows for example 0.17.133.  The
 # major.minor here must match SSIDCON_SRC_MAJOR/MINOR in tools\ssidconnect.c;
 # the compiler stops with an error when they differ.
-SSIDCON_VER_MAJOR = 0
-SSIDCON_VER_MINOR = 19
+SSIDCON_VER_MAJOR = 1
+SSIDCON_VER_MINOR = 0
 SSIDCON_VERSION = $(SSIDCON_VER_MAJOR).$(SSIDCON_VER_MINOR).$(IWM_VER_BUILD)
 SSIDCON_VER_DEFS = -dSSIDCON_VER_MAJOR=$(SSIDCON_VER_MAJOR) -dSSIDCON_VER_MINOR=$(SSIDCON_VER_MINOR)
 IWMFWLD_BLD_DESC = IWMFWLD firmware loader for IWM32
 SSIDCON_BLD_DESC = SSIDCONNECT GenMAC wireless connect utility
+# SSIDCGUI.EXE (PM front end for SSIDCONNECT.EXE).  major.minor must match
+# APP_VERSION in tools\ssidcgui.c; the build field is the driver build.
+SSIDCGUI_VER_MAJOR = 1
+SSIDCGUI_VER_MINOR = 0
+SSIDCGUI_VERSION = $(SSIDCGUI_VER_MAJOR).$(SSIDCGUI_VER_MINOR).$(IWM_VER_BUILD)
+SSIDCGUI_BLD_DESC = SSIDCGUI PM front end for SSIDCONNECT
 
 # Extra compiler defines, e.g. wmake -f makefile.wat driver IWM_DEFS=-dIWM_INIT_SPLIT_GLOBAL=1
 !ifndef IWM_DEFS
@@ -88,6 +94,7 @@ B = build
 DRIVER = $(B)\IWM32.OS2
 LOADER = $(B)\IWMFWLD.EXE
 SSIDCON = $(B)\SSIDCONNECT.EXE
+SSIDCGUI = $(B)\SSIDCGUI.EXE
 # lantran.log message file read by NdisInit()/NdisLogMsg(); install it
 # beside IWM32.OS2 in \IBMCOM\MACS.
 MSGSRC = os2\iwm32.acs
@@ -95,6 +102,7 @@ MSGFILE = $(B)\IWM32.MSG
 LNKFILE = $(O)\IWM32.lnk
 LOADER_LNK = $(O)\IWMFWLD.lnk
 SSIDCON_LNK = $(O)\SSIDCON.lnk
+SSIDCGUI_LNK = $(O)\SSIDCGUI.lnk
 
 INC_R0 = -i=include -i=os2 -i=$(DRV32_H) -i=$(MINIDDK_H) -i=$(OS2TK_H) &
          -i=$(ACPITK_H) -i=$(DDK_H) -i=$(WATCOM_H)
@@ -111,17 +119,21 @@ CF_R3 = -q -bt=os2 -zq -wx -6s -zp4 -d__OS2__ -bm -obilmr -we -ei &
 # gives wcl386 (wcc386 defaults; no -wx/-we, which the ring-3 build of these
 # two files has not been run with).
 CF_SC = -q -bt=os2 -zq -d__OS2__ $(INC_R3) $(IWM_VER_DEFS) $(SSIDCON_VER_DEFS)
+# ssidcgui: PM program with a worker thread, so -bm (multithreaded runtime).
+CF_GUI = -q -bt=os2 -zq -bm -d__OS2__ $(INC_R3) $(IWM_VER_DEFS)
 
 R0_OBJS = $(O)\r0_strat.obj $(O)\r0_m1.obj $(O)\r0_rm.obj $(O)\r0_bar.obj $(O)\r0_fw.obj $(O)\r0_ioctl.obj &
           $(O)\r0_d32_ndis.obj $(O)\r0_ndis.obj $(O)\r0_devices.obj $(O)\r0_crc32.obj $(O)\r0_fw_stream.obj $(O)\r0_fw_image.obj &
            $(O)\r0_fw_loader.obj $(O)\r0_transport.obj $(O)\r0_hw.obj $(O)\r0_rings.obj &
            $(O)\r0_rx.obj $(O)\r0_tx.obj $(O)\r0_genmac.obj $(O)\r0_init_fw.obj $(O)\r0_rt_fw.obj $(O)\r0_rt_seq.obj $(O)\r0_scan.obj $(O)\r0_assoc.obj $(O)\r0_sta.obj $(O)\r0_sta_seq.obj $(O)\r0_data.obj &
-           $(O)\r0_crypto.obj $(O)\r0_pmf.obj $(O)\r0_supp.obj $(O)\r0_ecc.obj $(O)\r0_sae.obj $(O)\r0_caps.obj
+           $(O)\r0_crypto.obj $(O)\r0_pmf.obj $(O)\r0_supp.obj $(O)\r0_ecc.obj $(O)\r0_sae.obj $(O)\r0_caps.obj $(O)\r0_roam.obj
 R3_OBJS = $(O)\r3_iwmfwld.obj $(O)\r3_crc32.obj
 SC_OBJS = $(O)\r3_ssidconnect.obj $(O)\r3_crypto.obj
+GUI_OBJS = $(O)\r3_ssidcgui.obj
 
 all: .SYMBOLIC check ring3 driver
-ring3: .SYMBOLIC dirs $(LOADER) $(SSIDCON)
+ring3: .SYMBOLIC dirs $(LOADER) $(SSIDCON) $(SSIDCGUI)
+ssidcgui: .SYMBOLIC dirs $(SSIDCGUI)
 driver: .SYMBOLIC check dirs $(DRIVER) $(MSGFILE)
 msg: .SYMBOLIC dirs $(MSGFILE)
 
@@ -221,6 +233,9 @@ $(O)\r0_sae.obj: core\iwm_sae.c include\iwm_sae.h include\iwm_ecc.h include\iwm_
 $(O)\r0_caps.obj: core\iwm_caps.c include\iwm_caps.h .AUTODEPEND
     $(CC) $(CF_R0) -fo=$@ core\iwm_caps.c
 
+$(O)\r0_roam.obj: core\iwm_roam.c include\iwm_roam.h include\iwm_genmac.h include\iwm_assoc.h .AUTODEPEND
+    $(CC) $(CF_R0) -fo=$@ core\iwm_roam.c
+
 $(O)\r3_iwmfwld.obj: tools\iwmfwld.c include\iwm_version.h makefile.wat .AUTODEPEND
     $(CC) $(CF_R3) -fo=$@ tools\iwmfwld.c
 $(O)\r3_crc32.obj: core\iwm_crc32.c .AUTODEPEND
@@ -229,6 +244,8 @@ $(O)\r3_ssidconnect.obj: tools\ssidconnect.c include\iwm_iwpa_oid.h include\iwm_
     $(CC) $(CF_SC) -fo=$@ tools\ssidconnect.c
 $(O)\r3_crypto.obj: core\iwm_crypto.c include\iwm_crypto.h .AUTODEPEND
     $(CC) $(CF_SC) -fo=$@ core\iwm_crypto.c
+$(O)\r3_ssidcgui.obj: tools\ssidcgui.c makefile.wat .AUTODEPEND
+    $(CC) $(CF_GUI) -fo=$@ tools\ssidcgui.c
 
 # The two programs are linked from response files so that tools\bldlevel.cmd
 # can add the BLDLEVEL description, as for IWM32.OS2.
@@ -237,6 +254,9 @@ $(LOADER): $(R3_OBJS) $(LOADER_LNK)
 
 $(SSIDCON): $(SC_OBJS) $(SSIDCON_LNK)
     $(LINK) @$(SSIDCON_LNK)
+
+$(SSIDCGUI): $(GUI_OBJS) $(SSIDCGUI_LNK)
+    $(LINK) @$(SSIDCGUI_LNK)
 
 $(LOADER_LNK): makefile.wat $(BLDLEVEL_CMD) $(R3_OBJS)
     @%create $@
@@ -254,6 +274,15 @@ $(SSIDCON_LNK): makefile.wat $(BLDLEVEL_CMD) $(SC_OBJS)
     @%append $@ option quiet
     $(BLDLEVEL_CMD) $@,$(IWM_BLD_VENDOR),$(SSIDCON_VERSION),$(SSIDCON_BLD_DESC)
     @for %f in ($(SC_OBJS)) do @%append $@ file %f
+    @%append $@ libpath $(OS2TK_LIB)
+
+$(SSIDCGUI_LNK): makefile.wat $(BLDLEVEL_CMD) $(GUI_OBJS)
+    @%create $@
+    @%append $@ name $(SSIDCGUI)
+    @%append $@ system os2v2_pm
+    @%append $@ option quiet
+    $(BLDLEVEL_CMD) $@,$(IWM_BLD_VENDOR),$(SSIDCGUI_VERSION),$(SSIDCGUI_BLD_DESC)
+    @for %f in ($(GUI_OBJS)) do @%append $@ file %f
     @%append $@ libpath $(OS2TK_LIB)
 
 $(DRIVER): $(R0_OBJS) $(LNKFILE)
@@ -281,6 +310,7 @@ $(LNKFILE): makefile.wat $(BLDLEVEL_CMD) $(R0_OBJS)
 paths: .SYMBOLIC
     @echo VERSION = $(IWM_VERSION)
     @echo SSIDCON = $(SSIDCON_VERSION)
+    @echo SSIDCGUI = $(SSIDCGUI_VERSION)
     @echo WATCOM  = $(WATCOM)
     @echo OS2TK   = $(OS2TK)
     @echo MINIDDK = $(MINIDDK)
@@ -295,11 +325,14 @@ clean: .SYMBOLIC
     @if exist $(LNKFILE) del $(LNKFILE)
     @if exist $(LOADER_LNK) del $(LOADER_LNK)
     @if exist $(SSIDCON_LNK) del $(SSIDCON_LNK)
+    @if exist $(SSIDCGUI_LNK) del $(SSIDCGUI_LNK)
     @if exist $(B)\IWM32.map del $(B)\IWM32.map
     @if exist $(DRIVER) del $(DRIVER)
     @if exist $(LOADER) del $(LOADER)
     @if exist $(SSIDCON) del $(SSIDCON)
+    @if exist $(SSIDCGUI) del $(SSIDCGUI)
     @if exist $(MSGFILE) del $(MSGFILE)
     @if exist *.err del *.err
+
 
 

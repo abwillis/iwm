@@ -131,6 +131,10 @@ struct iwm_scan_result {
     uint8_t wmm;              /* WMM information or parameter element present */
     uint8_t ht;               /* HT capabilities element present (>= 26 bytes) */
     uint8_t vht;              /* VHT capabilities element present (>= 12 bytes) */
+    /* d148: iwm_scan_cache.seq of the scan that last saw this BSS (0 never
+     * stamped).  Roaming takes candidates from the latest scan only; scans
+     * while associated drop entries no recent scan saw. */
+    uint16_t seen;
     uint8_t ies[IWM_SCAN_MAX_IE];
     /* RSN and WPA elements that did not fit into ies[] (a 5 GHz AP's beacon
      * carries 330-370 bytes of elements, the copy 244): kept whole here, in the
@@ -143,7 +147,7 @@ struct iwm_scan_result {
 
 struct iwm_scan_cache {
     uint16_t count;
-    uint16_t reserved;
+    uint16_t seq;             /* d148: scan sequence, 1..65535 (was reserved) */
     uint32_t generation;
     struct iwm_scan_result result[IWM_SCAN_MAX_RESULTS];
 };
@@ -170,6 +174,12 @@ int iwm_genmac_scan_upsert(struct iwm_adapter *adapter,
 int iwm_genmac_scan_add(struct iwm_adapter *adapter,
                         const struct iwm_scan_result *result);
 void iwm_genmac_scan_complete(struct iwm_adapter *adapter, int status);
+/* d148: a firmware scan starts: the next sequence number (never 0), which
+ * every result it adds or refreshes carries in .seen.  0 without a cache. */
+uint16_t iwm_genmac_scan_begin(struct iwm_adapter *adapter);
+/* d148: drop the entries that none of the last keep scans saw (keep >= 1),
+ * never the associated BSS.  Returns the number dropped. */
+unsigned iwm_genmac_scan_prune(struct iwm_adapter *adapter, unsigned keep);
 /* Association outcome from the OS layer: connected, BSSID and signal for the
  * GET OIDs, and a status-generation bump for XWLAN. */
 void iwm_genmac_link_up(struct iwm_adapter *adapter, const uint8_t bssid[6],

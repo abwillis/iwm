@@ -107,6 +107,9 @@ void iwm_d32_isr_log(const char *why);
 unsigned long iwm_d32_tsc(void);
 /* d140: TSC cycles per millisecond measured at probe time (0 = unknown). */
 unsigned long iwm_d32_tsc_ms(void);
+/* d148: monotonic milliseconds (starts at 1, 0 = no cycle-counter rate
+ * measured).  IOCTL thread only. */
+unsigned long iwm_d32_ms(void);
 /* d117a: one-shot RX periodic interrupt in about 8 ms (Linux
  * iwl_pcie_irq_handler(): CSR_INT_PERIODIC_REG = CSR_INT_PERIODIC_ENA).
  * Used when an RX drain leaves buffers behind, so the next interrupt-time

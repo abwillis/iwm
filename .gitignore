@@ -15,3 +15,5 @@ SSIDConnect/
 out-*/
 package/
 replace-wrnd32.sh
+build.txt
+obj/

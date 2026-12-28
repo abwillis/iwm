@@ -114,6 +114,54 @@ ULONG iwm_d32_tsc_ms(void)
     return g_tsc_ms;
 }
 
+/* d148: high half of the cycle counter (rdtsc edx). */
+ULONG iwm_tsc_hi(void);
+#pragma aux iwm_tsc_hi = 0x0f 0x31 value [edx] modify [eax];
+static ULONG g_ms_hi, g_ms_lo, g_ms_acc, g_ms_rem;
+static int g_ms_init;
+
+/* d148: milliseconds since the first call (starts at 1), from the full
+ * 64-bit cycle counter without 64-bit arithmetic: the low 32 bits alone wrap
+ * after about one second, and the roam timers and the PMKSA lifetime need
+ * seconds to hours.  2^32 cycles count as 0xffffffff / g_tsc_ms whole ms
+ * (at most 1 ms short per 2^32 cycles, about 0.1 % at 4 GHz; enough for the
+ * roam timers and the PMKSA lifetime).  A counter behind the last reading (a
+ * processor whose counter lags) leaves the clock where it is.  Not locked:
+ * called only from the serialized IOCTL thread (iwm_d32_ioctl()). */
+ULONG iwm_d32_ms(void)
+{
+    ULONG hi, lo, h2, dhi, dlo, ms;
+    if (!g_tsc_ms)
+        return 0;
+    do {
+        hi = iwm_tsc_hi();
+        lo = iwm_tsc();
+        h2 = iwm_tsc_hi();
+    } while (hi != h2);
+    if (!g_ms_init) {
+        g_ms_init = 1;
+        g_ms_hi = hi;
+        g_ms_lo = lo;
+        g_ms_acc = 1;
+        g_ms_rem = 0;
+        return g_ms_acc;
+    }
+    dlo = lo - g_ms_lo;
+    dhi = hi - g_ms_hi - (lo < g_ms_lo ? 1UL : 0UL);
+    if (dhi & 0x80000000UL)
+        return g_ms_acc;                  /* behind: no step */
+    ms = dhi * (0xffffffffUL / g_tsc_ms) + dlo / g_tsc_ms;
+    g_ms_rem += dlo % g_tsc_ms;
+    if (g_ms_rem >= g_tsc_ms) {
+        ms += g_ms_rem / g_tsc_ms;
+        g_ms_rem %= g_tsc_ms;
+    }
+    g_ms_acc += ms;
+    g_ms_hi = hi;
+    g_ms_lo = lo;
+    return g_ms_acc;
+}
+
 void iwm_d32_rx_periodic_arm(void)
 {
     KernAcquireSpinLock(&g_lock);

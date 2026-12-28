@@ -504,6 +504,26 @@ void iwm_genmac_scan_reset(struct iwm_adapter *a)
     ++a->scan_cache->generation;
 }
 
+/* d148: the associated BSS is never evicted or pruned (roaming compares
+ * against it, XWLAN shows it). */
+static int is_assoc_bss(const struct iwm_adapter *a,
+                        const struct iwm_scan_result *r)
+{
+    return a->connected && memcmp(r->bssid, a->bssid, 6) == 0;
+}
+
+/* d148: scans between the entry's stamp and the current one (0xffff for an
+ * unstamped entry, 0 for all before the first iwm_genmac_scan_begin()). */
+static uint16_t scan_age(const struct iwm_scan_cache *c,
+                         const struct iwm_scan_result *r)
+{
+    if (!c->seq)
+        return 0;                     /* no scan stamped yet: d147 rules */
+    if (!r->seen)
+        return 0xffffU;
+    return (uint16_t)(c->seq - r->seen);
+}
+
 int iwm_genmac_scan_add(struct iwm_adapter *a,
                         const struct iwm_scan_result *result)
 {
@@ -518,19 +538,69 @@ int iwm_genmac_scan_add(struct iwm_adapter *a,
     if (cache->count >= IWM_SCAN_MAX_RESULTS) {
         /* d83: d82 scan - 55 frames, cache full at 28 with 2.4 GHz entries,
          * 11 lost; 5 GHz BSSs come later in the scan and were never kept.
-         * A stronger result replaces the weakest entry. */
-        uint16_t i, w = 0;
-        for (i = 1; i < cache->count; ++i)
-            if (cache->result[i].rssi_dbm < cache->result[w].rssi_dbm)
+         * A stronger result replaces the weakest entry.
+         * d148: an entry an earlier scan saw (the oldest first) goes before
+         * any entry of this scan; the associated BSS stays. */
+        uint16_t i, w = 0xffffU, old = 0xffffU, age, oldest = 0;
+        for (i = 0; i < cache->count; ++i) {
+            const struct iwm_scan_result *r = &cache->result[i];
+            if (is_assoc_bss(a, r))
+                continue;
+            age = scan_age(cache, r);
+            if (age && (old == 0xffffU || age > oldest)) {
+                old = i;
+                oldest = age;
+            }
+            if (w == 0xffffU || r->rssi_dbm < cache->result[w].rssi_dbm)
                 w = i;
-        if (result->rssi_dbm <= cache->result[w].rssi_dbm)
+        }
+        if (old != 0xffffU) {
+            w = old;
+        } else if (w == 0xffffU ||
+                   result->rssi_dbm <= cache->result[w].rssi_dbm) {
             return IWM_EOVERFLOW;
+        }
         memcpy(&cache->result[w], result, sizeof(cache->result[w]));
+        cache->result[w].seen = cache->seq;
         return IWM_OK;
     }
     dst = &cache->result[cache->count++];
     memcpy(dst, result, sizeof(*dst));
+    dst->seen = cache->seq;
     return IWM_OK;
+}
+
+uint16_t iwm_genmac_scan_begin(struct iwm_adapter *a)
+{
+    if (!a || !a->scan_cache)
+        return 0;
+    if (++a->scan_cache->seq == 0)
+        a->scan_cache->seq = 1;
+    return a->scan_cache->seq;
+}
+
+unsigned iwm_genmac_scan_prune(struct iwm_adapter *a, unsigned keep)
+{
+    struct iwm_scan_cache *cache;
+    uint16_t i, n = 0;
+    unsigned dropped = 0;
+    if (!a || !a->scan_cache || !keep)
+        return 0;
+    cache = a->scan_cache;
+    for (i = 0; i < cache->count; ++i) {
+        const struct iwm_scan_result *r = &cache->result[i];
+        if (!is_assoc_bss(a, r) && scan_age(cache, r) >= keep) {
+            ++dropped;
+            continue;
+        }
+        if (n != i)
+            memcpy(&cache->result[n], r, sizeof(*r));
+        ++n;
+    }
+    cache->count = n;
+    if (dropped)
+        ++cache->generation;
+    return dropped;
 }
 
 int iwm_genmac_scan_upsert(struct iwm_adapter *a,
@@ -547,6 +617,7 @@ int iwm_genmac_scan_upsert(struct iwm_adapter *a,
     for (i = 0; i < cache->count; ++i) {
         if (memcmp(cache->result[i].bssid, result->bssid, 6) == 0) {
             memcpy(&cache->result[i], result, sizeof(*result));
+            cache->result[i].seen = cache->seq;      /* d148 */
             return IWM_OK;
         }
     }
