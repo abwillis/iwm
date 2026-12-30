@@ -285,7 +285,8 @@ static void usage(FILE *stream)
         "  /TIMEOUT seconds        Link wait, 1 through 600 (default: 30)\n"
         "  /POLL milliseconds      Poll interval, 50 through 5000 (default: 250)\n"
         "  /DHCP auto|dhclient|dhcpstrt|none\n"
-        "                           DHCP launcher (default: auto)\n"
+        "                           DHCP launcher (default: auto = DHCPSTRT,\n"
+        "                           or DHCLIENT when DHCPSTRT is not installed)\n"
         "  /IP a.b.c.d /NETMASK a.b.c.d\n"
         "                           Static IPv4 address instead of DHCP: stops\n"
         "                           the recorded DHCP client, deletes lanN's old\n"
@@ -1599,6 +1600,35 @@ static int start_background_command(const char *title, const char *command,
     rc = DosStartSession(&start, &session, &pid);
     if (rc == ERROR_SMG_START_IN_BACKGROUND)
         rc = NO_ERROR;
+    if (rc != NO_ERROR) {
+        /* A detached process (SSIDAUTO started with DETACH or from the
+         * XCenter widget) has no session and cannot start one.  Run
+         * CMD.EXE detached instead; it inherits this process's standard
+         * handles, which is harmless for DHCLIENT/DHCPSTRT/WPA_SUPPLICANT. */
+        char        args[800];
+        char        obj[CCHMAXPATH];
+        char        cmd_exe[260];
+        RESULTCODES res;
+        size_t      n = strlen(command);
+        APIRET      rc2;
+
+        if (n + 10 < sizeof(args) &&
+            find_program("CMD.EXE", cmd_exe, sizeof(cmd_exe))) {
+            memcpy(args, "CMD.EXE", 8);
+            memcpy(args + 8, command, n + 1);
+            args[8 + n + 1] = 0;
+            obj[0] = 0;
+            rc2 = DosExecPgm(obj, sizeof(obj), EXEC_BACKGROUND, (PSZ)args,
+                             NULL, &res, (PSZ)cmd_exe);
+            if (rc2 == NO_ERROR) {
+                printf("SSIDCONNECT: no session available (rc=%lu); "
+                       "started detached instead\n", (unsigned long)rc);
+                fflush(stdout);
+                session = 0;
+                rc = NO_ERROR;
+            }
+        }
+    }
     *session_id = (unsigned long)session;
     *os2_rc = (unsigned long)rc;
     return rc == NO_ERROR;
@@ -1835,17 +1865,19 @@ static int platform_start_dhcp(enum dhcp_mode mode, const char *iface,
         return 1;
     }
 
-    if ((mode == DHCP_AUTO || mode == DHCP_DHCLIENT) && !stop_delete &&
-        find_program("DHCLIENT.EXE", path, sizeof(path))) {
-        program = "DHCLIENT.EXE";
-        sprintf(command, "/C %s %s", program, iface);
-    } else if ((mode == DHCP_AUTO || mode == DHCP_DHCPSTRT) &&
-               find_program("DHCPSTRT.EXE", path, sizeof(path))) {
+    /* auto prefers DHCPSTRT; DHCLIENT only when it is asked for
+     * (/DHCP dhclient) or DHCPSTRT is not installed. */
+    if ((mode == DHCP_AUTO || mode == DHCP_DHCPSTRT) &&
+        find_program("DHCPSTRT.EXE", path, sizeof(path))) {
         program = "DHCPSTRT.EXE";
         if (stop_delete)
             sprintf(command, "/C %s -i %s", program, iface);
         else
             sprintf(command, "/C %s -i %s -d 0", program, iface);
+    } else if ((mode == DHCP_AUTO || mode == DHCP_DHCLIENT) && !stop_delete &&
+               find_program("DHCLIENT.EXE", path, sizeof(path))) {
+        program = "DHCLIENT.EXE";
+        sprintf(command, "/C %s %s", program, iface);
     } else {
         *selected = mode == DHCP_DHCLIENT ? "DHCLIENT.EXE" :
                     mode == DHCP_DHCPSTRT ? "DHCPSTRT.EXE" :
@@ -2412,13 +2444,14 @@ static int platform_start_dhcp(enum dhcp_mode mode, const char *iface,
     }
     if (stop_delete && !quiet)
         printf("SSIDCONNECT: -SD running: dhcpstrt -i %s\n", iface);
-    *selected = mode == DHCP_DHCPSTRT ? "DHCPSTRT.EXE" :
-                mode == DHCP_NONE ? "none" : "DHCLIENT.EXE";
+    /* auto picks DHCPSTRT, as on OS/2 */
+    *selected = mode == DHCP_DHCLIENT ? "DHCLIENT.EXE" :
+                mode == DHCP_NONE ? "none" : "DHCPSTRT.EXE";
     *session_id = mode == DHCP_NONE ? 0UL : 42UL;
     *os2_rc = 0;
     if (mode != DHCP_NONE)
-        dhcp_record_write(iface, mode == DHCP_DHCPSTRT ? DHCP_REC_DHCPSTRT :
-                          DHCP_REC_DHCLIENT, quiet);
+        dhcp_record_write(iface, mode == DHCP_DHCLIENT ? DHCP_REC_DHCLIENT :
+                          DHCP_REC_DHCPSTRT, quiet);
     return 1;
 }
 

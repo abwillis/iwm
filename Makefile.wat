@@ -77,9 +77,21 @@ SSIDCON_BLD_DESC = SSIDCONNECT GenMAC wireless connect utility
 # SSIDCGUI.EXE (PM front end for SSIDCONNECT.EXE).  major.minor must match
 # APP_VERSION in tools\ssidcgui.c; the build field is the driver build.
 SSIDCGUI_VER_MAJOR = 1
-SSIDCGUI_VER_MINOR = 0
+SSIDCGUI_VER_MINOR = 1
 SSIDCGUI_VERSION = $(SSIDCGUI_VER_MAJOR).$(SSIDCGUI_VER_MINOR).$(IWM_VER_BUILD)
 SSIDCGUI_BLD_DESC = SSIDCGUI PM front end for SSIDCONNECT
+# SSIDAUTO.EXE (background auto-connect for saved connections).  major.minor
+# must match AUTO_VERSION in tools\ssidauto.c.
+SSIDAUTO_VER_MAJOR = 1
+SSIDAUTO_VER_MINOR = 0
+SSIDAUTO_VERSION = $(SSIDAUTO_VER_MAJOR).$(SSIDAUTO_VER_MINOR).$(IWM_VER_BUILD)
+SSIDAUTO_BLD_DESC = SSIDAUTO auto-connect for SSIDCONNECT
+# SSIDWGT.DLL (XCenter widget for SSIDAUTO).  The build field is the driver
+# build.
+SSIDWGT_VER_MAJOR = 1
+SSIDWGT_VER_MINOR = 0
+SSIDWGT_VERSION = $(SSIDWGT_VER_MAJOR).$(SSIDWGT_VER_MINOR).$(IWM_VER_BUILD)
+SSIDWGT_BLD_DESC = SSIDWGT XCenter widget for SSIDAUTO
 
 # Extra compiler defines, e.g. wmake -f makefile.wat driver IWM_DEFS=-dIWM_INIT_SPLIT_GLOBAL=1
 !ifndef IWM_DEFS
@@ -95,6 +107,8 @@ DRIVER = $(B)\IWM32.OS2
 LOADER = $(B)\IWMFWLD.EXE
 SSIDCON = $(B)\SSIDCONNECT.EXE
 SSIDCGUI = $(B)\SSIDCGUI.EXE
+SSIDAUTO = $(B)\SSIDAUTO.EXE
+SSIDWGT = $(B)\SSIDWGT.DLL
 # lantran.log message file read by NdisInit()/NdisLogMsg(); install it
 # beside IWM32.OS2 in \IBMCOM\MACS.
 MSGSRC = os2\iwm32.acs
@@ -103,6 +117,8 @@ LNKFILE = $(O)\IWM32.lnk
 LOADER_LNK = $(O)\IWMFWLD.lnk
 SSIDCON_LNK = $(O)\SSIDCON.lnk
 SSIDCGUI_LNK = $(O)\SSIDCGUI.lnk
+SSIDAUTO_LNK = $(O)\SSIDAUTO.lnk
+SSIDWGT_LNK = $(O)\SSIDWGT.lnk
 
 INC_R0 = -i=include -i=os2 -i=$(DRV32_H) -i=$(MINIDDK_H) -i=$(OS2TK_H) &
          -i=$(ACPITK_H) -i=$(DDK_H) -i=$(WATCOM_H)
@@ -121,6 +137,11 @@ CF_R3 = -q -bt=os2 -zq -wx -6s -zp4 -d__OS2__ -bm -obilmr -we -ei &
 CF_SC = -q -bt=os2 -zq -d__OS2__ $(INC_R3) $(IWM_VER_DEFS) $(SSIDCON_VER_DEFS)
 # ssidcgui: PM program with a worker thread, so -bm (multithreaded runtime).
 CF_GUI = -q -bt=os2 -zq -bm -d__OS2__ $(INC_R3) $(IWM_VER_DEFS)
+# ssidwgt: XCenter plug-in DLL loaded into the WPS process.  -bd builds for
+# a DLL; -s turns stack checking off because the window procedure runs on
+# the WPS thread, whose stack the Watcom runtime does not know.  The DLL
+# gets its own ssidprof object (r3w_) built with these options.
+CF_WGT = -q -bt=os2 -zq -bm -bd -s -d__OS2__ $(INC_R3) $(IWM_VER_DEFS)
 
 R0_OBJS = $(O)\r0_strat.obj $(O)\r0_m1.obj $(O)\r0_rm.obj $(O)\r0_bar.obj $(O)\r0_fw.obj $(O)\r0_ioctl.obj &
           $(O)\r0_d32_ndis.obj $(O)\r0_ndis.obj $(O)\r0_devices.obj $(O)\r0_crc32.obj $(O)\r0_fw_stream.obj $(O)\r0_fw_image.obj &
@@ -129,11 +150,15 @@ R0_OBJS = $(O)\r0_strat.obj $(O)\r0_m1.obj $(O)\r0_rm.obj $(O)\r0_bar.obj $(O)\r
            $(O)\r0_crypto.obj $(O)\r0_pmf.obj $(O)\r0_supp.obj $(O)\r0_ecc.obj $(O)\r0_sae.obj $(O)\r0_caps.obj $(O)\r0_roam.obj
 R3_OBJS = $(O)\r3_iwmfwld.obj $(O)\r3_crc32.obj
 SC_OBJS = $(O)\r3_ssidconnect.obj $(O)\r3_crypto.obj
-GUI_OBJS = $(O)\r3_ssidcgui.obj
+GUI_OBJS = $(O)\r3_ssidcgui.obj $(O)\r3_ssidprof.obj
+AUTO_OBJS = $(O)\r3_ssidauto.obj $(O)\r3_ssidprof.obj
+WGT_OBJS = $(O)\r3w_ssidwgt.obj $(O)\r3w_ssidprof.obj
 
 all: .SYMBOLIC check ring3 driver
-ring3: .SYMBOLIC dirs $(LOADER) $(SSIDCON) $(SSIDCGUI)
+ring3: .SYMBOLIC dirs $(LOADER) $(SSIDCON) $(SSIDCGUI) $(SSIDAUTO) $(SSIDWGT)
 ssidcgui: .SYMBOLIC dirs $(SSIDCGUI)
+ssidauto: .SYMBOLIC dirs $(SSIDAUTO)
+xcwidget: .SYMBOLIC dirs $(SSIDWGT)
 driver: .SYMBOLIC check dirs $(DRIVER) $(MSGFILE)
 msg: .SYMBOLIC dirs $(MSGFILE)
 
@@ -244,8 +269,16 @@ $(O)\r3_ssidconnect.obj: tools\ssidconnect.c include\iwm_iwpa_oid.h include\iwm_
     $(CC) $(CF_SC) -fo=$@ tools\ssidconnect.c
 $(O)\r3_crypto.obj: core\iwm_crypto.c include\iwm_crypto.h .AUTODEPEND
     $(CC) $(CF_SC) -fo=$@ core\iwm_crypto.c
-$(O)\r3_ssidcgui.obj: tools\ssidcgui.c makefile.wat .AUTODEPEND
+$(O)\r3_ssidcgui.obj: tools\ssidcgui.c tools\ssidprof.h makefile.wat .AUTODEPEND
     $(CC) $(CF_GUI) -fo=$@ tools\ssidcgui.c
+$(O)\r3_ssidprof.obj: tools\ssidprof.c tools\ssidprof.h .AUTODEPEND
+    $(CC) $(CF_GUI) -fo=$@ tools\ssidprof.c
+$(O)\r3_ssidauto.obj: tools\ssidauto.c tools\ssidprof.h makefile.wat .AUTODEPEND
+    $(CC) $(CF_GUI) -fo=$@ tools\ssidauto.c
+$(O)\r3w_ssidwgt.obj: tools\ssidwgt.c tools\xcwidget.h tools\ssidprof.h makefile.wat .AUTODEPEND
+    $(CC) $(CF_WGT) -fo=$@ tools\ssidwgt.c
+$(O)\r3w_ssidprof.obj: tools\ssidprof.c tools\ssidprof.h .AUTODEPEND
+    $(CC) $(CF_WGT) -fo=$@ tools\ssidprof.c
 
 # The two programs are linked from response files so that tools\bldlevel.cmd
 # can add the BLDLEVEL description, as for IWM32.OS2.
@@ -257,6 +290,11 @@ $(SSIDCON): $(SC_OBJS) $(SSIDCON_LNK)
 
 $(SSIDCGUI): $(GUI_OBJS) $(SSIDCGUI_LNK)
     $(LINK) @$(SSIDCGUI_LNK)
+$(SSIDAUTO): $(AUTO_OBJS) $(SSIDAUTO_LNK)
+    $(LINK) @$(SSIDAUTO_LNK)
+
+$(SSIDWGT): $(WGT_OBJS) $(SSIDWGT_LNK)
+    $(LINK) @$(SSIDWGT_LNK)
 
 $(LOADER_LNK): makefile.wat $(BLDLEVEL_CMD) $(R3_OBJS)
     @%create $@
@@ -285,6 +323,28 @@ $(SSIDCGUI_LNK): makefile.wat $(BLDLEVEL_CMD) $(GUI_OBJS)
     @for %f in ($(GUI_OBJS)) do @%append $@ file %f
     @%append $@ libpath $(OS2TK_LIB)
 
+$(SSIDAUTO_LNK): makefile.wat $(BLDLEVEL_CMD) $(AUTO_OBJS)
+    @%create $@
+    @%append $@ name $(SSIDAUTO)
+    @%append $@ system os2v2
+    @%append $@ option quiet
+    $(BLDLEVEL_CMD) $@,$(IWM_BLD_VENDOR),$(SSIDAUTO_VERSION),$(SSIDAUTO_BLD_DESC)
+    @for %f in ($(AUTO_OBJS)) do @%append $@ file %f
+    @%append $@ libpath $(OS2TK_LIB)
+
+# SSIDWGT.DLL: per-process data, XCenter plug-in exports by ordinal.
+$(SSIDWGT_LNK): makefile.wat $(BLDLEVEL_CMD) $(WGT_OBJS)
+    @%create $@
+    @%append $@ name $(SSIDWGT)
+    @%append $@ system os2v2_dll initinstance terminstance
+    @%append $@ option quiet,manyautodata
+    $(BLDLEVEL_CMD) $@,$(IWM_BLD_VENDOR),$(SSIDWGT_VERSION),$(SSIDWGT_BLD_DESC)
+    @%append $@ export WgtInitModule.1
+    @%append $@ export WgtUnInitModule.2
+    @%append $@ export WgtQueryVersion.3
+    @for %f in ($(WGT_OBJS)) do @%append $@ file %f
+    @%append $@ libpath $(OS2TK_LIB)
+
 $(DRIVER): $(R0_OBJS) $(LNKFILE)
     $(LINK) @$(LNKFILE)
 
@@ -311,6 +371,8 @@ paths: .SYMBOLIC
     @echo VERSION = $(IWM_VERSION)
     @echo SSIDCON = $(SSIDCON_VERSION)
     @echo SSIDCGUI = $(SSIDCGUI_VERSION)
+    @echo SSIDAUTO = $(SSIDAUTO_VERSION)
+    @echo SSIDWGT = $(SSIDWGT_VERSION)
     @echo WATCOM  = $(WATCOM)
     @echo OS2TK   = $(OS2TK)
     @echo MINIDDK = $(MINIDDK)
@@ -326,11 +388,15 @@ clean: .SYMBOLIC
     @if exist $(LOADER_LNK) del $(LOADER_LNK)
     @if exist $(SSIDCON_LNK) del $(SSIDCON_LNK)
     @if exist $(SSIDCGUI_LNK) del $(SSIDCGUI_LNK)
+    @if exist $(SSIDAUTO_LNK) del $(SSIDAUTO_LNK)
+    @if exist $(SSIDWGT_LNK) del $(SSIDWGT_LNK)
     @if exist $(B)\IWM32.map del $(B)\IWM32.map
     @if exist $(DRIVER) del $(DRIVER)
     @if exist $(LOADER) del $(LOADER)
     @if exist $(SSIDCON) del $(SSIDCON)
     @if exist $(SSIDCGUI) del $(SSIDCGUI)
+    @if exist $(SSIDAUTO) del $(SSIDAUTO)
+    @if exist $(SSIDWGT) del $(SSIDWGT)
     @if exist $(MSGFILE) del $(MSGFILE)
     @if exist *.err del *.err
 

@@ -28,10 +28,11 @@
 #include <string.h>
 #include <ctype.h>
 #include <process.h>
+#include "ssidprof.h"                  /* 1.1: shared with SSIDAUTO */
 
 #define APP_NAME     "SSIDConnectGUI"
 #define APP_TITLE    "SSIDConnect GUI"
-#define APP_VERSION  "1.0"
+#define APP_VERSION  "1.1"
 #define CLIENT_CLASS "SSIDCGuiClient"
 
 /* ---- colours (RGB, used with an LCOLF_RGB colour table) ---- */
@@ -115,6 +116,12 @@
 #define ID_BTN_PDEL      174
 #define ID_BTN_PCONN     175
 #define ID_E_PASSV       176          /* 0.8: spare password field */
+#define ID_CK_PAUTO      177          /* 1.1: auto-connect, per network */
+#define ID_ST_PRIO       178
+#define ID_E_PRIO        179
+#define ID_CK_AUTOCONN   180          /* 1.1: Settings, master switch */
+#define ID_ST_AINT       181
+#define ID_E_AINT        182
 
 #define TIMER_STATUS     1
 
@@ -634,6 +641,13 @@ static void settings_to_controls(void)
     cdhcp_label();
     sprintf(n, "%lu", g_auto);
     WinSetWindowText(ctl(ID_E_AUTO), n);
+    /* 1.1: SSIDAUTO settings */
+    strcpy(n, "1"); ini_get("AutoConnect", n, sizeof(n));
+    check_set(ID_CK_AUTOCONN, n[0] != '0');
+    strcpy(n, "20"); ini_get("AutoInterval", n, sizeof(n));
+    WinSetWindowText(ctl(ID_E_AINT), n);
+    check_set(ID_CK_PAUTO, 1);                  /* new networks: on */
+    WinSetWindowText(ctl(ID_E_PRIO), "0");
     combo_set(ID_CB_SEC, g_last_sec);
     check_set(ID_CK_SD, g_sd);
 }
@@ -647,8 +661,8 @@ static void apply_timer(void)
 
 static int settings_from_controls(void)
 {
-    char prog[CCHMAXPATH], iface[16], dev[64], t[16], a[16], n[16];
-    unsigned long tv, av;
+    char prog[CCHMAXPATH], iface[16], dev[64], t[16], a[16], n[16], ai[16];
+    unsigned long tv, av, aiv;
     char *end;
 
     get_text(ID_E_PROG, prog, sizeof(prog)); trim(prog);
@@ -656,6 +670,7 @@ static int settings_from_controls(void)
     get_text(ID_E_DEV, dev, sizeof(dev)); trim(dev);
     get_text(ID_E_TIMEOUT, t, sizeof(t)); trim(t);
     get_text(ID_E_AUTO, a, sizeof(a)); trim(a);
+    get_text(ID_E_AINT, ai, sizeof(ai)); trim(ai);
 
     if (!prog[0]) strcpy(prog, "ssidconnect.exe");
     if (strnicmp(iface, "lan", 3) != 0 || !isdigit((unsigned char)iface[3]) ||
@@ -671,6 +686,12 @@ static int settings_from_controls(void)
     av = strtoul(a, &end, 10);
     if (a[0] && (*end || av > 3600)) {
         set_msg("Settings: auto-refresh must be 0 (off) through 3600 seconds.",
+                C_BAD);
+        return 0;
+    }
+    aiv = strtoul(ai, &end, 10);                 /* 1.1 */
+    if (!ai[0] || *end || aiv < 5 || aiv > 3600) {
+        set_msg("Settings: auto-connect check must be 5 through 3600 seconds.",
                 C_BAD);
         return 0;
     }
@@ -694,6 +715,8 @@ static int settings_from_controls(void)
     sprintf(n, "%lu", g_timeout); ini_put("Timeout", n);
     sprintf(n, "%d", g_dhcp);     ini_put("DHCP", n);
     sprintf(n, "%lu", g_auto);    ini_put("AutoRefresh", n);
+    ini_put("AutoConnect", check_get(ID_CK_AUTOCONN) ? "1" : "0");
+    sprintf(n, "%lu", aiv);       ini_put("AutoInterval", n);
     apply_timer();
     return 1;
 }
@@ -1112,23 +1135,12 @@ static int dns_split(const char *text, char out[3][20])
  * One record per SSID in OS2.INI, application "SSIDConnectGUI.Profiles",
  * key = SSID.  The record holds every Networks page connect setting,
  * including the password, which is stored in clear text.
+ * 1.1: the record (SSIDPROF, version SCP2) is in ssidprof.c, shared with
+ * SSIDAUTO.EXE, and adds auto-connect and priority; SCP1 records from
+ * 0.7 - 1.0 are still read (auto-connect on, priority 0).
  * ====================================================================== */
 
-#define PROF_APP   APP_NAME ".Profiles"
-#define PROF_MAGIC 0x31504353UL              /* "SCP1" */
-
-typedef struct PROFILE {
-    ULONG magic;
-    char  ssid[33];
-    char  pass[65];
-    char  bssid[18];
-    char  ip[16], mask[16], gw[16];
-    char  dns[64];
-    LONG  sec;
-    LONG  lock;                              /* only the saved BSSID */
-    LONG  sd;
-    LONG  dhcp;                              /* cdhcp_names index */
-} PROFILE;
+#define PROF_APP   SP_APP
 
 static int g_prof_loading;                   /* ignore our own selections */
 static void pass_show(int show);             /* 0.8: used by prof_load */
@@ -1136,22 +1148,16 @@ static void pass_show(int show);             /* 0.8: used by prof_load */
 static void prof_refresh(const char *select)
 {
     HWND  cb = ctl(ID_CB_SAVED);
-    ULONG size = 0;
     char *keys, *k;
     SHORT idx;
 
     g_prof_loading = 1;
     WinSendMsg(cb, LM_DELETEALL, 0, 0);
     WinSetWindowText(cb, "");
-    if (PrfQueryProfileSize(HINI_USERPROFILE, PROF_APP, NULL, &size) &&
-        size > 1 && (keys = (char *)malloc(size + 1)) != NULL) {
-        if (PrfQueryProfileData(HINI_USERPROFILE, PROF_APP, NULL, keys,
-                                &size)) {
-            keys[size] = 0;
-            for (k = keys; *k; k += strlen(k) + 1)
-                WinSendMsg(cb, LM_INSERTITEM, MPFROMSHORT(LIT_SORTASCENDING),
-                           MPFROMP(k));
-        }
+    if ((keys = sp_list()) != NULL) {
+        for (k = keys; *k; k += strlen(k) + 1)
+            WinSendMsg(cb, LM_INSERTITEM, MPFROMSHORT(LIT_SORTASCENDING),
+                       MPFROMP(k));
         free(keys);
     }
     if (select && *select) {
@@ -1179,11 +1185,12 @@ static void prof_selected(char *ssid, int cap)
 
 static void prof_save(void)
 {
-    PROFILE p;
-    char    msg[80];
+    SSIDPROF p;
+    char     msg[80], t[8], *end;
+    long     prio;
 
-    memset(&p, 0, sizeof(p));
-    p.magic = PROF_MAGIC;
+    sp_wipe(&p);
+    p.magic = SP_MAGIC2;
     get_text(ID_E_SSID, p.ssid, sizeof(p.ssid));
     if (!p.ssid[0]) {
         set_msg("Enter an SSID before saving the connection.", C_BAD);
@@ -1201,35 +1208,38 @@ static void prof_save(void)
     get_text(ID_E_GW, p.gw, sizeof(p.gw));
     get_text(ID_E_DNS, p.dns, sizeof(p.dns));
     trim(p.ip); trim(p.mask); trim(p.gw); trim(p.dns);
-    if (!PrfWriteProfileData(HINI_USERPROFILE, PROF_APP, p.ssid, &p,
-                             sizeof(p))) {
+    p.autoconn = check_get(ID_CK_PAUTO);          /* 1.1 */
+    get_text(ID_E_PRIO, t, sizeof(t));
+    trim(t);
+    prio = t[0] ? strtol(t, &end, 10) : 0;
+    if (t[0] && (*end || prio < SP_PRIO_MIN || prio > SP_PRIO_MAX)) {
+        set_msg("Priority must be 0 through 99 (higher is preferred).",
+                C_BAD);
+        sp_wipe(&p);
+        return;
+    }
+    p.priority = prio;
+    if (!sp_write(&p)) {
         set_msg("The connection could not be saved in OS2.INI.", C_BAD);
-        memset(&p, 0, sizeof(p));
+        sp_wipe(&p);
         return;
     }
     prof_refresh(p.ssid);
     sprintf(msg, "Saved connection \"%.32s\".", p.ssid);
-    memset(&p, 0, sizeof(p));
+    sp_wipe(&p);
     set_msg(msg, C_GOOD);
 }
 
 /* fill the connect form from the saved record of ssid */
 static int prof_load(const char *ssid)
 {
-    PROFILE p;
-    ULONG   size = sizeof(p);
+    SSIDPROF p;
+    char     t[8];
 
-    memset(&p, 0, sizeof(p));
-    if (!ssid[0] ||
-        !PrfQueryProfileData(HINI_USERPROFILE, PROF_APP, (PSZ)ssid, &p,
-                             &size) ||
-        size != sizeof(p) || p.magic != PROF_MAGIC) {
+    if (!sp_read(ssid, &p)) {
         set_msg("The saved connection could not be read.", C_BAD);
         return 0;
     }
-    p.ssid[sizeof(p.ssid) - 1] = 0;
-    p.pass[sizeof(p.pass) - 1] = 0;
-    p.bssid[sizeof(p.bssid) - 1] = 0;
     WinSetWindowText(ctl(ID_E_SSID), p.ssid);
     check_set(ID_CK_SHOWPW, 0);              /* 0.8: hidden by default */
     pass_show(0);
@@ -1245,7 +1255,10 @@ static int prof_load(const char *ssid)
     WinSetWindowText(ctl(ID_E_GW), p.gw);
     WinSetWindowText(ctl(ID_E_DNS), p.dns);
     cdhcp_sync();
-    memset(&p, 0, sizeof(p));
+    check_set(ID_CK_PAUTO, (int)p.autoconn);      /* 1.1 */
+    sprintf(t, "%ld", (long)p.priority);
+    WinSetWindowText(ctl(ID_E_PRIO), t);
+    sp_wipe(&p);
     return 1;
 }
 
@@ -1261,7 +1274,7 @@ static void prof_delete(void)
     if (WinMessageBox(HWND_DESKTOP, g_client, q, APP_TITLE, 0,
                       MB_YESNO | MB_QUERY | MB_MOVEABLE) != MBID_YES)
         return;
-    PrfWriteProfileData(HINI_USERPROFILE, PROF_APP, ssid, NULL, 0);
+    sp_delete(ssid);
     prof_refresh(NULL);
     sprintf(q, "Deleted saved connection \"%s\".", ssid);
     set_msg(q, C_GOOD);
@@ -1303,6 +1316,15 @@ static void pass_show(int show)
     memset(buf, 0, sizeof(buf));
     if (focus)
         WinSetFocus(HWND_DESKTOP, alt);
+}
+
+/* 1.1: tell a running SSIDAUTO.EXE (PAUSE, RESUME); no error if absent */
+static void auto_notify(const char *cmd)
+{
+    char  out[64];
+    ULONG got = 0;
+    DosCallNPipe(SP_PIPE, (PVOID)cmd, strlen(cmd), out, sizeof(out), &got,
+                 500);
 }
 
 static void req_connect(void)
@@ -1439,6 +1461,9 @@ static void req_connect(void)
     g_last_sec = sec;
     sprintf(t, "%d", sec);
     ini_put("Security", t);
+    /* 1.1: keep SSIDAUTO out of the way until this connect has finished;
+     * job_finished() sends RESUME */
+    auto_notify("PAUSE");
     job_submit(j);
 }
 
@@ -1471,6 +1496,9 @@ static void req_disconnect(void)
         add_both(j, g_iface, 0);
         add_both(j, "/SD", 0);
     }
+    /* 1.1: a manual disconnect must not be undone by SSIDAUTO; it stays
+     * paused until the next manual Connect (or ssidauto /RESUME) */
+    auto_notify("PAUSE");
     job_submit(j);
 }
 
@@ -1670,6 +1698,8 @@ static void job_finished(JOB *j)
             break;
         }
     }
+    if (j->kind == JOB_CONNECT || j->kind == JOB_RADIO_ON)
+        auto_notify("RESUME");                   /* 1.1 */
     if (j->kind == JOB_CONNECT || j->kind == JOB_DISC ||
         j->kind == JOB_RADIO_ON || j->kind == JOB_RADIO_OFF) {
         char keep[256];
@@ -1881,7 +1911,8 @@ static void fonts_init(HWND hwnd)
                                   "IP address", "Gateway", NULL };
     static const char *set[] = { "Program (SSIDCONNECT.EXE)",
         "TCP/IP interface (lanN)", "GenMAC device", "Link timeout (seconds)",
-        "DHCP launcher", "Auto-refresh status (s, 0=off)", NULL };
+        "DHCP launcher", "Auto-refresh status (s, 0=off)",
+        "Auto-connect check (seconds)", NULL };
     static const char *sum[] = { "Link", "SSID", "BSSID", "Channel",
         "Signal", "Security", "IP address", NULL };
 
@@ -1911,7 +1942,7 @@ static void fonts_init(HWND hwnd)
     M_ctl     = M_line + M_gap + 2;
     M_status  = M_line + M_gap;
     M_header  = g_ftitle.height + M_line + M_gap * 2;
-    M_panel   = M_line + M_gap * 2 + 8 * (M_ctl + M_gap);   /* 0.7: 8 rows */
+    M_panel   = M_line + M_gap * 2 + 9 * (M_ctl + M_gap);   /* 1.1: 9 rows */
     M_sidebar = widest(hwnd, side);
     {
         LONG tw = title_w(hwnd, "SSIDConnect");
@@ -2205,6 +2236,7 @@ static void layout(LONG W, LONG H)
     static const char *psave_lbl[] = { "Save", NULL };
     static const char *pdel_lbl[] = { "Delete", NULL };
     static const char *pconn_lbl[] = { "Connect saved", NULL };
+    static const char *prio_lbl[] = { "Priority", NULL };
 
     g_W = W; g_H = H;
     x0 = L_x0 = M_sidebar + M_gap * 2;
@@ -2284,6 +2316,15 @@ static void layout(LONG W, LONG H)
     i = (L_mid - M_gap * 2 - lx) / 2;
     place(ID_CK_LOCK, lx, row, i - M_gap, M_ctl);
     place(ID_CK_SD, lx + i, row, L_mid - M_gap * 2 - (lx + i), M_ctl);
+    row -= step;
+    {   /* 1.1: [x] Auto-connect (SSIDAUTO)   Priority [..] */
+        LONG pw = widest(g_client, prio_lbl) + M_gap;
+        LONG fw = 3 * M_line;
+        place(ID_CK_PAUTO, lx, row, L_mid - M_gap * 2 - lx - pw - fw - M_gap,
+              M_ctl);
+        place(ID_ST_PRIO, L_mid - M_gap * 2 - fw - pw, row, pw, M_ctl);
+        place(ID_E_PRIO, L_mid - M_gap * 2 - fw, row, fw, M_ctl);
+    }
 
     /* bottom button rows on the other pages: sized to their text */
     bw = widest(g_client, btns) + M_gap * 4;
@@ -2324,6 +2365,11 @@ static void layout(LONG W, LONG H)
     row -= step;
     place(ID_ST_AUTO, lx, row, M_set_lbl - M_gap, M_ctl);
     place(ID_E_AUTO, ex, row, bw, M_ctl);
+    row -= step;                          /* 1.1: SSIDAUTO */
+    place(ID_CK_AUTOCONN, lx, row, ew + M_set_lbl, M_ctl);
+    row -= step;
+    place(ID_ST_AINT, lx, row, M_set_lbl - M_gap, M_ctl);
+    place(ID_E_AINT, ex, row, bw, M_ctl);
 }
 
 /* ======================================================================
@@ -2377,6 +2423,10 @@ static void create_controls(void)
        PG_NET, C_TEXT, C_PANEL);
     mk(WC_BUTTON, "Restart DHCP (/SD)", BS_AUTOCHECKBOX, ID_CK_SD, PG_NET,
        C_TEXT, C_PANEL);
+    mk(WC_BUTTON, "Auto-connect to this network (SSIDAUTO)", BS_AUTOCHECKBOX,
+       ID_CK_PAUTO, PG_NET, C_TEXT, C_PANEL);              /* 1.1 */
+    mk_label("Priority", ID_ST_PRIO, PG_NET);
+    mk_entry(ID_E_PRIO, PG_NET, 2, 0);
 
     mk_button("Refresh", ID_BTN_REFRESH, PG_STATUS);
 
@@ -2423,6 +2473,10 @@ static void create_controls(void)
     mk_combo(ID_CB_DHCP, PG_SET, dhcp_names, 4);
     mk_label("Auto-refresh status (s, 0=off)", ID_ST_AUTO, PG_SET);
     mk_entry(ID_E_AUTO, PG_SET, 4, 0);
+    mk(WC_BUTTON, "Auto-connect saved networks (SSIDAUTO.EXE must be running)",
+       BS_AUTOCHECKBOX, ID_CK_AUTOCONN, PG_SET, C_TEXT, C_PANEL);   /* 1.1 */
+    mk_label("Auto-connect check (seconds)", ID_ST_AINT, PG_SET);
+    mk_entry(ID_E_AINT, PG_SET, 4, 0);
     mk_button("Save settings", ID_BTN_SAVE, PG_SET);
     mk_button("SSIDCONNECT version", ID_BTN_VER, PG_SET);
     mk_button("Use desktop font", ID_BTN_FONT, PG_SET);
@@ -2594,7 +2648,10 @@ static MRESULT EXPENTRY client_proc(HWND hwnd, ULONG msg, MPARAM mp1,
         }
         case ID_BTN_DISC:     req_disconnect(); break;
         case ID_BTN_RADIOON:  req_simple(JOB_RADIO_ON); break;
-        case ID_BTN_RADIOOFF: req_simple(JOB_RADIO_OFF); break;
+        case ID_BTN_RADIOOFF:
+            auto_notify("PAUSE");                /* 1.1 */
+            req_simple(JOB_RADIO_OFF);
+            break;
         case ID_BTN_REFRESH:  req_simple(JOB_STATUS); break;
         case ID_BTN_VER:      req_simple(JOB_VERSION); break;
         case ID_BTN_CLEAR:
