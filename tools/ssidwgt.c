@@ -349,7 +349,7 @@ static void measure(SW *s)
     FONTMETRICS fm;
     POINTL      box[TXTBOX_COUNT];
     LONG        cx, cmin, cmax;
-    static char probe[] = "Wi-Fi: not connected";
+    static char probe[] = "not connected";
 
     GpiQueryFontMetrics(hps, sizeof(fm), &fm);
     GpiQueryTextBox(hps, (LONG)strlen(s->text), s->text, TXTBOX_COUNT, box);
@@ -430,23 +430,23 @@ static void update(SW *s)
         strcpy(text, "Wi-Fi: ...");
         s->dotclr = CLR_IDLE;
     } else if (!running) {
-        strcpy(text, "Wi-Fi: SSIDAUTO not running");
+        strcpy(text, "SSIDAUTO not running");
         s->dotclr = CLR_DOWN;
     } else if (conn) {
-        _snprintf(text, sizeof(text), "Wi-Fi: %s", ssid);
+        _snprintf(text, sizeof(text), "%s", ssid);
         text[sizeof(text) - 1] = 0;
         s->dotclr = CLR_OK;
     } else if (paused) {
-        strcpy(text, "Wi-Fi: paused");
+        strcpy(text, "paused");
         s->dotclr = CLR_IDLE;
     } else if (strnicmp(state, "Connecting", 10) == 0) {
-        strcpy(text, "Wi-Fi: connecting");
+        strcpy(text, "connecting");
         s->dotclr = CLR_BUSY;
     } else if (!autoc) {
-        strcpy(text, "Wi-Fi: not connected");
+        strcpy(text, "not connected");
         s->dotclr = CLR_IDLE;
     } else {
-        strcpy(text, "Wi-Fi: searching");
+        strcpy(text, "searching");
         s->dotclr = CLR_BUSY;
     }
 
